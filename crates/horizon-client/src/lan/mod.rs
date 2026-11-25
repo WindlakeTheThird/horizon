@@ -605,40 +605,35 @@ impl Shared {
         {
             return Some(reason);
         }
-        {
-            let online = self.online.lock().unwrap();
-            let bypass = self.config.bypasses_limit.as_ref().is_some_and(|b| b(uuid));
-            let taken = online.len();
-            if taken >= self.max_players() && !bypass {
-                return Some(translatable("multiplayer.disconnect.server_full", &[]));
-            }
-        }
-        if self.is_online(uuid) {
-            let _ = self.events.send_over_budget(NetEvent::Duplicate(uuid));
-            let deadline = std::time::Instant::now() + Duration::from_secs(30);
-            while self.is_online(uuid) {
-                if std::time::Instant::now() > deadline {
-                    return Some(translatable("multiplayer.disconnect.slow_login", &[]));
+        let bypass = self.config.bypasses_limit.as_ref().is_some_and(|b| b(uuid));
+        // The full check, the duplicate check and taking the place happen under one lock, so
+        // two logins as one profile (or two waiting for its old session to go) can't both get
+        // in: the first takes the place, and the other waits for it as for any duplicate.
+        let mut deadline = None;
+        loop {
+            {
+                let mut online = self.online.lock().unwrap();
+                if online.len() >= self.max_players() && !bypass {
+                    return Some(translatable("multiplayer.disconnect.server_full", &[]));
                 }
-                std::thread::sleep(Duration::from_millis(10));
+                if !online.iter().any(|(u, _, _)| *u == uuid) {
+                    online.push((uuid, name.to_owned(), true));
+                    return None;
+                }
             }
+            let deadline = *deadline.get_or_insert_with(|| {
+                let _ = self.events.send_over_budget(NetEvent::Duplicate(uuid));
+                Instant::now() + Duration::from_secs(30)
+            });
+            if Instant::now() > deadline {
+                return Some(translatable("multiplayer.disconnect.slow_login", &[]));
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
-        self.online
-            .lock()
-            .unwrap()
-            .push((uuid, name.to_owned(), true));
-        None
     }
     /// A stop has begun: every login from now on is refused as the server's shutdown.
     pub fn refuse_logins(&self) {
         self.shutting_down.store(true, Ordering::Relaxed);
-    }
-    fn is_online(&self, uuid: u128) -> bool {
-        self.online
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(u, _, _)| *u == uuid)
     }
     pub fn motd(&self) -> String {
         self.motd.lock().unwrap().clone()
@@ -1613,6 +1608,87 @@ mod tests {
             Some(translatable("multiplayer.disconnect.server_shutdown", &[]))
         );
         assert_eq!(lan.shared.online(), 1);
+    }
+
+    /// Two logins waiting for one profile's old session to go: when it goes, one of them takes
+    /// the place and the other waits on, until that one goes too.
+    #[test]
+    fn two_logins_as_one_profile_never_both_hold_a_place() {
+        let config = NetConfig {
+            announce: false,
+            listen: false,
+            ..NetConfig::loopback(0, "Twice".into(), 8)
+        };
+        let lan = Lan::start_with(Arc::new(data::SyncData::empty()), config).unwrap();
+        let shared = lan.shared.clone();
+        assert!(shared.try_admit(MEMORY_ADDRESS, 7, "Twin").is_none());
+        let (done, finished) = std::sync::mpsc::channel();
+        for _ in 0..2 {
+            let (shared, done) = (shared.clone(), done.clone());
+            std::thread::spawn(move || done.send(shared.try_admit(MEMORY_ADDRESS, 7, "Twin")));
+        }
+        // Each asks the server to kick the old session, then waits for it to go.
+        for _ in 0..2 {
+            let kick = lan
+                .events
+                .recv_timeout_owned(Duration::from_secs(5))
+                .unwrap();
+            assert!(matches!(kick.into_parts().0, NetEvent::Duplicate(7)));
+        }
+        shared.release(7);
+        let first = finished.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(first, None);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(shared.online(), 1, "one place for the profile");
+        assert!(finished.try_recv().is_err(), "the other login still waits");
+        shared.release(7);
+        let second = finished.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(second, None);
+        assert_eq!(shared.online(), 1);
+    }
+
+    /// Logins as one profile at the same moment, with no old session to wait for: one place each.
+    /// Checking for the profile and taking its place under two locks let several in at once.
+    #[test]
+    fn simultaneous_logins_as_one_profile_take_one_place() {
+        const PROFILES: u128 = 64;
+        const EACH: usize = 4;
+        let config = NetConfig {
+            announce: false,
+            listen: false,
+            ..NetConfig::loopback(0, "Burst".into(), 1000)
+        };
+        let lan = Lan::start_with(Arc::new(data::SyncData::empty()), config).unwrap();
+        let start = Arc::new(std::sync::Barrier::new(PROFILES as usize * EACH));
+        let (done, admitted) = std::sync::mpsc::channel();
+        for uuid in 1..=PROFILES {
+            for _ in 0..EACH {
+                let (shared, start, done) = (lan.shared.clone(), start.clone(), done.clone());
+                // The losers wait for the winner's session to go, for up to 30 s: left running.
+                std::thread::spawn(move || {
+                    start.wait();
+                    if shared.try_admit(MEMORY_ADDRESS, uuid, "Burst").is_none() {
+                        let _ = done.send(uuid);
+                    }
+                });
+            }
+        }
+        drop(done);
+        let mut places = std::collections::HashMap::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while places.len() < PROFILES as usize && Instant::now() < deadline {
+            if let Ok(uuid) = admitted.recv_timeout(Duration::from_millis(100)) {
+                *places.entry(uuid).or_insert(0) += 1;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        while let Ok(uuid) = admitted.try_recv() {
+            *places.entry(uuid).or_insert(0) += 1;
+        }
+        assert_eq!(places.len(), PROFILES as usize, "every profile got in");
+        let twice: Vec<_> = places.iter().filter(|(_, n)| **n > 1).collect();
+        assert!(twice.is_empty(), "profiles admitted more than once: {twice:?}");
+        assert_eq!(lan.shared.online(), PROFILES as usize);
     }
 
     /// `IntegratedPlayerList.canPlayerLogin`: a login whose name is the
