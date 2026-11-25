@@ -1010,17 +1010,13 @@ impl Game<'_> {
         }
         // What the anticheat makes of a Riptide trident raised, whatever the server's copy does.
         self.guest_riptide_used(conn, hand == Hand::Off);
-        // handleUseItem: the client's rotation (absSnapRotationTo, which
-        // sends nothing back), then the item alone. What it looked at a
+        // handleUseItem: the client's rotation (Mth.wrapDegrees, then
+        // absSnapRotationTo, which sends nothing back), then the item alone. What it looked at a
         // moment ago (a block, a mob) is UseItemOn's or Interact's.
         let Some(host) = self.lan.as_mut() else {
             return Err(ActionRefused::Stale);
         };
-        if let Some((yaw, pitch)) = rotation {
-            host.hub
-                .guests
-                .update(gi, |g| (g.yaw, g.pitch) = (yaw, pitch));
-        }
+        host.hub.snap_rotation(gi, rotation);
         let g = &host.hub.guests[gi];
         // SpawnEggItem.use calls ServerLevel.mayInteract at its own
         // fluid ray's position, unlike useOn's packet-supplied block.
