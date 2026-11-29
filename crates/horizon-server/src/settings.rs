@@ -272,7 +272,7 @@ pub fn changeable_remotely(key: &str) -> bool {
     let (section, field) = key.split_once('.').unwrap_or((key, ""));
     !matches!(section, "engine" | "panel" | "api" | "discord")
         // Files the game writes player text to, or reads its word list from.
-        && !(matches!(section, "chat_filter" | "anticheat")
+        && !(matches!(section, "chat_filter" | "anticheat" | "antidupe")
             && matches!(field, "log" | "words_file" | "strikes"))
         && !(section == "properties"
             && (field.starts_with("rcon.")
@@ -314,6 +314,7 @@ mod tests {
             "anticheat.log",
             "anticheat.strikes",
             "anticheat.strikes=",
+            "antidupe.log",
             "engine.path=x",
             "properties.rcon.password=",
         ] {
@@ -323,6 +324,7 @@ mod tests {
         assert!(changeable_remotely("properties.motd"));
         assert!(changeable_remotely("chat_filter.enabled"));
         assert!(changeable_remotely("anticheat.alerts"));
+        assert!(changeable_remotely("antidupe.alerts"));
     }
 
     #[test]

@@ -43,6 +43,7 @@ pub fn main_with(
         }
     };
     mod_render::render::install();
+    horizon_antidupe::install();
     horizon_client::entry::start(
         native,
         |native, launch| {

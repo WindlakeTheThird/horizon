@@ -1767,6 +1767,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "horizon-antidupe"
+version = "0.1.0"
+dependencies = [
+ "crc32fast",
+ "horizon-core",
+ "log",
+ "serde",
+ "toml",
+]
+
+[[package]]
 name = "horizon-assets"
 version = "0.1.0"
 dependencies = [
@@ -2349,6 +2360,7 @@ dependencies = [
 name = "horizon-mod-host"
 version = "0.1.0"
 dependencies = [
+ "horizon-antidupe",
  "horizon-client",
  "horizon-engine-slots",
  "horizon-guest-stack",
@@ -2766,6 +2778,7 @@ version = "0.1.0"
 dependencies = [
  "dunce",
  "horizon-anticheat",
+ "horizon-antidupe",
  "horizon-chat-filter",
  "horizon-core",
  "horizon-platform",

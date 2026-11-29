@@ -1,0 +1,725 @@
+use super::*;
+use crate::{
+    ledger::{ActiveEntry, LocationKey, PlaceKey},
+    wal::{self, RecordKind},
+};
+use horizon_core::provenance::{
+    Actor, Alert, AlertKind, Cause, Census, Flush, Held, Location, Origin, Pass, Place, Sink,
+    StackId, Transaction, Verdict,
+};
+use std::{
+    collections::HashSet,
+    fs,
+    path::PathBuf,
+    sync::atomic::{AtomicUsize, Ordering},
+    time::{Duration, Instant},
+};
+
+const ENABLED: &str = "[antidupe]\nenabled = true\nlog = \"\"";
+const SURVIVAL: Actor = Actor::Player {
+    uuid: 1,
+    creative: false,
+    op: 0,
+};
+const CREATIVE: Actor = Actor::Player {
+    uuid: 1,
+    creative: true,
+    op: 2,
+};
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        loop {
+            let path = std::env::temp_dir().join(format!(
+                "horizon-antidupe-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match fs::create_dir(&path) {
+                Ok(()) => return Self(path),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => panic!("create scratch folder: {err}"),
+            }
+        }
+    }
+
+    fn world(&self) -> PathBuf {
+        self.0.join("world")
+    }
+
+    fn storage(&self) -> PathBuf {
+        self.world().join("horizon-antidupe")
+    }
+
+    fn ledger(&self) -> Arc<dyn Sink> {
+        match load_from_server_toml(ENABLED, &self.world()) {
+            Loaded::Active(ledger) => ledger,
+            Loaded::Error(err) => panic!("{err}"),
+            _ => panic!("expected active ledger"),
+        }
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn drain(sink: &dyn Sink) -> Vec<Alert> {
+    let mut alerts = Vec::new();
+    sink.alerts(&mut alerts);
+    alerts
+}
+
+fn slot(player: u128, slot: u16) -> Location {
+    Location::PlayerSlot { player, slot }
+}
+
+fn totem(id: u64, at: Location) -> Held {
+    Held {
+        at,
+        id: StackId::from_raw(id),
+        item: "minecraft:totem_of_undying".into(),
+        count: 1,
+        max: 1,
+        origin: Origin::Kept,
+    }
+}
+
+fn at(held: &Held, loc: Location) -> Held {
+    Held {
+        at: loc,
+        ..held.clone()
+    }
+}
+
+fn view(sink: &dyn Sink, tick: u64, pass: Pass, player: u128, held: &[Held]) {
+    sink.census(&Census {
+        tick,
+        pass,
+        place: Place::Player(player),
+        held,
+    });
+}
+
+fn transaction<'a>(tick: u64, before: &'a [Held], after: &'a [Held]) -> Transaction<'a> {
+    Transaction {
+        tick,
+        actor: SURVIVAL,
+        cause: Cause::Click { menu: 2, mode: 0 },
+        closed: true,
+        before,
+        after,
+        destroyed: &[],
+    }
+}
+
+fn assert_alert(sink: &dyn Sink, id: u64, expected: AlertKind) -> Alert {
+    let alerts = drain(sink);
+    assert_eq!(alerts.len(), 1, "{alerts:?}");
+    let alert = alerts.into_iter().next().unwrap();
+    assert_eq!(
+        std::mem::discriminant(&alert.kind),
+        std::mem::discriminant(&expected)
+    );
+    assert_eq!(alert.id.raw(), id);
+    alert
+}
+
+#[test]
+fn config_validation_and_disabled_loader_do_not_touch_disk() {
+    let scratch = Scratch::new();
+    assert_eq!(
+        parse_section("[server]\nport = 25565").unwrap(),
+        Config::default()
+    );
+    for disabled in ["", "[antidupe]\nenabled = false"] {
+        assert!(matches!(
+            load_from_server_toml(disabled, &scratch.world()),
+            Loaded::Disabled
+        ));
+    }
+    assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 0);
+    for (section, message) in [
+        ("mode = \"enforce\"", "use \"alert\""),
+        ("instance = 4096", "0 to 4095"),
+        ("unknown = true", "unknown field"),
+        ("flush_ms = 0", "above zero"),
+        ("log = \"../outside.log\"", "inside the server folder"),
+    ] {
+        let loaded = load_from_server_toml(
+            &format!("[antidupe]\nenabled = true\n{section}"),
+            &scratch.world(),
+        );
+        assert!(matches!(loaded, Loaded::Error(err) if err.contains(message)));
+    }
+    assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 0);
+}
+
+#[test]
+fn disabled_notifications_still_log_single_line_anomalies() {
+    let scratch = Scratch::new();
+    let Loaded::Active(sink) = load_from_server_toml(
+        "[antidupe]\nenabled = true\nalerts = false\ntrack = \"all\"",
+        &scratch.world(),
+    ) else {
+        panic!("enable ledger")
+    };
+    assert!(sink.policy().track_stackables);
+    let item = Held {
+        count: 2,
+        item: "malformed\nname".into(),
+        ..totem(0, slot(1, 0))
+    };
+    view(&*sink, 1, Pass::Load, 1, &[item]);
+    assert!(drain(&*sink).is_empty());
+    let log = fs::read_to_string(scratch.0.join("logs/antidupe.log")).unwrap();
+    assert_eq!(log.lines().count(), 1);
+    assert!(log.contains("CountInflation"));
+}
+
+#[test]
+fn resurrected_terminal_and_compacted_ids_alert() {
+    let scratch = Scratch::new();
+    let ledger = scratch.ledger();
+    let id = ledger.reserve(1).start;
+    let item = [totem(id, slot(1, 0))];
+    view(&*ledger, 1, Pass::Load, 1, &item);
+    assert_eq!(
+        ledger.transaction(&transaction(2, &item, &[])),
+        Verdict::Allow
+    );
+    view(&*ledger, 3, Pass::Load, 1, &item);
+    assert!(
+        assert_alert(&*ledger, id, AlertKind::Resurrection)
+            .detail
+            .contains("terminal")
+    );
+    ledger.flush(Flush::Shutdown);
+    drop(ledger);
+
+    let ledger = scratch.ledger();
+    view(&*ledger, 4, Pass::Load, 1, &item);
+    let alert = assert_alert(&*ledger, id, AlertKind::Resurrection);
+    assert!(alert.detail.contains("unknown"));
+    assert!(!alert.post_crash);
+}
+
+#[test]
+fn destruction_can_be_the_first_observation_of_a_reserved_stack() {
+    let scratch = Scratch::new();
+    let ledger = scratch.ledger();
+    let id = ledger.reserve(1).start;
+    let item = [totem(id, slot(1, 0))];
+    let t = Transaction {
+        closed: false,
+        destroyed: &item,
+        ..transaction(1, &item, &[])
+    };
+    assert_eq!(ledger.transaction(&t), Verdict::Allow);
+    view(&*ledger, 2, Pass::Load, 1, &item);
+    assert!(
+        assert_alert(&*ledger, id, AlertKind::Resurrection)
+            .detail
+            .contains("terminal")
+    );
+}
+
+#[test]
+fn stale_place_reload_resurrects_id_that_left_before_save() {
+    let scratch = Scratch::new();
+    let ledger = scratch.ledger();
+    let id = ledger.reserve(1).start;
+    let original = [totem(id, slot(1, 0))];
+    let moved = [at(&original[0], slot(2, 0))];
+    view(&*ledger, 1, Pass::Load, 1, &original);
+    assert_eq!(
+        ledger.transaction(&transaction(2, &original, &moved)),
+        Verdict::Allow
+    );
+    view(&*ledger, 3, Pass::Save, 1, &[]);
+    view(&*ledger, 4, Pass::Unload, 1, &[]);
+    ledger.flush(Flush::Shutdown);
+    drop(ledger);
+
+    let ledger = scratch.ledger();
+    view(&*ledger, 5, Pass::Load, 1, &original);
+    assert_alert(&*ledger, id, AlertKind::Resurrection);
+}
+
+#[test]
+fn collision_within_view_is_immediate_and_idempotent() {
+    let scratch = Scratch::new();
+    let ledger = scratch.ledger();
+    let id = ledger.reserve(1).start;
+    let original = [totem(id, slot(1, 0))];
+    view(&*ledger, 1, Pass::Load, 1, &original);
+    let both = [original[0].clone(), at(&original[0], slot(1, 1))];
+    let t = Transaction {
+        closed: false,
+        ..transaction(2, &original, &both)
+    };
+    assert_eq!(ledger.transaction(&t), Verdict::Flag);
+    assert_alert(&*ledger, id, AlertKind::LocationCollision);
+    assert_eq!(ledger.transaction(&t), Verdict::Allow);
+    assert!(drain(&*ledger).is_empty());
+
+    view(&*ledger, 3, Pass::Load, 1, &both);
+    assert_alert(&*ledger, id, AlertKind::LocationCollision);
+    view(&*ledger, 3, Pass::Load, 1, &both);
+    assert!(drain(&*ledger).is_empty());
+}
+
+#[test]
+fn saved_home_is_an_immediate_cross_place_collision() {
+    let scratch = Scratch::new();
+    let ledger = scratch.ledger();
+    let id = ledger.reserve(1).start;
+    let original = [totem(id, slot(1, 0))];
+    view(&*ledger, 1, Pass::Save, 1, &original);
+    view(&*ledger, 2, Pass::Unload, 1, &[]);
+    view(&*ledger, 3, Pass::Load, 2, &[at(&original[0], slot(2, 0))]);
+    assert_alert(&*ledger, id, AlertKind::LocationCollision);
+}
+
+#[test]
+fn loaded_home_resolves_pending_on_its_next_census() {
+    for confirm in [false, true] {
+        let scratch = Scratch::new();
+        let ledger = scratch.ledger();
+        let id = ledger.reserve(1).start;
+        let original = [totem(id, slot(1, 0))];
+        let moved = [at(&original[0], slot(2, 0))];
+        view(&*ledger, 1, Pass::Save, 1, &original);
+        view(&*ledger, 2, Pass::Load, 1, &original);
+        view(&*ledger, 3, Pass::Load, 2, &moved);
+        view(&*ledger, 3, Pass::Load, 2, &moved);
+        assert!(drain(&*ledger).is_empty());
+        let home = if confirm { &original[..] } else { &[] };
+        view(&*ledger, 4, Pass::Load, 1, home);
+        if confirm {
+            assert_alert(&*ledger, id, AlertKind::LocationCollision);
+        } else {
+            view(&*ledger, 5, Pass::Save, 2, &moved);
+            assert!(drain(&*ledger).is_empty());
+            view(&*ledger, 6, Pass::Load, 3, &[at(&original[0], slot(3, 0))]);
+            let alert = assert_alert(&*ledger, id, AlertKind::LocationCollision);
+            assert!(alert.detail.contains("PlayerSlot(2, 0)"));
+        }
+    }
+}
+
+#[test]
+fn intentional_copy_uses_fresh_id_and_survival_copy_alerts() {
+    let scratch = Scratch::new();
+    let ledger = scratch.ledger();
+    let id = ledger.reserve(1).start;
+    let original = [totem(id, slot(1, 0))];
+    view(&*ledger, 1, Pass::Load, 1, &original);
+    for (tick, actor) in [
+        SURVIVAL,
+        CREATIVE,
+        Actor::Server,
+        Actor::Command { by: Some(1) },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let tick = tick as u64 + 2;
+        let child = ledger.reserve(1).start;
+        let after = [
+            original[0].clone(),
+            Held {
+                origin: Origin::CopyOf(original[0].id),
+                ..totem(child, slot(1, tick as u16))
+            },
+        ];
+        let t = Transaction {
+            actor,
+            closed: false,
+            ..transaction(tick, &original, &after)
+        };
+        if matches!(
+            actor,
+            Actor::Player {
+                creative: false,
+                ..
+            }
+        ) {
+            assert_eq!(ledger.transaction(&t), Verdict::Flag);
+            assert_alert(&*ledger, id, AlertKind::LocationCollision);
+        } else {
+            assert_eq!(ledger.transaction(&t), Verdict::Allow);
+        }
+        assert_eq!(ledger.transaction(&t), Verdict::Allow);
+    }
+    assert!(drain(&*ledger).is_empty());
+    ledger.flush(Flush::Shutdown);
+    drop(ledger);
+    let (state, _, _, _) = wal::open(&scratch.storage(), 0, Duration::from_secs(1)).unwrap();
+    assert_eq!(state.active.len(), 5);
+    assert_eq!(
+        state
+            .active
+            .values()
+            .filter(|entry| entry.parent == id)
+            .count(),
+        4
+    );
+}
+
+#[test]
+fn overstack_and_closed_count_inflation_include_untracked_items() {
+    let scratch = Scratch::new();
+    let ledger = scratch.ledger();
+    assert!(!ledger.policy().track_stackables);
+    let overstacked = Held {
+        count: 2,
+        ..totem(0, slot(1, 0))
+    };
+    view(
+        &*ledger,
+        1,
+        Pass::Load,
+        1,
+        std::slice::from_ref(&overstacked),
+    );
+    assert_alert(&*ledger, 0, AlertKind::CountInflation);
+    assert_eq!(
+        ledger.transaction(&Transaction {
+            closed: false,
+            ..transaction(2, &[], &[overstacked])
+        }),
+        Verdict::Flag
+    );
+    assert_alert(&*ledger, 0, AlertKind::CountInflation);
+
+    let before = [Held {
+        item: "minecraft:diamond".into(),
+        count: 10,
+        max: 64,
+        ..totem(0, slot(1, 0))
+    }];
+    let after = [
+        Held {
+            count: 7,
+            ..before[0].clone()
+        },
+        Held {
+            count: 5,
+            ..at(&before[0], slot(1, 1))
+        },
+    ];
+    let t = transaction(3, &before, &after);
+    assert_eq!(ledger.transaction(&t), Verdict::Flag);
+    let alert = assert_alert(&*ledger, 0, AlertKind::CountInflation);
+    assert_eq!(&*alert.item, "minecraft:diamond");
+    assert_eq!(ledger.transaction(&t), Verdict::Allow);
+    assert_eq!(
+        ledger.transaction(&Transaction {
+            tick: 4,
+            actor: CREATIVE,
+            ..t
+        }),
+        Verdict::Allow
+    );
+    assert!(drain(&*ledger).is_empty());
+}
+
+#[test]
+fn nested_locations_hash_the_raw_parent_id() {
+    let id = |seq| Location::Nested {
+        within: StackId::new(0, seq),
+        index: 0,
+    };
+    let keys: HashSet<_> = [id(1), id(2)].map(LocationKey::from_location).into();
+    assert_eq!(keys.len(), 2);
+}
+
+#[test]
+fn clean_lifecycle_moves_through_save_unload_drop_and_pickup() {
+    let scratch = Scratch::new();
+    let ledger = scratch.ledger();
+    let id = ledger.reserve(1).start;
+    let minted = [Held {
+        origin: Origin::Fresh,
+        ..totem(id, slot(1, 0))
+    }];
+    let moved = [totem(id, slot(1, 1))];
+    assert_eq!(
+        ledger.transaction(&Transaction {
+            actor: Actor::Server,
+            ..transaction(1, &[], &minted)
+        }),
+        Verdict::Allow
+    );
+    assert_eq!(
+        ledger.transaction(&transaction(2, &minted, &moved)),
+        Verdict::Allow
+    );
+    view(&*ledger, 3, Pass::Save, 1, &moved);
+    ledger.flush(Flush::Save);
+    view(&*ledger, 4, Pass::Unload, 1, &moved);
+    view(&*ledger, 5, Pass::Load, 1, &moved);
+
+    let drop = [at(&moved[0], Location::Entity { uuid: 99, slot: 0 })];
+    assert_eq!(
+        ledger.transaction(&Transaction {
+            cause: Cause::Drop,
+            ..transaction(6, &moved, &drop)
+        }),
+        Verdict::Allow
+    );
+    ledger.census(&Census {
+        tick: 7,
+        pass: Pass::Save,
+        place: Place::EntityChunk {
+            dim: 0,
+            cx: 0,
+            cz: 0,
+        },
+        held: &drop,
+    });
+    assert_eq!(
+        ledger.transaction(&Transaction {
+            cause: Cause::Pickup,
+            ..transaction(8, &drop, &moved)
+        }),
+        Verdict::Allow
+    );
+    view(&*ledger, 9, Pass::Save, 1, &moved);
+    view(&*ledger, 9, Pass::Save, 1, &moved);
+    assert!(drain(&*ledger).is_empty());
+}
+
+fn entry(slot: u16) -> ActiveEntry {
+    ActiveEntry {
+        item: "minecraft:totem_of_undying".into(),
+        count: 1,
+        home: LocationKey::PlayerSlot(1, slot),
+        place: PlaceKey::Player(1),
+        parent: 0,
+        missing_since_tick: None,
+    }
+}
+
+#[test]
+fn snapshot_and_wal_replay_restore_live_state_high_water_and_seals() {
+    let scratch = Scratch::new();
+    let dir = scratch.storage();
+    let period = Duration::from_secs(1);
+    let (mut state, mut allocator, mut writer, post_crash) = wal::open(&dir, 0, period).unwrap();
+    assert!(!post_crash);
+    let id = allocator.reserve(3).unwrap().start;
+    state.set_active(id, entry(0));
+    state.set_active(id + 1, entry(1));
+    let seal = RecordKind::Seal {
+        place: PlaceKey::Player(1),
+        ids: [id, id + 1].into(),
+    };
+    state.apply(1, &seal);
+    writer.checkpoint(&state, false).unwrap();
+    writer
+        .append(
+            2,
+            vec![
+                RecordKind::Move {
+                    id,
+                    entry: entry(2),
+                },
+                RecordKind::Retire { id: id + 1 },
+                RecordKind::Move {
+                    id: id + 2,
+                    entry: entry(3),
+                },
+            ],
+        )
+        .unwrap();
+    drop(writer);
+    drop(allocator);
+
+    let (replayed, _, _, post_crash) = wal::open(&dir, 0, period).unwrap();
+    assert!(post_crash);
+    assert_eq!(replayed.active.len(), 2);
+    assert_eq!(replayed.active[&id].home, LocationKey::PlayerSlot(1, 2));
+    assert_eq!(
+        replayed.active[&(id + 2)].home,
+        LocationKey::PlayerSlot(1, 3)
+    );
+    assert_eq!(replayed.high_water_seq, id + 2);
+    let sealed = &replayed.sealed_places[&PlaceKey::Player(1)];
+    assert!(sealed.sealed);
+    assert_eq!(sealed.ids, [id, id + 1].into());
+}
+
+#[test]
+fn reopen_recovers_torn_tail_and_crc_damage_and_tags_alerts() {
+    for corrupt_crc in [false, true] {
+        let scratch = Scratch::new();
+        let dir = scratch.storage();
+        let (mut state, mut allocator, mut writer, _) =
+            wal::open(&dir, 0, Duration::from_secs(1)).unwrap();
+        let id = allocator.reserve(2).unwrap().start;
+        state.set_active(id, entry(0));
+        writer.checkpoint(&state, false).unwrap();
+        writer
+            .append(
+                2,
+                vec![
+                    RecordKind::Consume { id },
+                    RecordKind::Move {
+                        id: id + 1,
+                        entry: entry(1),
+                    },
+                ],
+            )
+            .unwrap();
+        drop(writer);
+        // Isolate recovery of the tail from detection of an unclean allocator shutdown.
+        allocator.clean_shutdown().unwrap();
+        drop(allocator);
+
+        let path = dir.join("wal.log");
+        let mut bytes = fs::read(&path).unwrap();
+        let mut from = 0;
+        let mut starts = Vec::new();
+        while from < bytes.len() {
+            starts.push(from);
+            let len = u32::from_le_bytes(bytes[from + 1..from + 5].try_into().unwrap()) as usize;
+            from += len + 9;
+        }
+        assert_eq!(starts.len(), 3);
+        let good_len = starts[2];
+        if corrupt_crc {
+            *bytes.last_mut().unwrap() ^= 1;
+        } else {
+            bytes.truncate(bytes.len() - 2);
+        }
+        fs::write(&path, bytes).unwrap();
+        let ledger = scratch.ledger();
+        assert_eq!(fs::metadata(&path).unwrap().len(), good_len as u64);
+        view(&*ledger, 3, Pass::Load, 1, &[totem(id, slot(1, 0))]);
+        assert!(assert_alert(&*ledger, id, AlertKind::Resurrection).post_crash);
+    }
+}
+
+#[test]
+fn reserved_ids_never_repeat_after_unclean_reopen() {
+    let scratch = Scratch::new();
+    let dir = scratch.storage();
+    let period = Duration::from_secs(1);
+    let (_, mut allocator, writer, _) = wal::open(&dir, 19, period).unwrap();
+    let first = allocator.reserve(7).unwrap();
+    assert_eq!(first, StackId::new(19, 1).raw()..StackId::new(19, 8).raw());
+    assert!(wal::open(&dir, 19, period).is_err());
+    drop(writer);
+    drop(allocator);
+
+    let (_, mut allocator, _writer, post_crash) = wal::open(&dir, 19, period).unwrap();
+    let second = allocator.reserve(7).unwrap();
+    assert!(post_crash);
+    assert_eq!(second.start, StackId::new(19, 4097).raw());
+    assert!(second.start > first.end);
+}
+
+#[test]
+fn snapshot_rename_before_wal_truncate_does_not_replay_old_records() {
+    let scratch = Scratch::new();
+    let dir = scratch.storage();
+    let period = Duration::from_secs(1);
+    let (_, mut allocator, writer, _) = wal::open(&dir, 0, period).unwrap();
+    let id = allocator.reserve(1).unwrap().start;
+    writer
+        .append(
+            1,
+            vec![
+                RecordKind::Move {
+                    id,
+                    entry: entry(0),
+                },
+                RecordKind::Consume { id },
+            ],
+        )
+        .unwrap();
+    drop(writer);
+    drop(allocator);
+
+    let path = dir.join("wal.log");
+    let old_wal = fs::read(&path).unwrap();
+    let (state, allocator, mut writer, _) = wal::open(&dir, 0, period).unwrap();
+    writer.checkpoint(&state, false).unwrap();
+    drop(writer);
+    drop(allocator);
+    fs::write(path, old_wal).unwrap();
+
+    let ledger = scratch.ledger();
+    view(&*ledger, 2, Pass::Load, 1, &[totem(id, slot(1, 0))]);
+    let alert = assert_alert(&*ledger, id, AlertKind::Resurrection);
+    assert!(
+        alert.detail.contains("unknown"),
+        "old WAL must be skipped: {alert:?}"
+    );
+}
+
+#[test]
+#[ignore = "manual latency measurement"]
+fn chest_transaction_latency() {
+    let scratch = Scratch::new();
+    let ledger = scratch.ledger();
+    let before: Vec<_> = ledger
+        .reserve(54)
+        .zip(0..54)
+        .map(|(id, slot)| {
+            totem(
+                id,
+                Location::Block {
+                    dim: 0,
+                    pos: [0, 64, 0],
+                    slot,
+                },
+            )
+        })
+        .collect();
+    let mut after = before.clone();
+    after[0].id = before[1].id;
+    after[1].id = before[0].id;
+    ledger.census(&Census {
+        tick: 0,
+        pass: Pass::Load,
+        place: Place::Chunk {
+            dim: 0,
+            cx: 0,
+            cz: 0,
+        },
+        held: &before,
+    });
+    let mut samples = Vec::with_capacity(20_000);
+    for tick in 1..=21_000 {
+        let (a, b) = if tick % 2 == 1 {
+            (&before, &after)
+        } else {
+            (&after, &before)
+        };
+        let t = transaction(tick, a, b);
+        let start = Instant::now();
+        let verdict = std::hint::black_box(ledger.transaction(&t));
+        let elapsed = start.elapsed().as_nanos();
+        assert_eq!(verdict, Verdict::Allow);
+        if tick > 1000 {
+            samples.push(elapsed);
+        }
+    }
+    assert!(drain(&*ledger).is_empty());
+    samples.sort_unstable();
+    let percentile = |p| samples[samples.len() * p / 100];
+    println!(
+        "54 tracked chest slots, 20,000 swaps (ns) median={} p95={} p99={}",
+        percentile(50),
+        percentile(95),
+        percentile(99)
+    );
+}

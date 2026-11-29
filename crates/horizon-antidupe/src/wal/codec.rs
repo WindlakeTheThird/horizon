@@ -1,0 +1,573 @@
+//! Stable binary payloads inside the CRC-framed storage files.
+use super::{RecordKind, VERSION, invalid};
+use crate::ledger::{ActiveEntry, LocationKey, PendingCollision, PlaceKey, SealedState, State};
+use horizon_core::provenance::{Actor, MintSource};
+use std::{
+    collections::{HashMap, HashSet},
+    io,
+    sync::Arc,
+};
+
+#[derive(Default)]
+struct Encode(Vec<u8>);
+struct Decode<'a>(&'a [u8]);
+
+macro_rules! integer {
+    ($ty:ident) => {
+        impl Encode {
+            fn $ty(&mut self, n: $ty) {
+                self.0.extend_from_slice(&n.to_le_bytes());
+            }
+        }
+
+        impl Decode<'_> {
+            fn $ty(&mut self) -> io::Result<$ty> {
+                Ok(<$ty>::from_le_bytes(
+                    self.take(size_of::<$ty>())?.try_into().unwrap(),
+                ))
+            }
+        }
+    };
+}
+
+integer!(u8);
+integer!(u16);
+integer!(u32);
+integer!(u64);
+integer!(u128);
+integer!(i32);
+
+impl Encode {
+    fn len(&mut self, len: usize) -> io::Result<()> {
+        self.u32(
+            u32::try_from(len).map_err(|_| invalid("anti-dupe storage collection is too large"))?,
+        );
+        Ok(())
+    }
+
+    fn string(&mut self, string: &str) -> io::Result<()> {
+        self.len(string.len())?;
+        self.0.extend_from_slice(string.as_bytes());
+        Ok(())
+    }
+
+    fn loc(&mut self, loc: LocationKey) {
+        match loc {
+            LocationKey::PlayerSlot(player, slot) => {
+                self.u8(0);
+                self.u128(player);
+                self.u16(slot);
+            }
+            LocationKey::EnderChest(player, slot) => {
+                self.u8(1);
+                self.u128(player);
+                self.u16(slot);
+            }
+            LocationKey::Block(dim, pos, slot) => {
+                self.u8(2);
+                self.u32(dim);
+                for point in pos {
+                    self.i32(point);
+                }
+                self.u16(slot);
+            }
+            LocationKey::Entity(uuid, slot) => {
+                self.u8(3);
+                self.u128(uuid);
+                self.u16(slot);
+            }
+            LocationKey::Nested(parent, index) => {
+                self.u8(4);
+                self.u64(parent);
+                self.u16(index);
+            }
+        }
+    }
+
+    fn place(&mut self, place: &PlaceKey) -> io::Result<()> {
+        match place {
+            PlaceKey::Player(player) => {
+                self.u8(0);
+                self.u128(*player);
+            }
+            PlaceKey::Chunk(dim, x, z) | PlaceKey::EntityChunk(dim, x, z) => {
+                self.u8(if matches!(place, PlaceKey::Chunk(..)) {
+                    1
+                } else {
+                    2
+                });
+                self.u32(*dim);
+                self.i32(*x);
+                self.i32(*z);
+            }
+            PlaceKey::Mod(name) => {
+                self.u8(3);
+                self.string(name)?;
+            }
+            PlaceKey::Entity(uuid) => {
+                self.u8(4);
+                self.u128(*uuid);
+            }
+            PlaceKey::Nested(parent) => {
+                self.u8(5);
+                self.u64(*parent);
+            }
+        }
+        Ok(())
+    }
+
+    fn actor(&mut self, actor: Option<Actor>) -> io::Result<()> {
+        match actor {
+            None => self.u8(0),
+            Some(Actor::Server) => self.u8(1),
+            Some(Actor::Mod) => self.u8(2),
+            Some(Actor::Player { uuid, creative, op }) => {
+                self.u8(3);
+                self.u128(uuid);
+                self.u8(creative.into());
+                self.u8(op);
+            }
+            Some(Actor::Command { by: None }) => self.u8(4),
+            Some(Actor::Command { by: Some(uuid) }) => {
+                self.u8(5);
+                self.u128(uuid);
+            }
+            _ => return Err(invalid("unsupported anti-dupe actor")),
+        }
+        Ok(())
+    }
+
+    fn source(&mut self, source: MintSource) -> io::Result<()> {
+        self.u8(match source {
+            MintSource::Unattributed => 0,
+            MintSource::Adopted => 1,
+            MintSource::Creative => 2,
+            MintSource::Command => 3,
+            MintSource::Copy => 4,
+            MintSource::Mod => 5,
+            MintSource::Menu(_) => 6,
+            _ => return Err(invalid("unsupported anti-dupe mint source")),
+        });
+        if let MintSource::Menu(menu) = source {
+            self.i32(menu);
+        }
+        Ok(())
+    }
+
+    fn entry(&mut self, entry: &ActiveEntry) -> io::Result<()> {
+        self.u32(entry.count);
+        self.loc(entry.home);
+        let derived = entry.home.place() == entry.place;
+        let flags = u8::from(!derived)
+            | (u8::from(entry.parent != 0) << 1)
+            | (u8::from(entry.missing_since_tick.is_some()) << 2);
+        self.u8(flags);
+        if !derived {
+            self.place(&entry.place)?;
+        }
+        if entry.parent != 0 {
+            self.u64(entry.parent);
+        }
+        if let Some(tick) = entry.missing_since_tick {
+            self.u64(tick);
+        }
+        Ok(())
+    }
+
+    fn ids(&mut self, ids: &HashSet<u64>) -> io::Result<()> {
+        self.len(ids.len())?;
+        for id in ids {
+            self.u64(*id);
+        }
+        Ok(())
+    }
+
+    fn sight(&mut self, sight: &PendingCollision) -> io::Result<()> {
+        self.string(&sight.candidate.item)?;
+        self.entry(&sight.candidate)?;
+        self.actor(sight.actor)
+    }
+}
+
+impl<'a> Decode<'a> {
+    fn take(&mut self, len: usize) -> io::Result<&'a [u8]> {
+        let (result, rest) = self
+            .0
+            .split_at_checked(len)
+            .ok_or_else(|| invalid("truncated anti-dupe payload"))?;
+        self.0 = rest;
+        Ok(result)
+    }
+
+    fn count(&mut self, min_bytes: usize) -> io::Result<usize> {
+        let count = self.u32()? as usize;
+        if count > self.0.len() / min_bytes {
+            return Err(invalid("anti-dupe collection exceeds remaining payload"));
+        }
+        Ok(count)
+    }
+
+    fn done(self) -> io::Result<()> {
+        if !self.0.is_empty() {
+            return Err(invalid("extra bytes in anti-dupe payload"));
+        }
+        Ok(())
+    }
+
+    fn bool(&mut self) -> io::Result<bool> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(invalid("invalid anti-dupe boolean")),
+        }
+    }
+
+    fn string(&mut self) -> io::Result<Arc<str>> {
+        let len = self.count(1)?;
+        let text = std::str::from_utf8(self.take(len)?).map_err(invalid_utf8)?;
+        Ok(Arc::from(text))
+    }
+
+    fn loc(&mut self) -> io::Result<LocationKey> {
+        Ok(match self.u8()? {
+            0 => LocationKey::PlayerSlot(self.u128()?, self.u16()?),
+            1 => LocationKey::EnderChest(self.u128()?, self.u16()?),
+            2 => LocationKey::Block(
+                self.u32()?,
+                [self.i32()?, self.i32()?, self.i32()?],
+                self.u16()?,
+            ),
+            3 => LocationKey::Entity(self.u128()?, self.u16()?),
+            4 => LocationKey::Nested(self.u64()?, self.u16()?),
+            _ => return Err(invalid("unsupported anti-dupe location")),
+        })
+    }
+
+    fn place(&mut self) -> io::Result<PlaceKey> {
+        Ok(match self.u8()? {
+            0 => PlaceKey::Player(self.u128()?),
+            1 => PlaceKey::Chunk(self.u32()?, self.i32()?, self.i32()?),
+            2 => PlaceKey::EntityChunk(self.u32()?, self.i32()?, self.i32()?),
+            3 => PlaceKey::Mod(self.string()?),
+            4 => PlaceKey::Entity(self.u128()?),
+            5 => PlaceKey::Nested(self.u64()?),
+            _ => return Err(invalid("unsupported anti-dupe place")),
+        })
+    }
+
+    fn actor(&mut self) -> io::Result<Option<Actor>> {
+        Ok(Some(match self.u8()? {
+            0 => return Ok(None),
+            1 => Actor::Server,
+            2 => Actor::Mod,
+            3 => Actor::Player {
+                uuid: self.u128()?,
+                creative: self.bool()?,
+                op: self.u8()?,
+            },
+            4 => Actor::Command { by: None },
+            5 => Actor::Command {
+                by: Some(self.u128()?),
+            },
+            _ => return Err(invalid("unsupported anti-dupe actor")),
+        }))
+    }
+
+    fn source(&mut self) -> io::Result<MintSource> {
+        Ok(match self.u8()? {
+            0 => MintSource::Unattributed,
+            1 => MintSource::Adopted,
+            2 => MintSource::Creative,
+            3 => MintSource::Command,
+            4 => MintSource::Copy,
+            5 => MintSource::Mod,
+            6 => MintSource::Menu(self.i32()?),
+            _ => return Err(invalid("unsupported anti-dupe mint source")),
+        })
+    }
+
+    fn entry(&mut self, item: Arc<str>) -> io::Result<ActiveEntry> {
+        let count = self.u32()?;
+        let home = self.loc()?;
+        let flags = self.u8()?;
+        if flags & !7 != 0 {
+            return Err(invalid("unsupported anti-dupe entry flags"));
+        }
+        Ok(ActiveEntry {
+            item,
+            count,
+            home,
+            place: if flags & 1 == 0 {
+                home.place()
+            } else {
+                self.place()?
+            },
+            parent: if flags & 2 == 0 { 0 } else { self.u64()? },
+            missing_since_tick: if flags & 4 == 0 {
+                None
+            } else {
+                Some(self.u64()?)
+            },
+        })
+    }
+
+    fn inline_entry(&mut self) -> io::Result<ActiveEntry> {
+        let item = self.string()?;
+        self.entry(item)
+    }
+
+    fn ids(&mut self) -> io::Result<HashSet<u64>> {
+        let count = self.count(8)?;
+        (0..count).map(|_| self.u64()).collect()
+    }
+
+    fn sight(&mut self) -> io::Result<PendingCollision> {
+        Ok(PendingCollision {
+            candidate: self.inline_entry()?,
+            actor: self.actor()?,
+        })
+    }
+}
+
+fn invalid_utf8(err: std::str::Utf8Error) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, err)
+}
+
+pub(super) fn marker(generation: u64) -> Vec<u8> {
+    let mut writer = Encode(vec![255]);
+    writer.u64(generation);
+    writer.0
+}
+
+pub(super) fn read_marker(bytes: &[u8]) -> io::Result<u64> {
+    let mut reader = Decode(bytes);
+    if reader.u8()? != 255 {
+        return Err(invalid("missing anti-dupe WAL generation marker"));
+    }
+    let generation = reader.u64()?;
+    reader.done()?;
+    Ok(generation)
+}
+
+pub(super) fn record(tick: u64, wall_ms: u64, record: &RecordKind) -> io::Result<Vec<u8>> {
+    let mut out = Encode(Vec::with_capacity(96));
+    out.u64(tick);
+    out.u64(wall_ms);
+    match record {
+        RecordKind::Mint {
+            id,
+            entry,
+            source,
+            actor,
+        }
+        | RecordKind::Split {
+            id,
+            entry,
+            source,
+            actor,
+        } => {
+            out.u8(u8::from(matches!(record, RecordKind::Split { .. })));
+            out.u64(*id);
+            out.string(&entry.item)?;
+            out.entry(entry)?;
+            out.source(*source)?;
+            out.actor(*actor)?;
+        }
+        RecordKind::Merge { id, into } => {
+            out.u8(2);
+            out.u64(*id);
+            out.u64(*into);
+        }
+        RecordKind::Move { id, entry } => {
+            out.u8(3);
+            out.u64(*id);
+            out.string(&entry.item)?;
+            out.entry(entry)?;
+        }
+        RecordKind::Consume { id } => {
+            out.u8(4);
+            out.u64(*id);
+        }
+        RecordKind::Load {
+            place,
+            ids,
+            unloaded,
+        } => {
+            out.u8(5);
+            out.place(place)?;
+            out.ids(ids)?;
+            out.u8((*unloaded).into());
+        }
+        RecordKind::Seal { place, ids } => {
+            out.u8(6);
+            out.place(place)?;
+            out.ids(ids)?;
+        }
+        RecordKind::Retire { id } => {
+            out.u8(7);
+            out.u64(*id);
+        }
+        RecordKind::Pending { id, sight } => {
+            out.u8(8);
+            out.u64(*id);
+            out.sight(sight)?;
+        }
+        RecordKind::ClearPending { id } => {
+            out.u8(9);
+            out.u64(*id);
+        }
+    }
+    Ok(out.0)
+}
+
+pub(super) fn read_record(bytes: &[u8]) -> io::Result<(u64, RecordKind)> {
+    let mut reader = Decode(bytes);
+    let tick = reader.u64()?;
+    let _wall_ms = reader.u64()?;
+    let tag = reader.u8()?;
+    let record = match tag {
+        0 | 1 => {
+            let id = reader.u64()?;
+            let entry = reader.inline_entry()?;
+            let source = reader.source()?;
+            let actor = reader.actor()?;
+            if tag == 0 {
+                RecordKind::Mint {
+                    id,
+                    entry,
+                    source,
+                    actor,
+                }
+            } else {
+                RecordKind::Split {
+                    id,
+                    entry,
+                    source,
+                    actor,
+                }
+            }
+        }
+        2 => RecordKind::Merge {
+            id: reader.u64()?,
+            into: reader.u64()?,
+        },
+        3 => RecordKind::Move {
+            id: reader.u64()?,
+            entry: reader.inline_entry()?,
+        },
+        4 => RecordKind::Consume { id: reader.u64()? },
+        5 => RecordKind::Load {
+            place: reader.place()?,
+            ids: reader.ids()?,
+            unloaded: reader.bool()?,
+        },
+        6 => RecordKind::Seal {
+            place: reader.place()?,
+            ids: reader.ids()?,
+        },
+        7 => RecordKind::Retire { id: reader.u64()? },
+        8 => RecordKind::Pending {
+            id: reader.u64()?,
+            sight: reader.sight()?,
+        },
+        9 => RecordKind::ClearPending { id: reader.u64()? },
+        _ => return Err(invalid("unsupported anti-dupe WAL record")),
+    };
+    reader.done()?;
+    Ok((tick, record))
+}
+
+pub(super) fn snapshot(state: &State) -> io::Result<Vec<u8>> {
+    let mut out = Encode(Vec::with_capacity(state.active.len().saturating_mul(40)));
+    out.u16(state.instance);
+    out.u64(state.high_water_seq);
+    let mut items = HashMap::<&str, usize>::new();
+    let mut names = Vec::new();
+    for entry in state.active.values() {
+        items.entry(&entry.item).or_insert_with(|| {
+            names.push(&entry.item);
+            names.len() - 1
+        });
+    }
+    out.len(names.len())?;
+    for item in names {
+        out.string(item)?;
+    }
+    out.len(state.active.len())?;
+    for (&id, entry) in &state.active {
+        out.u64(id);
+        out.len(items[entry.item.as_ref()])?;
+        out.entry(entry)?;
+    }
+    out.len(state.sealed_places.len())?;
+    for (place, saved) in &state.sealed_places {
+        out.place(place)?;
+        out.u8(saved.sealed.into());
+        out.ids(&saved.ids)?;
+    }
+    out.len(state.pending_collisions.len())?;
+    for (&id, sights) in &state.pending_collisions {
+        out.u64(id);
+        out.len(sights.len())?;
+        for sight in sights {
+            out.sight(sight)?;
+        }
+    }
+    Ok(out.0)
+}
+
+pub(super) fn read_snapshot(bytes: &[u8], instance: u16) -> io::Result<(State, u64)> {
+    let mut reader = Decode(bytes);
+    if reader.u8()? != VERSION {
+        return Err(invalid("unsupported anti-dupe snapshot version"));
+    }
+    let generation = reader.u64()?;
+    if reader.u16()? != instance {
+        return Err(invalid(
+            "anti-dupe snapshot belongs to a different instance",
+        ));
+    }
+    let mut state = State::new(instance);
+    let high_water_seq = reader.u64()?;
+    state.high_water_seq = high_water_seq;
+    let count = reader.count(4)?;
+    let items = (0..count)
+        .map(|_| reader.string())
+        .collect::<io::Result<Vec<_>>>()?;
+    let count = reader.count(8 + 4 + 4 + 11 + 1)?;
+    for _ in 0..count {
+        let id = reader.u64()?;
+        let item = items
+            .get(reader.u32()? as usize)
+            .ok_or_else(|| invalid("anti-dupe snapshot item index is out of bounds"))?;
+        state.set_active(id, reader.entry(item.clone())?);
+    }
+    if state.high_water_seq != high_water_seq {
+        return Err(invalid("anti-dupe snapshot has an invalid high-water mark"));
+    }
+    let count = reader.count(6)?;
+    for _ in 0..count {
+        let place = reader.place()?;
+        let saved = SealedState {
+            sealed: reader.bool()?,
+            ids: reader.ids()?,
+        };
+        state.sealed_places.insert(place, saved);
+    }
+    let count = reader.count(12)?;
+    for _ in 0..count {
+        let id = reader.u64()?;
+        let count = reader.count(21)?;
+        if count == 0 || !state.active.contains_key(&id) {
+            return Err(invalid(
+                "anti-dupe snapshot has an invalid pending collision",
+            ));
+        }
+        let sights = (0..count)
+            .map(|_| reader.sight())
+            .collect::<io::Result<Vec<_>>>()?;
+        state.pending_collisions.insert(id, sights);
+    }
+    reader.done()?;
+    Ok((state, generation))
+}
