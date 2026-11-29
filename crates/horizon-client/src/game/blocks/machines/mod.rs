@@ -979,14 +979,15 @@ impl Game<'_> {
 
         let mut success = false;
         let mut filled_empty = false;
-        let mut pot = if view.kind == Kind::Pot {
+        let pot_slot = view.kind == Kind::Pot;
+        let mut pot = if pot_slot {
             let pos = view.parts[0].0;
             let Some(tag) = spill::saved_entity(&self.world, [pos.0, pos.1, pos.2])
                 .or_else(|| self.pot_data([pos.0, pos.1, pos.2]))
             else {
                 return (Some(stack), false);
             };
-            let item = pot_item(&tag, self.items());
+            let item = self.pot_item_for_transfer(&tag);
             Some((tag, item))
         } else {
             None
@@ -1007,11 +1008,14 @@ impl Game<'_> {
             None => {
                 // HopperBlockEntity.setItem limits the accepted stack, then
                 // tryMoveInItem consumes the input even when it exceeded that limit.
-                *target = Some(ItemStack {
-                    count: stack.count.min(max),
-                    ..stack.clone()
-                });
+                let count = stack.count.min(max);
+                let mut inserted = stack.clone();
+                inserted.count = count;
                 stack.count = if restricted { stack.count.saturating_sub(max) } else { 0 };
+                if pot_slot && stack.count > 0 {
+                    inserted.stack_id = horizon_core::provenance::StackId::NONE;
+                }
+                *target = Some(inserted);
                 success = true;
                 filled_empty = true;
             }
@@ -1029,15 +1033,7 @@ impl Game<'_> {
         }
         if success && let Some((mut tag, item)) = pot {
             let pos = view.parts[0].0;
-            if let Tag::Compound(map) = &mut tag {
-                if let Some(item) = item {
-                    map.insert("item".into(), save::item_to_nbt(&item));
-                } else {
-                    map.remove(&"item".into());
-                }
-            }
-            spill::put_saved_entity(&mut self.world, [pos.0, pos.1, pos.2], tag);
-            self.mark_block_entity_updated(pos);
+            self.pot_store(pos, &mut tag, item);
         }
         // tryMoveInItem's setItem on an empty slot: AbstractFurnaceBlockEntity.setItem restarts
         // the cooking for a new input (a merge only grows the stack, and keeps it).
@@ -1101,14 +1097,15 @@ impl Game<'_> {
     /// `ContainerSingleItem.removeItem(0, 1)` on a decorated pot's saved slot.
     fn pot_take_one(&mut self, pos: Pos) -> Option<ItemStack> {
         let mut tag = spill::saved_entity(&self.world, [pos.0, pos.1, pos.2])?;
-        let mut item = pot_item(&tag, self.items())?;
+        let mut item = self.pot_item_for_transfer(&tag)?;
         if item.count == 0 {
             return None;
         }
-        let one = ItemStack {
-            count: 1,
-            ..item.clone()
-        };
+        let mut one = item.clone();
+        one.count = 1;
+        if item.count > 1 {
+            one.stack_id = horizon_core::provenance::StackId::NONE;
+        }
         item.count -= 1;
         self.pot_store(pos, &mut tag, (item.count > 0).then_some(item));
         Some(one)
@@ -1118,7 +1115,7 @@ impl Game<'_> {
         let Some(mut tag) = spill::saved_entity(&self.world, [pos.0, pos.1, pos.2]) else {
             return;
         };
-        let item = match pot_item(&tag, self.items()) {
+        let item = match self.pot_item_for_transfer(&tag) {
             Some(mut current) => {
                 current.count += one.count;
                 current
@@ -1127,12 +1124,24 @@ impl Game<'_> {
         };
         self.pot_store(pos, &mut tag, Some(item));
     }
+    pub(super) fn pot_item_for_transfer(&self, tag: &Tag) -> Option<ItemStack> {
+        horizon_client::lan::provenance::maybe_disk_codec(self.provenance_on(), || {
+            pot_item(tag, self.items())
+        })
+    }
+
     /// Write a pot's saved item slot, keeping the tag's other metadata.
-    fn pot_store(&mut self, pos: Pos, tag: &mut Tag, item: Option<ItemStack>) {
+    pub(super) fn pot_store(&mut self, pos: Pos, tag: &mut Tag, item: Option<ItemStack>) {
+        let provenance = self.provenance_on();
         if let Tag::Compound(map) = tag {
             match item {
                 Some(item) => {
-                    map.insert("item".into(), save::item_to_nbt(&item));
+                    map.insert(
+                        "item".into(),
+                        horizon_client::lan::provenance::maybe_disk_codec(provenance, || {
+                            save::item_to_nbt(&item)
+                        }),
+                    );
                 }
                 None => {
                     map.remove(&"item".into());
@@ -3554,6 +3563,49 @@ mod pot_signal_tests;
 mod tests {
     use super::*;
     use crate::game::game_tests::tests::server_game;
+
+    #[test]
+    #[ignore = "daily"]
+    fn provenance_hopper_merge_preserves_the_pot_stack_identity() {
+        use crate::game::native_guest_turn_tests::with_guests;
+        use horizon_core::provenance::{Loaded, StackId};
+        with_guests(|game| {
+            let dir = tempfile::tempdir().unwrap();
+            let Loaded::Active(sink) = horizon_antidupe::load_from_server_toml(
+                "[antidupe]\nenabled=true\ntrack='all'\nlog=''",
+                dir.path(),
+            ) else {
+                panic!("ledger did not open");
+            };
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .set_provenance(Some(sink.clone()));
+            game.build_registries();
+            game.set_allow_commands(true);
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
+            game.block_ticks
+                .add_empty_chunk(BlockPos::new(0, 0, 0).chunk())
+                .unwrap();
+            assert!(game.run_command("setblock 4 64 5 hopper[facing=east,enabled=true]{Items:[{Slot:0b,id:\"minecraft:diamond\",count:2}],TransferCooldown:0}"));
+            assert!(game.run_command("setblock 5 64 5 decorated_pot"));
+            let mut tag = game.pot_data([5, 64, 5]).unwrap();
+            let mut item = ItemStack::new("minecraft:diamond", 3);
+            item.stack_id = StackId::from_raw(sink.reserve(1).start);
+            game.pot_store((5, 64, 5), &mut tag, Some(item.clone()));
+
+            game.world.game_time += 1;
+            game.tick_hopper((4, 64, 5));
+
+            let tag = spill::saved_entity(&game.world, [5, 64, 5]).unwrap();
+            let merged = game.pot_item_for_transfer(&tag).unwrap();
+            assert_eq!(merged.count, 4);
+            assert!(merged.stack_id.same_id(item.stack_id));
+        });
+    }
 
     #[test]
     #[ignore = "daily"]

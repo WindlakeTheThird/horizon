@@ -5,7 +5,7 @@ use std::{
     time::Instant,
 };
 
-const BUCKET_S: u64 = 10;
+const BUCKET_S: usize = 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Subject {
@@ -40,22 +40,38 @@ type Key = (Subject, usize);
 #[derive(Default)]
 struct Window {
     // Only nonempty buckets are stored. The front is replaced as buckets expire.
-    buckets: VecDeque<(u64, u64)>,
+    buckets: VecDeque<(u64, [u64; BUCKET_S])>,
     total: u64,
     touched: u64,
     alerted: Option<u64>,
 }
 
 impl Window {
-    fn expire(&mut self, oldest: u64) {
+    fn expire(&mut self, first_second: u64) {
+        let (oldest, boundary) = bucket_position(first_second);
         while self
             .buckets
             .front()
             .is_some_and(|&(bucket, _)| bucket < oldest)
         {
-            self.total -= self.buckets.pop_front().unwrap().1;
+            let (_, counts) = self.buckets.pop_front().unwrap();
+            self.total -= counts.into_iter().sum::<u64>();
+        }
+        if let Some((bucket, counts)) = self.buckets.front_mut()
+            && *bucket == oldest
+        {
+            for count in &mut counts[..boundary] {
+                self.total -= std::mem::take(count);
+            }
         }
     }
+}
+
+fn bucket_position(second: u64) -> (u64, usize) {
+    (
+        second / BUCKET_S as u64,
+        (second % BUCKET_S as u64) as usize,
+    )
 }
 
 pub(crate) struct VelocityTracker {
@@ -90,8 +106,8 @@ impl VelocityTracker {
         }
     }
 
-    fn oldest_bucket(&self, now: u64) -> u64 {
-        (now / BUCKET_S + 1).saturating_sub(self.window_s.div_ceil(BUCKET_S))
+    fn first_second(&self, now: u64) -> u64 {
+        now.saturating_sub(self.window_s - 1)
     }
 
     fn evict(&mut self, now: u64) {
@@ -111,8 +127,8 @@ impl VelocityTracker {
 
     fn record_at(&mut self, m: &Minted, now: u64) -> Vec<String> {
         self.evict(now);
-        let oldest = self.oldest_bucket(now);
-        let bucket = now / BUCKET_S;
+        let oldest = self.first_second(now);
+        let (bucket, second) = bucket_position(now);
         let mut alerts = Vec::new();
         for &index in self.by_item.get(m.item.as_ref()).into_iter().flatten() {
             let rule = &self.rules[index];
@@ -130,13 +146,14 @@ impl VelocityTracker {
             self.expiry.insert((now, key));
             window.touched = now;
             window.expire(oldest);
-            if let Some((last, count)) = window.buckets.back_mut()
-                && *last == bucket
+            if window
+                .buckets
+                .back()
+                .is_none_or(|(last, _)| *last != bucket)
             {
-                *count += u64::from(m.count);
-            } else {
-                window.buckets.push_back((bucket, u64::from(m.count)));
+                window.buckets.push_back((bucket, [0; BUCKET_S]));
             }
+            window.buckets.back_mut().unwrap().1[second] += u64::from(m.count);
             window.total += u64::from(m.count);
             if window.total > u64::from(rule.max)
                 && window.alerted.is_none_or(|at| now - at >= self.window_s)
@@ -157,7 +174,7 @@ impl VelocityTracker {
     pub(crate) fn top(&mut self) -> Vec<String> {
         let now = self.start.elapsed().as_secs();
         self.evict(now);
-        let oldest = self.oldest_bucket(now);
+        let oldest = self.first_second(now);
         let mut top: Vec<_> = self
             .windows
             .iter_mut()
@@ -185,6 +202,29 @@ impl VelocityTracker {
 mod tests {
     use super::*;
     use horizon_core::provenance::{MintSource, StackId};
+
+    #[test]
+    fn provenance_velocity_keeps_the_unexpired_part_of_the_boundary_bucket() {
+        let mut tracker = VelocityTracker::new(&VelocityConfig::default());
+        let mut mint = Minted {
+            tick: 0,
+            id: StackId::NONE,
+            item: "minecraft:diamond".into(),
+            count: 256,
+            source: MintSource::BlockBreak,
+            actor: Actor::Player {
+                uuid: 7,
+                creative: false,
+                op: 0,
+            },
+            at: Location::PlayerSlot { player: 7, slot: 0 },
+        };
+        assert!(tracker.record_at(&mint, 9).is_empty());
+        mint.count = 1;
+        assert_eq!(tracker.record_at(&mint, 600).len(), 1);
+        tracker.record_at(&mint, 609);
+        assert_eq!(tracker.windows.values().next().unwrap().total, 2);
+    }
 
     #[test]
     fn provenance_velocity_respects_source_window_and_expiry() {

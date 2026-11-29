@@ -5,7 +5,13 @@ use horizon_core::provenance::{
     Actor, Cause, Census, Flush, Held, Location, MintSource, Minted, Origin, Pass, Place, Policy,
     Query, Report, Sink, StackId, Transaction,
 };
-use std::sync::Arc;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+const REPORT_TTL: Duration = Duration::from_secs(30);
+const MAX_PENDING_REPORTS: usize = 64;
 
 pub fn maybe_disk_codec<R>(active: bool, f: impl FnOnce() -> R) -> R {
     if active {
@@ -21,7 +27,7 @@ pub struct ProvenanceHost {
     ids: std::sync::Mutex<(u64, u64)>,
     minted_items: FxHashSet<Arc<str>>,
     next_ticket: u64,
-    pending_reports: std::collections::HashMap<u64, ProvenanceRequester>,
+    pending_reports: std::collections::HashMap<u64, (ProvenanceRequester, Instant)>,
 }
 
 impl ProvenanceHost {
@@ -42,6 +48,11 @@ impl ProvenanceHost {
             next_ticket: 0,
             pending_reports: Default::default(),
         }
+    }
+
+    fn expire_reports(&mut self, now: Instant) {
+        self.pending_reports
+            .retain(|_, (_, issued)| now.saturating_duration_since(*issued) < REPORT_TTL);
     }
 
     fn mint(&self) -> StackId {
@@ -169,11 +180,19 @@ impl Hub {
         query: &Query,
     ) -> Option<Report> {
         let host = self.provenance.as_mut()?;
+        let now = Instant::now();
+        host.expire_reports(now);
+        if matches!(query, Query::Trace(_)) && host.pending_reports.len() >= MAX_PENDING_REPORTS {
+            return Some(Report {
+                lines: vec!["Anti-dupe history queries are busy. Retry shortly.".into()],
+                done: true,
+            });
+        }
         host.next_ticket = host.next_ticket.wrapping_add(1);
         let ticket = host.next_ticket;
         let report = host.sink.query(ticket, query);
         if !report.done {
-            host.pending_reports.insert(ticket, requester);
+            host.pending_reports.insert(ticket, (requester, now));
         }
         Some(report)
     }
@@ -182,6 +201,7 @@ impl Hub {
         let Some(host) = self.provenance.as_mut() else {
             return;
         };
+        host.expire_reports(Instant::now());
         if host.pending_reports.is_empty() {
             return;
         }
@@ -196,12 +216,12 @@ impl Hub {
                 pending.get(&ticket).copied()
             };
             match requester {
-                Some(ProvenanceRequester::Console) => {
+                Some((ProvenanceRequester::Console, _)) => {
                     for line in &report.lines {
                         console(line);
                     }
                 }
-                Some(ProvenanceRequester::Guest { conn, uuid }) => {
+                Some((ProvenanceRequester::Guest { conn, uuid }, _)) => {
                     use horizon_protocol::packets::play::{Clientbound, SystemChat};
                     if let Some(guest) = self.guests.iter().find(|g| {
                         g.conn == conn && g.placed && g.uuid == uuid && g.permission >= permission
@@ -704,5 +724,31 @@ impl<'a> View<'a> {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod report_tests {
+    use super::*;
+
+    #[test]
+    fn provenance_pending_reports_expire_if_the_worker_never_replies() {
+        let dir = tempfile::tempdir().unwrap();
+        let horizon_core::provenance::Loaded::Active(sink) =
+            horizon_antidupe::load_from_server_toml("[antidupe]\nenabled=true\nlog=''", dir.path())
+        else {
+            panic!("ledger did not open");
+        };
+        let mut host = ProvenanceHost::new(sink);
+        let now = Instant::now();
+        host.pending_reports
+            .insert(1, (ProvenanceRequester::Console, now));
+        host.pending_reports.insert(
+            2,
+            (ProvenanceRequester::Console, now + Duration::from_secs(1)),
+        );
+        host.expire_reports(now + REPORT_TTL);
+        assert!(!host.pending_reports.contains_key(&1));
+        assert!(host.pending_reports.contains_key(&2));
     }
 }

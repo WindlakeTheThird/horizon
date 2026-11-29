@@ -57,6 +57,12 @@ impl Game<'_> {
         self.register_native_commands();
     }
 
+    pub(super) fn command_mint_actor(&self) -> Actor {
+        Actor::Command {
+            by: self.lan_acting_uuid,
+        }
+    }
+
     pub(super) fn prepare_command_mint(
         &self,
         stack: &mut horizon_client::items::ItemStack,
@@ -67,9 +73,7 @@ impl Game<'_> {
         if count.is_none() {
             clear_copied_ids(stack);
         }
-        let actor = Actor::Command {
-            by: self.lan_acting_uuid,
-        };
+        let actor = self.command_mint_actor();
         mint.prepare(
             world_items!(self),
             stack,
@@ -172,6 +176,139 @@ mod tests {
     use horizon_core::provenance::{Flush, Loaded, Sink};
     use horizon_protocol::packets::play::ContainerClick;
     use std::sync::Arc;
+
+    #[derive(Default)]
+    struct MintCapture {
+        next: std::sync::atomic::AtomicU64,
+        events: std::sync::Mutex<Vec<Minted>>,
+    }
+
+    impl Sink for MintCapture {
+        fn policy(&self) -> horizon_core::provenance::Policy {
+            let mut policy = horizon_core::provenance::Policy::default();
+            policy.track_stackables = true;
+            policy
+        }
+
+        fn reserve(&self, count: u32) -> std::ops::Range<u64> {
+            let start = 1 + self
+                .next
+                .fetch_add(u64::from(count), std::sync::atomic::Ordering::Relaxed);
+            start..start + u64::from(count)
+        }
+
+        fn transaction(
+            &self,
+            _: &horizon_core::provenance::Transaction<'_>,
+        ) -> horizon_core::provenance::Verdict {
+            horizon_core::provenance::Verdict::Allow
+        }
+
+        fn census(&self, _: &horizon_core::provenance::Census<'_>) {}
+        fn alerts(&self, _: &mut Vec<horizon_core::provenance::Alert>) {}
+        fn flush(&self, _: Flush) {}
+        fn minted(&self, event: &Minted) {
+            self.events.lock().unwrap().push(event.clone());
+        }
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn provenance_command_mints_keep_the_issuer_and_count_inventory_and_overflow() {
+        with_guests(|game| {
+            let sink = Arc::new(MintCapture::default());
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .set_provenance(Some(sink.clone()));
+            game.build_registries();
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+            let submit = |game: &mut Game<'_>, command: &str| {
+                game.run_guest_command(GuestCommand {
+                    conn: 12,
+                    permission: 4,
+                    command: command.into(),
+                    integrated: true,
+                    quiet: false,
+                })
+            };
+
+            assert!(submit(
+                game,
+                r#"loot give guest13 loot {pools:[{rolls:1,entries:[{type:"minecraft:item",name:"minecraft:diamond"}]}]}"#
+            ));
+            let loot = std::mem::take(&mut *sink.events.lock().unwrap());
+            assert_eq!(loot.len(), 1);
+            assert!(matches!(loot[0].actor, Actor::Command { by: Some(12) }));
+            assert!(matches!(loot[0].source, MintSource::Command));
+            assert_eq!(loot[0].count, 1);
+
+            game.as_guest(13, |g| {
+                g.selected = 0;
+                g.inventory
+                    .fill(Some(ItemStack::new("minecraft:stone", 64)));
+                g.inventory[0] = Some(ItemStack::new("minecraft:diamond", 63));
+            })
+            .unwrap();
+            assert!(submit(game, "give guest13 minecraft:diamond 3"));
+            let give = std::mem::take(&mut *sink.events.lock().unwrap());
+            assert_eq!(
+                give.iter().map(|event| event.count).collect::<Vec<_>>(),
+                [1, 2]
+            );
+            assert!(give.iter().all(|event| matches!(
+                event.actor,
+                Actor::Command { by: Some(12) }
+            ) && matches!(event.source, MintSource::Command)));
+            let guest = game.lan.as_ref().unwrap().hub.guest(13).unwrap();
+            assert_eq!(guest.inventory[0].as_ref().unwrap().count, 64);
+            assert!(game.dropped.iter().any(|item| item.stack.item.as_ref()
+                == "minecraft:diamond"
+                && item.stack.count == 2));
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn provenance_native_collect_mints_successful_block_loot_once() {
+        with_guests(|game| {
+            let sink = Arc::new(MintCapture::default());
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .set_provenance(Some(sink.clone()));
+            game.build_registries();
+            game.set_allow_commands(true);
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+            game.block_ticks
+                .add_empty_chunk(horizon_core::position::BlockPos::new(0, 0, 0).chunk())
+                .unwrap();
+            assert!(game.run_command("setblock 4 63 5 stone"));
+            assert!(game.run_command("setblock 4 64 5 rail"));
+            let level = game.level(game.dim.id()).unwrap();
+            let drops = game
+                .level_destroy_block(level, [4, 64, 5], true, None, true)
+                .unwrap();
+            assert_eq!(drops.len(), 1);
+            assert_eq!(&*drops[0].item, "minecraft:rail");
+            assert!(drops[0].stack_id.is_tracked());
+            assert!(game.dropped.is_empty());
+            assert!(
+                game.level_destroy_block(level, [4, 64, 5], true, None, true)
+                    .is_none()
+            );
+            let events = sink.events.lock().unwrap();
+            assert_eq!(events.len(), 1);
+            assert!(events[0].id.same_id(drops[0].stack_id));
+            assert!(matches!(events[0].source, MintSource::BlockBreak));
+        });
+    }
 
     fn assert_source(sink: &dyn Sink, stack: &ItemStack, source: MintSource) {
         assert!(stack.stack_id.is_tracked(), "{stack:?}");

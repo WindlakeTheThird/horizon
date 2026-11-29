@@ -3,7 +3,7 @@
 mod codec;
 mod history;
 
-pub(crate) use history::History;
+pub(crate) use history::{History, TRACE_CHILDREN, TraceRequest, trace_summary};
 
 use crate::ledger::{ActiveEntry, PendingCollision, PlaceKey, State, VehicleCounts, WatchedCounts};
 use horizon_core::provenance::{Actor, Cause, MintSource, Minted, StackId, Transaction};
@@ -337,9 +337,18 @@ fn replay(file: &mut File, state: &mut State, generation: u64) -> io::Result<Rep
 fn scan(
     file: &mut File,
     generation: Option<u64>,
-    mut visit: impl FnMut(Batch, RecordKind),
+    visit: impl FnMut(Batch, RecordKind),
 ) -> io::Result<Replay> {
     let len = file.metadata()?.len();
+    scan_prefix(file, len, generation, visit)
+}
+
+fn scan_prefix(
+    file: &mut File,
+    len: u64,
+    generation: Option<u64>,
+    mut visit: impl FnMut(Batch, RecordKind),
+) -> io::Result<Replay> {
     if len == 0 {
         return Ok(Replay::Reset(None));
     }
@@ -470,6 +479,7 @@ enum Work {
         records: Vec<RecordKind>,
     },
     Barrier(mpsc::Sender<io::Result<bool>>),
+    Trace(TraceRequest),
     Checkpoint {
         state: Box<State>,
         shutdown: bool,
@@ -521,6 +531,7 @@ impl Writer {
         }));
         let history = History::start(dir.join("history"))?;
         let index_writer = history.index_writer(limits)?;
+        let trace_history = history.clone();
         let worker_health = health.clone();
         let join = thread::Builder::new()
             .name("horizon-antidupe-wal".into())
@@ -532,7 +543,7 @@ impl Writer {
                     period,
                     rx,
                     worker_health,
-                    (limits, index_writer),
+                    (limits, index_writer, trace_history),
                 )
             })?;
         Ok(Self {
@@ -558,6 +569,12 @@ impl Writer {
 
     pub(crate) fn history(&self) -> &History {
         &self.history
+    }
+
+    pub(crate) fn trace(&self, request: TraceRequest) -> bool {
+        self.tx
+            .as_ref()
+            .is_some_and(|sender| sender.try_send(Work::Trace(request)).is_ok())
     }
 
     pub(crate) fn wal_bytes(&self) -> u64 {
@@ -675,7 +692,7 @@ fn run_writer(
     period: Duration,
     rx: Receiver<Work>,
     health: Arc<Mutex<WriterHealth>>,
-    (limits, index_writer): (Limits, history::IndexWriter),
+    (limits, index_writer, trace_history): (Limits, history::IndexWriter, History),
 ) {
     let mut synced_at = Instant::now();
     let mut dirty = false;
@@ -727,11 +744,28 @@ fn run_writer(
                 }
                 synced_at = Instant::now();
                 let exceeded = health.lock().unwrap().wal_bytes > limits.checkpoint;
-                let _ = ack.send(if degraded && !exceeded {
-                    Err(io::Error::other("anti-dupe WAL is degraded"))
-                } else {
-                    Ok(exceeded)
+                let _ = ack.send(Ok(degraded || exceeded));
+            }
+            Ok(Work::Trace(request)) => {
+                // The writer owns the rotation boundary. Open a separate
+                // read handle here so the query can keep that inode and only
+                // scan bytes that precede this request.
+                if dirty
+                    && !degraded
+                    && let Err(err) = wal.flush()
+                {
+                    report("WAL trace flush", &err);
+                    degraded = true;
+                }
+                let active = File::open(dir.join(WAL_FILE)).and_then(|file| {
+                    let bytes = file.metadata()?.len();
+                    Ok(history::ActiveWal {
+                        file,
+                        bytes,
+                        generation: wal_generation,
+                    })
                 });
+                trace_history.submit(request, active);
             }
             Ok(Work::Checkpoint {
                 state,
@@ -831,7 +865,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn failed_appends_are_reported_and_reopened_wal_accepts_new_batches() {
+    fn provenance_save_recovers_a_failed_below_threshold_wal() {
         let root =
             std::env::temp_dir().join(format!("horizon-antidupe-writer-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
@@ -842,7 +876,7 @@ mod tests {
             drop(writer);
             // A read-only file descriptor deterministically fails actual WAL writes.
             let readonly = File::open(root.join(WAL_FILE)).unwrap();
-            let writer = Writer::start(
+            let mut writer = Writer::start(
                 root.clone(),
                 readonly,
                 generation,
@@ -855,12 +889,16 @@ mod tests {
                 .append_batch(Batch::census(1), vec![RecordKind::Retire { id }])
                 .unwrap();
             state.apply(1, &RecordKind::Retire { id });
+            assert!(writer.wal_bytes() < MB);
+            writer.save(&mut state, false).unwrap();
             writer
-                .queue_checkpoint(&state, false)
-                .unwrap()
+                .checkpoint
+                .take()
+                .expect("degraded save queues recovery below the threshold")
                 .recv()
                 .unwrap()
                 .unwrap();
+            assert!(!writer.is_degraded());
             assert_eq!(writer.take_failures().len(), 1);
             assert!(writer.take_failures().is_empty());
             writer

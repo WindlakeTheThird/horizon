@@ -508,6 +508,7 @@ impl Game<'_> {
         let mut used: Vec<ItemStack> = Vec::new();
         let literals = &ctx.literals;
         if literals.iter().any(|l| l == "give") {
+            let issuer = self.provenance_on().then(|| self.command_mint_actor());
             for d in &drops {
                 for &t in &self.entities(ctx, "players", true)? {
                     // LootCommand.playerGive gives to every target player: a
@@ -515,7 +516,7 @@ impl Game<'_> {
                     // `Inventory.add` keeps what fits and throws nothing out. It is true
                     // only when all of it went in, or always for a player with infinite
                     // materials (creative).
-                    let added = if self.provenance_on() {
+                    let added = if let Some(issuer) = issuer {
                         let conn = match t {
                             Target::Guest(conn) => Some(conn),
                             Target::Player => self.lan_acting,
@@ -527,9 +528,7 @@ impl Game<'_> {
                                 let count = d.count - left.as_ref().map_or(0, |stack| stack.count);
                                 if count > 0 {
                                     let mut stack = d.clone();
-                                    let at = g.source_position().map(|v| v.floor() as i32);
-                                    let event = g.prepare_command_mint(&mut stack, at, Some(count));
-                                    g.report_command_mint(event);
+                                    g.command_minted_quantity(&mut stack, count, issuer);
                                 }
                                 left.is_none() || g.creative
                             })

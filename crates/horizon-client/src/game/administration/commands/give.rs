@@ -1,6 +1,7 @@
 //! `/give`'s handing over of one stack.
 use super::{Game, Target};
 use horizon_client::items::ItemStack;
+use horizon_core::provenance::{Actor, MintSource};
 
 impl Game<'_> {
     /// Observe the target after the command's player turn has returned its inventory.
@@ -9,7 +10,7 @@ impl Game<'_> {
         conn: Option<u32>,
         give: impl FnOnce(&mut Self) -> R,
     ) -> R {
-        use horizon_core::provenance::{Actor, Cause};
+        use horizon_core::provenance::Cause;
         if let Some(conn) = conn.filter(|conn| self.lan_acting == Some(*conn))
             && self
                 .lan
@@ -19,21 +20,19 @@ impl Game<'_> {
             return self.observe_acting_give(conn, give);
         }
         let before = conn.and_then(|conn| self.provenance_player_before(conn, None));
-        let by = before.as_ref().and_then(|_| {
-            self.lan_acting
-                .and_then(|source| self.command_guest(source).map(|g| g.uuid))
-        });
+        let actor = self.command_mint_actor();
         let result = give(self);
         if let Some(before) = before {
-            self.provenance_player_after(before, Cause::Command, Some(Actor::Command { by }));
+            self.provenance_player_after(before, Cause::Command, Some(actor));
         }
         result
     }
 
     fn observe_acting_give<R>(&mut self, conn: u32, give: impl FnOnce(&mut Self) -> R) -> R {
         use horizon_client::lan::provenance::View;
-        use horizon_core::provenance::{Actor, Cause, Location, MintSource, Transaction};
+        use horizon_core::provenance::{Cause, Location, Transaction};
 
+        let actor = self.command_mint_actor();
         let Some(host) = self.lan.as_mut() else {
             return give(self);
         };
@@ -67,7 +66,7 @@ impl Game<'_> {
                 visit(&mut after, &mut self.inventory);
                 let after = after.finish();
                 observer.transaction(
-                    &Transaction::new(tick, Actor::Command { by: Some(player) }, Cause::Command)
+                    &Transaction::new(tick, actor, Cause::Command)
                         .mint(MintSource::Command)
                         .before(&before)
                         .after(&after),
@@ -77,22 +76,65 @@ impl Game<'_> {
         result
     }
 
+    /// Publish the committed increase after inventory or world writes. A command
+    /// may run in a mod's transaction, where rollback discards this effect.
+    pub(super) fn command_minted_quantity(
+        &mut self,
+        stack: &mut ItemStack,
+        count: u32,
+        issuer: Actor,
+    ) {
+        if count == 0 {
+            return;
+        }
+        let Some(mint) = crate::game::provenance_mint::MintHost::new(self.lan.as_ref(), self.dim)
+        else {
+            return;
+        };
+        let position = self
+            .target_position(Target::Player)
+            .unwrap_or_else(|| self.source_position());
+        let at = mint.block(position.map(|v| v.floor() as i32), u16::MAX);
+        if let Some(event) = mint.prepare(
+            world_items!(self),
+            stack,
+            MintSource::Command,
+            issuer,
+            at,
+            Some(count),
+        ) {
+            self.after_commit(crate::game::transactions::After::ProvenanceMint(Box::new(
+                event,
+            )));
+        }
+    }
+
     /// `GiveCommand.giveItem`'s handing over of one stack to the acting player:
     /// `Inventory.add`, then what did not fit thrown from the eyes with no pickup delay and
     /// `owner` (the player's UUID) its only taker, or the fake item `makeFakeItem` flashes
     /// and the pickup sound when it all went in.
-    pub(in crate::game) fn give_acting_stack(&mut self, stack: ItemStack, owner: Option<[i32; 4]>) {
+    pub(in crate::game) fn give_acting_stack(
+        &mut self,
+        stack: ItemStack,
+        owner: Option<[i32; 4]>,
+        issuer: Option<Actor>,
+    ) {
         let uuid = self.native_acting_id();
         self.journal_player(uuid);
         // `GiveCommand.giveItem` flashes `prototypeItemStack.copy()`: one item.
+        let total = stack.count;
         let mut flash = stack.clone();
-        flash.count = 1;
         let left = self.add_stack_to_inventory(stack);
+        if let Some(issuer) = issuer {
+            let inserted = total - left.as_ref().map_or(0, |stack| stack.count);
+            self.command_minted_quantity(&mut flash, inserted, issuer);
+        }
+        flash.count = 1;
         // At the player who gets them.
         if let Some(rest) = left {
             let uuid = self.native_acting_id();
             self.after_commit(crate::game::transactions::After::GiveRest(
-                uuid, rest, owner,
+                uuid, rest, owner, issuer,
             ));
         } else {
             let uuid = self.native_acting_id();
@@ -113,7 +155,12 @@ impl Game<'_> {
         } = stack;
         self.give_flash(&item, damage, extra, p);
     }
-    pub(in crate::game) fn give_remainder(&mut self, rest: ItemStack, owner: Option<[i32; 4]>) {
+    pub(in crate::game) fn give_remainder(
+        &mut self,
+        rest: ItemStack,
+        owner: Option<[i32; 4]>,
+        issuer: Option<Actor>,
+    ) {
         let p = self
             .target_position(Target::Player)
             .unwrap_or(self.source_position());
@@ -130,6 +177,11 @@ impl Game<'_> {
             item.thrower = None;
             item.pickup_delay = 0;
             item.target = owner;
+            if let Some(issuer) = issuer {
+                let mut stack = item.stack.clone();
+                let count = stack.count;
+                self.command_minted_quantity(&mut stack, count, issuer);
+            }
         }
     }
 }

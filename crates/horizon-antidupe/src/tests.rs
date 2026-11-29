@@ -1483,3 +1483,49 @@ fn provenance_history_trace_follows_rotated_parents_and_children() {
         &format!("children: {:#018x}", chain[3])
     );
 }
+
+#[test]
+fn provenance_trace_reads_pending_consumption_from_the_active_wal() {
+    use horizon_core::provenance::{Destroy, Query};
+
+    let scratch = Scratch::new();
+    let ledger = scratch.ledger();
+    let id = ledger.reserve(1).start;
+    let mut stacks = [totem(id, slot(1, 0))];
+    let _ = ledger.transaction(&Transaction::new(1, SURVIVAL, Cause::Pickup).after(&stacks));
+    for tick in 2..=100 {
+        let next = [totem(id, slot(1, tick as u16))];
+        let _ = ledger.transaction(
+            &Transaction::new(tick, SURVIVAL, Cause::Pickup)
+                .before(&stacks)
+                .after(&next),
+        );
+        stacks = next;
+    }
+    let _ = ledger.transaction(
+        &Transaction::new(101, SURVIVAL, Cause::Destroy(Destroy::Used))
+            .before(&stacks)
+            .destroyed(&stacks),
+    );
+    // A query must capture both records without an operator save or rotation.
+    let trace = ledger.query(17, &Query::Trace(stacks[0].id));
+    assert!(!trace.done);
+    assert!(trace.lines[0].contains("no live entry"));
+    let started = Instant::now();
+    let mut reports = Vec::new();
+    while reports.is_empty() && started.elapsed() < Duration::from_secs(3) {
+        ledger.reports(&mut reports);
+        std::thread::yield_now();
+    }
+    let (ticket, report) = reports.pop().expect("active WAL report");
+    assert_eq!(ticket, 17);
+    assert!(
+        report.done
+            && report
+                .lines
+                .iter()
+                .any(|line| line.starts_with("active ") && line.contains("Consume"))
+    );
+    assert_eq!(report.lines.last().unwrap(), "... truncated");
+    assert!(!scratch.storage().join("snapshot.bin").exists());
+}

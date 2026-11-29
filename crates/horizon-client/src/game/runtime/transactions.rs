@@ -306,7 +306,13 @@ pub(super) enum After {
     PlayerDrop(u128, ItemStack),
     GivePickup(u128, ItemStack),
     InventoryTrigger(u128),
-    GiveRest(u128, ItemStack, Option<[i32; 4]>),
+    GiveRest(
+        u128,
+        ItemStack,
+        Option<[i32; 4]>,
+        Option<horizon_core::provenance::Actor>,
+    ),
+    ProvenanceMint(Box<horizon_core::provenance::Minted>),
     PlayerEquip(u128, String, Option<ItemStack>),
     /// An item split off an item entity, dropped where it is (`Block.popResource`'s delay).
     Spawn([f64; 3], ItemStack),
@@ -1087,8 +1093,13 @@ impl Game<'_> {
                     g.check_inventory_trigger();
                 });
             }
-            After::GiveRest(uuid, stack, owner) => {
-                self.native_as_player(uuid, |g| g.give_remainder(stack, owner));
+            After::GiveRest(uuid, stack, owner, issuer) => {
+                self.native_as_player(uuid, |g| g.give_remainder(stack, owner, issuer));
+            }
+            After::ProvenanceMint(event) => {
+                if let Some(sink) = self.lan.as_ref().and_then(|host| host.hub.provenance()) {
+                    sink.minted(&event);
+                }
             }
             After::PlayerEquip(uuid, slot, stack) => {
                 self.native_as_player(uuid, |g| {

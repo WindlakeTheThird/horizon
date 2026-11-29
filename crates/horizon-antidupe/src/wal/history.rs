@@ -1,11 +1,13 @@
-use super::{Limits, RecordKind, WAL_FILE, atomic_write, invalid, scan, sync_dir};
+use super::{
+    Batch, Limits, RecordKind, WAL_FILE, atomic_write, invalid, scan, scan_prefix, sync_dir,
+};
 use horizon_core::provenance::Report;
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeSet, HashSet, VecDeque},
     fs::{self, File},
     io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex, mpsc},
+    sync::{Arc, Condvar, Mutex, RwLock, mpsc},
     thread::{self, JoinHandle},
     time::SystemTime,
 };
@@ -37,7 +39,7 @@ pub(super) struct Catalogue {
     path: Arc<Path>,
     segments: Arc<Mutex<Vec<Segment>>>,
     pending: Arc<(Mutex<usize>, Condvar)>,
-    readers: Arc<Mutex<()>>,
+    readers: Arc<RwLock<()>>,
 }
 
 impl Catalogue {
@@ -79,13 +81,17 @@ impl Catalogue {
     }
 
     fn refresh(&self, limits: Limits) -> io::Result<()> {
+        let _exclusive = self.readers.write().unwrap();
+        self.refresh_locked(limits)
+    }
+
+    fn refresh_locked(&self, limits: Limits) -> io::Result<()> {
         let mut segments = self.list()?;
         let mut total: u64 = segments.iter().map(|segment| segment.bytes).sum();
         segments.retain(|segment| {
             if total <= limits.history && segment.age <= limits.age {
                 return true;
             }
-            let _readers = self.readers.lock().unwrap();
             match fs::remove_file(self.path(segment.generation, "wal")) {
                 Ok(()) => {
                     if let Err(err) = fs::remove_file(self.path(segment.generation, "idx"))
@@ -131,7 +137,7 @@ impl Catalogue {
             }
         }
         if added_index_bytes {
-            return self.refresh(limits);
+            return self.refresh_locked(limits);
         }
         if self.path.is_dir() {
             for entry in fs::read_dir(&self.path)? {
@@ -157,49 +163,74 @@ impl Catalogue {
     fn lookup(
         &self,
         segments: &[Segment],
+        active: &mut io::Result<ActiveWal>,
         id: u64,
-        lines: &mut Vec<String>,
-        children: &mut BTreeSet<u64>,
+        output: &mut TraceOutput,
+        collect_children: bool,
     ) -> Option<u64> {
         let mut parent = None;
-        for segment in segments {
+        let mut visit = |recent: &mut TraceOutput, segment: &str, batch, record| {
+            if let RecordKind::Mint {
+                id: child, entry, ..
+            }
+            | RecordKind::Split {
+                id: child, entry, ..
+            }
+            | RecordKind::Move { id: child, entry } = &record
+            {
+                if collect_children && entry.parent == id {
+                    recent.child(*child);
+                }
+                if *child == id && entry.parent != 0 {
+                    parent = Some(entry.parent);
+                }
+            }
+            recent.event(segment, id, batch, &record);
+        };
+        let generation = active.as_ref().ok().map(|wal| wal.generation);
+        let mut recent = TraceOutput::default();
+        let active_error = match active {
+            Ok(wal) => wal
+                .file
+                .rewind()
+                .and_then(|()| {
+                    scan_prefix(&mut wal.file, wal.bytes, None, |batch, record| {
+                        visit(&mut recent, "active", batch, record)
+                    })
+                })
+                .err()
+                .map(|err| err.to_string()),
+            Err(err) => collect_children.then(|| err.to_string()),
+        };
+        output.merge_events(recent);
+        if let Some(err) = active_error {
+            output.line(format!("active WAL unavailable: {err}"));
+        }
+        // Prefer the active WAL, then retained segments from newest to oldest.
+        for segment in segments
+            .iter()
+            .rev()
+            .filter(|segment| generation.is_none_or(|g| segment.generation < g))
+        {
             let generation = segment.generation;
+            let mut recent = TraceOutput::default();
             let result = (|| {
-                let mut wal = {
-                    let _reader = self.readers.lock().unwrap();
-                    let mut index = File::open(self.path(generation, "idx"))?;
-                    if !index_has(&mut index, id)? {
-                        return Ok(());
-                    }
-                    File::open(self.path(generation, "wal"))?
-                };
-                scan(&mut wal, None, |batch, record| {
-                    if let RecordKind::Mint {
-                        id: child, entry, ..
-                    }
-                    | RecordKind::Split {
-                        id: child, entry, ..
-                    }
-                    | RecordKind::Move { id: child, entry } = &record
-                    {
-                        if entry.parent == id {
-                            children.insert(*child);
-                        }
-                        if *child == id && entry.parent != 0 {
-                            parent = Some(entry.parent);
-                        }
-                    }
-                    if let Some(detail) = record.describe(id) {
-                        lines.push(format!(
-                            "history {generation} #{id:#018x} tick {} actor {:?} cause {:?} mint {:?}: {detail}",
-                            batch.tick, batch.actor, batch.cause, batch.mint,
-                        ));
-                    }
-                })?;
+                let mut index = File::open(self.path(generation, "idx"))?;
+                if index_has(&mut index, id)? {
+                    let label = format!("history {generation}");
+                    scan(
+                        &mut File::open(self.path(generation, "wal"))?,
+                        None,
+                        |batch, record| {
+                            visit(&mut recent, &label, batch, record);
+                        },
+                    )?;
+                }
                 Ok::<_, io::Error>(())
             })();
+            output.merge_events(recent);
             if let Err(err) = result {
-                lines.push(format!("history {generation} unavailable: {err}"));
+                output.line(format!("history {generation} unavailable: {err}"));
             }
         }
         parent
@@ -226,20 +257,147 @@ fn index_has(file: &mut File, id: u64) -> io::Result<bool> {
     Ok(false)
 }
 
-struct Trace {
-    ticket: u64,
-    id: u64,
-    parents: Vec<(u64, u64)>,
+const TRACE_LINES: usize = 64;
+const TRACE_BYTES: usize = 16 * 1024;
+pub(crate) const TRACE_CHILDREN: usize = 32;
+const TRACE_QUEUE: usize = 16;
+const TRUNCATED: &str = "... truncated";
+const TRACE_EVENT_BYTES: usize = TRACE_BYTES - TRUNCATED.len() - 1;
+
+#[derive(Default)]
+struct TraceOutput {
+    lines: VecDeque<String>,
+    bytes: usize,
     children: BTreeSet<u64>,
+    truncated: bool,
+}
+
+impl TraceOutput {
+    fn fits(&self, bytes: usize) -> bool {
+        self.lines.len() < TRACE_LINES - 1 && bytes <= TRACE_EVENT_BYTES - self.bytes
+    }
+
+    fn line(&mut self, line: String) {
+        let bytes = line.len() + 1;
+        if self.fits(bytes) {
+            self.bytes += bytes;
+            self.lines.push_back(line);
+        } else {
+            self.truncated = true;
+        }
+    }
+
+    fn event(&mut self, segment: &str, id: u64, batch: Batch, record: &RecordKind) {
+        if !record.references(id) {
+            return;
+        }
+        let detail = record.describe();
+        let line = format!(
+            "{segment} #{id:#018x} tick {} actor {:?} cause {:?} mint {:?}: {detail}",
+            batch.tick, batch.actor, batch.cause, batch.mint,
+        );
+        let bytes = line.len() + 1;
+        if bytes > TRACE_EVENT_BYTES {
+            self.truncated = true;
+            return;
+        }
+        // WAL frames are written oldest first. Keep only the most recent
+        // matching events in each file before merging it into the report.
+        while !self.fits(bytes) {
+            self.bytes -= self.lines.pop_front().unwrap().len() + 1;
+            self.truncated = true;
+        }
+        self.line(line);
+    }
+
+    fn merge_events(&mut self, recent: Self) {
+        for line in recent.lines.into_iter().rev() {
+            self.line(line);
+        }
+        for child in recent.children {
+            self.child(child);
+        }
+        self.truncated |= recent.truncated;
+    }
+
+    fn child(&mut self, id: u64) {
+        if self.children.len() < TRACE_CHILDREN {
+            self.children.insert(id);
+        } else if !self.children.contains(&id) {
+            self.truncated = true;
+        }
+    }
+
+    fn finish(mut self) -> Report {
+        if !self.children.is_empty() {
+            self.line(format!(
+                "children: {}",
+                self.children
+                    .iter()
+                    .map(|id| format!("{id:#018x}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        if self.truncated {
+            self.lines.push_back(TRUNCATED.into());
+        }
+        if self.lines.is_empty() {
+            self.lines
+                .push_back("No matching events in the WAL or retained history.".into());
+        }
+        Report {
+            lines: self.lines.into_iter().collect(),
+            done: true,
+        }
+    }
+}
+
+pub(crate) fn trace_summary(lines: Vec<String>, done: bool) -> Report {
+    let mut output = TraceOutput::default();
+    for line in lines {
+        output.line(line);
+    }
+    Report {
+        done,
+        ..output.finish()
+    }
+}
+
+pub(super) struct ActiveWal {
+    pub(super) file: File,
+    pub(super) bytes: u64,
+    pub(super) generation: u64,
+}
+
+pub(crate) struct TraceRequest {
+    pub(crate) ticket: u64,
+    pub(crate) id: u64,
+    pub(crate) parents: Vec<(u64, u64)>,
+    pub(crate) children: Vec<u64>,
+}
+
+struct Trace {
+    request: TraceRequest,
+    active: io::Result<ActiveWal>,
 }
 
 type Reports = Vec<(u64, Report)>;
+type Completed = Arc<Mutex<VecDeque<(u64, Report)>>>;
+
+fn complete(out: &Completed, ticket: u64, report: Report) {
+    let mut out = out.lock().unwrap();
+    if out.len() == TRACE_QUEUE {
+        out.pop_front();
+    }
+    out.push_back((ticket, report));
+}
 
 #[derive(Clone)]
 pub(crate) struct History {
     catalogue: Catalogue,
     request: mpsc::SyncSender<Trace>,
-    completed: Arc<Mutex<Reports>>,
+    completed: Completed,
 }
 
 impl History {
@@ -252,33 +410,46 @@ impl History {
         };
         // Include recoverable segments in status even if the writer is rebuilding indexes.
         *catalogue.segments.lock().unwrap() = catalogue.list()?;
-        let (request, requests) = mpsc::sync_channel::<Trace>(16);
-        let completed = Arc::new(Mutex::new(Vec::new()));
+        let (request, requests) = mpsc::sync_channel::<Trace>(TRACE_QUEUE);
+        let completed: Completed = Arc::default();
         let worker_catalogue = catalogue.clone();
         let worker_completed = completed.clone();
         thread::Builder::new()
             .name("horizon-antidupe-trace".into())
             .spawn(move || {
-                while let Ok(mut trace) = requests.recv() {
+                while let Ok(Trace {
+                    request,
+                    mut active,
+                }) = requests.recv()
+                {
                     let (pending, ready) = &*worker_catalogue.pending;
                     let guard = pending.lock().unwrap();
                     drop(ready.wait_while(guard, |pending| *pending != 0).unwrap());
+                    // Hold the pin across index selection and every parent hop.
+                    let _reader = worker_catalogue.readers.read().unwrap();
                     let segments = worker_catalogue.segments.lock().unwrap().clone();
-                    let mut lines = Vec::new();
+                    let mut output = TraceOutput::default();
+                    for child in request.children {
+                        output.child(child);
+                    }
                     let mut seen = HashSet::new();
-                    let mut id = trace.id;
-                    for _ in 0..=16 {
+                    let mut id = request.id;
+                    for depth in 0..=16 {
                         if !seen.insert(id) {
-                            lines.push(format!("parent cycle at {id:#018x}"));
+                            output.line(format!("parent cycle at {id:#018x}"));
                             break;
                         }
-                        let mut children = BTreeSet::new();
-                        let archived_parent =
-                            worker_catalogue.lookup(&segments, id, &mut lines, &mut children);
-                        if id == trace.id {
-                            trace.children.append(&mut children);
+                        let archived_parent = worker_catalogue.lookup(
+                            &segments,
+                            &mut active,
+                            id,
+                            &mut output,
+                            depth == 0,
+                        );
+                        if depth == 16 {
+                            break;
                         }
-                        let Some(parent) = trace
+                        let Some(parent) = request
                             .parents
                             .iter()
                             .find(|&&(child, _)| child == id)
@@ -287,27 +458,10 @@ impl History {
                         else {
                             break;
                         };
-                        lines.push(format!("{id:#018x} parent {parent:#018x}"));
+                        output.line(format!("{id:#018x} parent {parent:#018x}"));
                         id = parent;
                     }
-                    if !trace.children.is_empty() {
-                        lines.push(format!(
-                            "children: {}",
-                            trace
-                                .children
-                                .into_iter()
-                                .map(|id| format!("{id:#018x}"))
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        ));
-                    }
-                    if lines.is_empty() {
-                        lines.push("No matching events in retained history.".into());
-                    }
-                    worker_completed
-                        .lock()
-                        .unwrap()
-                        .push((trace.ticket, Report { lines, done: true }));
+                    complete(&worker_completed, request.ticket, output.finish());
                 }
             })?;
         Ok(Self {
@@ -349,25 +503,22 @@ impl History {
         )
     }
 
-    pub(crate) fn trace(
-        &self,
-        ticket: u64,
-        id: u64,
-        parents: Vec<(u64, u64)>,
-        children: BTreeSet<u64>,
-    ) -> bool {
-        self.request
-            .try_send(Trace {
+    pub(super) fn submit(&self, request: TraceRequest, active: io::Result<ActiveWal>) {
+        let ticket = request.ticket;
+        if self.request.try_send(Trace { request, active }).is_err() {
+            complete(
+                &self.completed,
                 ticket,
-                id,
-                parents,
-                children,
-            })
-            .is_ok()
+                Report {
+                    lines: vec!["Anti-dupe history queries are busy. Retry shortly.".into()],
+                    done: true,
+                },
+            );
+        }
     }
 
     pub(crate) fn reports(&self, out: &mut Reports) {
-        out.append(&mut self.completed.lock().unwrap());
+        out.extend(self.completed.lock().unwrap().drain(..));
     }
 }
 
@@ -428,21 +579,79 @@ impl RecordKind {
         }
     }
 
-    fn describe(&self, target: u64) -> Option<String> {
-        let found = match self {
+    fn references(&self, target: u64) -> bool {
+        match self {
             Self::Load { ids, .. } | Self::Seal { ids, .. } => ids.contains(&target),
             _ => {
                 let mut found = false;
                 self.ids(|id| found |= id == target);
                 found
             }
-        };
-        found.then(|| match self {
+        }
+    }
+
+    fn describe(&self) -> String {
+        match self {
             Self::Load {
                 place, unloaded, ..
             } => format!("load/unload {place:?} unloaded={unloaded}"),
             Self::Seal { place, .. } => format!("seal {place:?}"),
             _ => format!("{self:?}"),
-        })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provenance_trace_bounds_lines_bytes_children_and_completed_reports() {
+        let mut many = TraceOutput::default();
+        for n in 0..100 {
+            many.line(format!("event {n}"));
+        }
+        let report = many.finish();
+        assert_eq!(report.lines.len(), TRACE_LINES);
+        assert_eq!(report.lines.last().unwrap(), TRUNCATED);
+
+        let mut long = TraceOutput::default();
+        for _ in 0..10 {
+            long.line("x".repeat(2048));
+        }
+        let report = long.finish();
+        assert_eq!(report.lines.len(), 8);
+        assert_eq!(report.lines.last().unwrap(), TRUNCATED);
+        assert!(
+            report
+                .lines
+                .iter()
+                .map(|line| line.len() + 1)
+                .sum::<usize>()
+                <= TRACE_BYTES
+        );
+
+        let mut children = TraceOutput::default();
+        for id in 1..=100 {
+            children.child(id);
+        }
+        let report = children.finish();
+        assert_eq!(report.lines[0].matches("0x").count(), TRACE_CHILDREN);
+        assert_eq!(report.lines.last().unwrap(), TRUNCATED);
+
+        let completed = Completed::default();
+        for ticket in 1..=100 {
+            complete(
+                &completed,
+                ticket,
+                Report {
+                    lines: Vec::new(),
+                    done: true,
+                },
+            );
+        }
+        let completed = completed.lock().unwrap();
+        assert_eq!(completed.len(), TRACE_QUEUE);
+        assert_eq!(completed.back().unwrap().0, 100);
     }
 }

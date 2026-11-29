@@ -18,7 +18,7 @@ impl Game<'_> {
         self.player_write_gate(player)?;
         let owner = Some(playerdata::uuid_ints(player.uuid()));
         let ran = self.native_as_player_handle(player, |game| {
-            game.give_acting_stack(stack, owner);
+            game.give_acting_stack(stack, owner, None);
             // containerMenu.broadcastChanges: InventoryChangeTrigger.
             if game.player.is_some() {
                 game.after_commit(super::transactions::After::InventoryTrigger(player.uuid()));

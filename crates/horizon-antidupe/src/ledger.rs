@@ -1342,22 +1342,26 @@ impl Sink for Ledger {
                     parents.push((current, parent));
                     current = parent;
                 }
-                let children = inner.state.children.get(&id).cloned().unwrap_or_default();
-                drop(inner);
-                if self.history.stats().0 == 0 {
-                    if !children.is_empty() {
-                        lines.push(format!("children: {children:x?}"));
-                    }
-                    return Report { lines, done: true };
-                }
-                let queued = self.history.trace(ticket, id, parents, children);
-                if !queued {
+                let children = inner
+                    .state
+                    .children
+                    .get(&id)
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .take(wal::TRACE_CHILDREN + 1)
+                    .collect();
+                let queued = !inner.stopped
+                    && inner.writer.trace(wal::TraceRequest {
+                        ticket,
+                        id,
+                        parents,
+                        children,
+                    });
+                if !queued && !inner.stopped {
                     lines.push("Anti-dupe history queries are busy. Retry shortly.".into());
                 }
-                Report {
-                    lines,
-                    done: !queued,
-                }
+                wal::trace_summary(lines, !queued)
             }
             _ => Report {
                 lines: vec!["Unsupported anti-dupe query.".into()],

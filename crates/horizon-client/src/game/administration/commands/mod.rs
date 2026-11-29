@@ -1401,6 +1401,7 @@ impl Game<'_> {
         }
         // An air stack is empty: nothing is given (but the message still is).
         let empty = id == "minecraft:air";
+        let issuer = self.provenance_on().then(|| self.command_mint_actor());
         for &t in targets.iter().filter(|_| !empty) {
             // The player's UUID, which an item they could not hold is set to.
             let conn = match t {
@@ -1428,6 +1429,7 @@ impl Game<'_> {
                                 extra: extra.clone(),
                             },
                             uuid,
+                            issuer,
                         );
                     }
                     // containerMenu.broadcastChanges: InventoryChangeTrigger
