@@ -527,6 +527,7 @@ impl Game<'_> {
     /// with the inventory it is sent.
     pub(in crate::game) fn guest_carried_back(&mut self, gi: usize) {
         if self.guest_return_held_cursor(gi) {
+            self.guest_return_retained_inputs(gi);
             return;
         }
         let carried = self.lan.as_mut().and_then(|host| {
@@ -537,9 +538,12 @@ impl Game<'_> {
         });
         if let Some(c) = carried {
             self.lan_place_back(gi, vec![c]);
+            self.guest_return_retained_inputs(gi);
             if let Some(host) = self.lan.as_mut() {
                 host.hub.send_inventory(gi);
             }
+        } else {
+            self.guest_return_retained_inputs(gi);
         }
     }
 

@@ -1114,6 +1114,7 @@ impl Game<'_> {
         if !back.is_empty() {
             self.lan_place_back(gi, back);
         }
+        self.guest_return_retained_inputs(gi);
         if window.is_some() {
             self.player_menu_closing(conn);
         }
@@ -1430,10 +1431,19 @@ mod quarantine_tests {
                 g.inventory[1] = Some(ItemStack::new("minecraft:iron_ingot", 63));
             });
             let close = |game: &mut Game<'_>, window| {
+                let cursor = ItemStack::new("minecraft:paper", 1);
+                game.lan.as_mut().unwrap().hub.update_guest(12, |guest| {
+                    guest.inventory[2] = None;
+                    guest.carried = Some(cursor.clone());
+                });
                 game.lan_guest_packet(
                     12,
                     play::Serverbound::ContainerClose(play::ContainerClose { container: window }),
                 );
+                let guest = game.lan.as_ref().unwrap().hub.guest(12).unwrap();
+                assert_eq!(guest.inventory[2].as_ref(), Some(&cursor));
+                assert!(guest.carried.is_none());
+                assert!(game.dropped.is_empty());
             };
             for (kind, stack) in [
                 (StationKind::Grindstone, first.clone()),

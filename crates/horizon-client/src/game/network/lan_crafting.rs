@@ -1815,7 +1815,6 @@ impl Game<'_> {
                 .guests
                 .update(gi, |guest| guest.retained_inputs.extend(held));
         }
-        self.guest_return_retained_inputs(gi);
     }
 
     pub(super) fn guest_return_retained_inputs(&mut self, gi: usize) {
@@ -1861,21 +1860,18 @@ impl Game<'_> {
         }
         g.retained_inputs
             .extend(self.take_held_menu_inputs(&mut grid));
-        if !g.retained_inputs.is_empty() {
-            return_retained_inputs(g, self.items());
-        }
         let grid: Vec<_> = grid.into_iter().flatten().collect();
-        if grid.is_empty() {
-            return;
+        if !grid.is_empty() {
+            let mut menu = Menu::new(Kind::Inventory);
+            load_player(&mut menu, g);
+            place_back(&mut menu, &self.menu_env(), grid);
+            let dropped = std::mem::take(&mut menu.dropped);
+            store_player(&mut menu, g);
+            for stack in dropped {
+                self.spawn_item(stack, g.position, [0.0, 0.1, 0.0], 40);
+            }
         }
-        let mut menu = Menu::new(Kind::Inventory);
-        load_player(&mut menu, g);
-        place_back(&mut menu, &self.menu_env(), grid);
-        let dropped = std::mem::take(&mut menu.dropped);
-        store_player(&mut menu, g);
-        for stack in dropped {
-            self.spawn_item(stack, g.position, [0.0, 0.1, 0.0], 40);
-        }
+        return_retained_inputs(g, self.items());
     }
 }
 
