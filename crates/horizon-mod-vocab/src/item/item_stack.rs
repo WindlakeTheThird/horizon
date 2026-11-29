@@ -1,6 +1,7 @@
 //! Owned item values. Registry-dependent validation belongs to the game's write boundary.
 use crate::ItemKey;
 use horizon_core::nbt::{Compound, JavaString, Tag};
+use horizon_core::provenance::StackId;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
@@ -57,13 +58,29 @@ impl From<&Components> for Compound {
 /// stages the slot, cursor and cancellation flags together. Independent host effects,
 /// including storage writes, commands and messages, are not undone by output validation.
 // no wire: decoding rejects zero counts through new and validates component patches through set_components; damage is applied through set_damage.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ItemStack {
     item: ItemKey,
     count: NonZeroU32,
     damage: Option<u32>,
     components: Option<Arc<Components>>,
+    origin: StackId,
+}
+
+impl std::fmt::Debug for ItemStack {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut stack = f.debug_struct("ItemStack");
+        stack
+            .field("item", &self.item)
+            .field("count", &self.count)
+            .field("damage", &self.damage)
+            .field("components", &self.components);
+        if self.origin.is_tracked() {
+            stack.field("origin", &self.origin);
+        }
+        stack.finish()
+    }
 }
 
 /// A stack operation could not represent the requested count.
@@ -162,6 +179,7 @@ impl ItemStack {
             count: NonZeroU32::new(count)?,
             damage: None,
             components: None,
+            origin: StackId::NONE,
         })
     }
     /// Construct a single item without a component patch.
@@ -171,8 +189,17 @@ impl ItemStack {
             count: NonZeroU32::MIN,
             damage: None,
             components: None,
+            origin: StackId::NONE,
         }
     }
+    pub(crate) fn origin(&self) -> StackId {
+        self.origin
+    }
+
+    pub(crate) fn set_origin(&mut self, origin: StackId) {
+        self.origin = origin;
+    }
+
     /// The process-local identity of this item.
     pub fn item(&self) -> ItemKey {
         self.item
@@ -587,6 +614,32 @@ mod tests {
 
     include!("item_stack_damage_tests.rs");
     include!("item_stack_component_tests.rs");
+
+    #[test]
+    fn origin_is_carried_in_memory_and_omitted_from_nbt() {
+        let plain = ItemStack::of(ItemKey(1));
+        let mut tracked = plain.clone();
+        let id = StackId::new(1, 7);
+        crate::__private::set_item_stack_origin(&mut tracked, id);
+        assert!(crate::__private::item_stack_origin(&tracked.clone()).same_id(id));
+        assert_eq!(tracked, plain);
+        assert_eq!(
+            format!("{plain:?}"),
+            "ItemStack { item: ItemKey(1), count: 1, damage: None, components: None }"
+        );
+        let mut nbt = tracked.to_nbt(&Definitions).unwrap();
+        assert_eq!(nbt, plain.to_nbt(&Definitions).unwrap());
+        nbt.insert(
+            JavaString::from("horizon:stack_id"),
+            Tag::Long(id.raw() as i64),
+        );
+        assert!(
+            !ItemStack::from_nbt(&Definitions, &nbt)
+                .unwrap()
+                .origin()
+                .is_tracked()
+        );
+    }
 
     /// A host whose text NBT is the literal string, and which refuses "bad".
     struct TextNbt;

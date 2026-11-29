@@ -301,6 +301,7 @@ impl TryIntoApi for EngineStack {
     fn try_into_api(&self) -> Result<ApiStack, Self::Error> {
         let key = mod_api::__private::item_key(&self.item).ok_or(StackReadError::UnknownItem)?;
         let mut result = ApiStack::new(key, self.count).ok_or(StackReadError::Empty)?;
+        mod_api::__private::set_item_stack_origin(&mut result, self.stack_id);
         if self.carries_component(None, "minecraft:damage") {
             result.set_damage(self.damage);
         }
@@ -379,6 +380,7 @@ fn encode_stack(
         count: value.count(),
         damage: value.damage(),
         extra,
+        stack_id: mod_api::__private::item_stack_origin(value),
     };
     content_declarations::validate_decoded_effects(patch.as_ref(), &stack)?;
     Ok(stack)

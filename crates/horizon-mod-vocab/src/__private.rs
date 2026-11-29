@@ -2,8 +2,19 @@
 //! game fills for its hooks (`built`) and what it reads of handles and the API's own types
 //! (`game`). None of it is part of the API a mod is written against.
 use crate::*;
+use horizon_core::provenance::StackId;
 #[path = "__private/registry_installation.rs"]
 mod registry_installation;
+
+/// Read the engine's in-memory item provenance.
+pub fn item_stack_origin(stack: &ItemStack) -> StackId {
+    stack.origin()
+}
+
+/// Carry engine provenance into a native item value.
+pub fn set_item_stack_origin(stack: &mut ItemStack, origin: StackId) {
+    stack.set_origin(origin);
+}
 
 /// Native libraries' launcher-to-game registration contract, not a mod-facing API.
 /// The launcher generates manifest rows independently of hook factories. The game checks

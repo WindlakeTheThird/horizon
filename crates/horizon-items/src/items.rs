@@ -438,13 +438,29 @@ impl BlocksAttacks {
         })
     }
 }
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct ItemStack {
     pub item: Arc<str>,
     pub count: u32,
     pub damage: u32,
     /// Components beyond count and damage (see `item_data`); None when default.
     pub extra: Option<Box<crate::item_data::StackData>>,
+    /// Internal provenance metadata, independent of stack equality and components.
+    pub stack_id: horizon_core::provenance::StackId,
+}
+impl std::fmt::Debug for ItemStack {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut stack = f.debug_struct("ItemStack");
+        stack
+            .field("item", &self.item)
+            .field("count", &self.count)
+            .field("damage", &self.damage)
+            .field("extra", &self.extra);
+        if self.stack_id.is_tracked() {
+            stack.field("stack_id", &self.stack_id);
+        }
+        stack.finish()
+    }
 }
 impl std::hash::Hash for ItemStack {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
@@ -2448,6 +2464,7 @@ impl<R: RandomSource> LootContext<'_, R> {
                 out.push((
                     e["weight"].as_i64().unwrap_or(1) as i32,
                     ItemStack {
+                        stack_id: horizon_core::provenance::StackId::NONE,
                         item: Arc::from(name),
                         count: 1,
                         damage: 0,
@@ -2486,6 +2503,7 @@ impl<R: RandomSource> LootContext<'_, R> {
                 out.push((
                     e["weight"].as_i64().unwrap_or(1) as i32,
                     ItemStack {
+                        stack_id: horizon_core::provenance::StackId::NONE,
                         item: Arc::from(format!("{DYNAMIC}{}", e["name"].as_str().unwrap_or(""))),
                         count: 1,
                         damage: 0,
@@ -2502,6 +2520,7 @@ impl<R: RandomSource> LootContext<'_, R> {
                 out.push((
                     e["weight"].as_i64().unwrap_or(1) as i32,
                     ItemStack {
+                        stack_id: horizon_core::provenance::StackId::NONE,
                         item: Arc::from(NESTED),
                         count: 1,
                         damage: 0,
@@ -2516,6 +2535,7 @@ impl<R: RandomSource> LootContext<'_, R> {
                 out.push((
                     e["weight"].as_i64().unwrap_or(1) as i32,
                     ItemStack {
+                        stack_id: horizon_core::provenance::StackId::NONE,
                         item: Arc::from("minecraft:air"),
                         count: 0,
                         damage: 0,
@@ -2534,6 +2554,7 @@ impl<R: RandomSource> LootContext<'_, R> {
                         out.push((
                             e["weight"].as_i64().unwrap_or(1) as i32,
                             ItemStack {
+                                stack_id: horizon_core::provenance::StackId::NONE,
                                 item: Arc::from(item),
                                 count: 1,
                                 damage: 0,
@@ -2547,6 +2568,7 @@ impl<R: RandomSource> LootContext<'_, R> {
                     out.push((
                         e["weight"].as_i64().unwrap_or(1) as i32,
                         ItemStack {
+                            stack_id: horizon_core::provenance::StackId::NONE,
                             item: Arc::from(TAG),
                             count: 1,
                             damage: 0,
@@ -2622,6 +2644,7 @@ impl<R: RandomSource> LootContext<'_, R> {
         if &*stack.item == TAG {
             for item in self.tag_items(&modifiers["items"]) {
                 let mut stack = ItemStack {
+                    stack_id: horizon_core::provenance::StackId::NONE,
                     item: Arc::from(item),
                     count: 1,
                     damage: 0,

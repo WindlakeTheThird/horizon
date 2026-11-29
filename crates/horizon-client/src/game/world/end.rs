@@ -1505,6 +1505,7 @@ impl Game<'_> {
                 let vx = self.world.random.next_double() * 0.2 - 0.1;
                 let vz = self.world.random.next_double() * 0.2 - 0.1;
                 let stack = ItemStack {
+                    stack_id: horizon_core::provenance::StackId::NONE,
                     item: "minecraft:ender_eye".into(),
                     count: 1,
                     damage: 0,

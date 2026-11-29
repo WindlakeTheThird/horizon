@@ -420,6 +420,7 @@ impl Game<'_> {
             return;
         }
         let stack = ItemStack {
+            stack_id: horizon_core::provenance::StackId::NONE,
             item: Arc::from("minecraft:painting"),
             count: 1,
             damage: 0,

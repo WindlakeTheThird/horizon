@@ -776,6 +776,7 @@ mod tests {
 
             game.spawn_item(
                 ItemStack {
+                    stack_id: horizon_core::provenance::StackId::NONE,
                     item: "minecraft:stone".into(),
                     count: 1,
                     damage: 0,
@@ -828,6 +829,7 @@ mod tests {
 
             game.spawn_item(
                 ItemStack {
+                    stack_id: horizon_core::provenance::StackId::NONE,
                     item: "minecraft:stone".into(),
                     count: 1,
                     damage: 0,
@@ -928,6 +930,7 @@ mod tests {
             // The other kinds the level carries through portals.
             game.spawn_item(
                 ItemStack {
+                    stack_id: horizon_core::provenance::StackId::NONE,
                     item: "minecraft:stone".into(),
                     count: 1,
                     damage: 0,
@@ -1267,6 +1270,7 @@ mod tests {
         with_game(|game| {
             game.spawn_item(
                 ItemStack {
+                    stack_id: horizon_core::provenance::StackId::NONE,
                     item: "minecraft:stone".into(),
                     count: 1,
                     damage: 0,

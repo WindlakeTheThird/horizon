@@ -899,6 +899,7 @@ impl Game<'_> {
             None => flash_draws(&mut horizon_client::random_source::entity(), self.yaw, self.pitch),
         };
         let stack = ItemStack {
+            stack_id: horizon_core::provenance::StackId::NONE,
             item: item.into(),
             count: 1,
             damage,
