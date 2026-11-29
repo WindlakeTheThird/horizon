@@ -774,7 +774,7 @@ impl Hub {
         }
     }
 
-    fn view_slot(&self, i: usize, world: &World, slot: usize) -> Option<ItemStack> {
+    pub fn view_slot(&self, i: usize, world: &World, slot: usize) -> Option<ItemStack> {
         self.view_slot_ref(i, world, slot).into_stack()
     }
 

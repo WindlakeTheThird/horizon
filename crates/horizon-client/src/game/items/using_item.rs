@@ -120,6 +120,10 @@ impl Game<'_> {
             self.use_start = Default::default();
             return;
         };
+        if self.quarantine_holds(&stack) {
+            self.stop_using_item(&stack);
+            return;
+        }
         // `isSameItem(getItemInHand(hand), useItem)`: another item stops the use
         // of the stack it began with, without a release. The same item goes on;
         // only the item is compared, so the start's stack is kept as it was.

@@ -74,6 +74,18 @@ impl Game<'_> {
         menu
     }
 
+    pub(super) fn lan_resync_mount(&mut self, conn: u32) {
+        if let Some(window) = self
+            .lan
+            .as_mut()
+            .and_then(|host| host.play.get_mut(&conn))
+            .and_then(|play| play.mount_window.as_mut())
+        {
+            window.sent = None;
+        }
+        self.lan_send_mount(conn);
+    }
+
     /// The menu's slots (the mount's, then the inventory and the hotbar)
     /// and the carried stack, sent when they changed since the last time.
     pub(super) fn lan_send_mount(&mut self, conn: u32) {
@@ -157,17 +169,7 @@ impl Game<'_> {
             self.provenance_click_after(observation, p);
         }
         // The client is told what the server has, whatever it predicted.
-        let Some(host) = self.lan.as_mut() else {
-            return true;
-        };
-        if let Some(gm) = host
-            .play
-            .get_mut(&conn)
-            .and_then(|pl| pl.mount_window.as_mut())
-        {
-            gm.sent = None;
-        }
-        self.lan_send_mount(conn);
+        self.lan_resync_mount(conn);
         true
     }
 
@@ -263,6 +265,96 @@ impl Game<'_> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "daily"]
+    fn provenance_quarantine_external_mount_throw_resends_an_unchanged_window() {
+        use horizon_client::{items::ItemStack, mobs::Mob};
+        use horizon_core::{
+            geometry::Vec3,
+            provenance::{Actor, Loaded, Location, MintSource, Minted, Query, StackId},
+        };
+        use horizon_protocol::packets::play;
+        super::super::native_guest_turn_tests::with_guests(|game| {
+            let dir = tempfile::tempdir().unwrap();
+            let Loaded::Active(sink) = horizon_antidupe::load_from_server_toml(
+                "[antidupe]\nenabled=true\nmode='quarantine'\nlog=''",
+                dir.path(),
+            ) else {
+                panic!("expected quarantine ledger")
+            };
+            let mut cargo = ItemStack::new("minecraft:diamond_sword", 1);
+            cargo.stack_id = StackId::from_raw(sink.reserve(1).start);
+            sink.minted(&Minted {
+                tick: 0,
+                id: cargo.stack_id,
+                item: cargo.item.clone(),
+                count: 1,
+                actor: Actor::Server,
+                source: MintSource::Command,
+                at: Location::Entity { uuid: 40, slot: 2 },
+            });
+            assert!(
+                sink.query_as(0, &Query::Quarantine(cargo.stack_id), 1, Actor::Server)
+                    .lines[0]
+                    .ends_with("held.")
+            );
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .set_provenance(Some(sink.clone()));
+            let kind = game
+                .res
+                .mob_types()
+                .get("minecraft:donkey")
+                .unwrap()
+                .clone();
+            let mut mob = Mob::new(40, kind, Vec3::new(3.0, 64.0, 6.0), 0.0);
+            mob.extra.tame = true;
+            mob.extra.chested = true;
+            mob.extra.items = vec![None; 15];
+            mob.extra.items[0] = Some(cargo.clone());
+            game.mobs.push(mob);
+            game.lan_open_mount(12, 40);
+            let mount = |game: &crate::game::Game<'_>| {
+                let window = game.lan.as_ref().unwrap().play[&12]
+                    .mount_window
+                    .as_ref()
+                    .unwrap();
+                assert!(window.sent.is_some());
+                (window.window, window.state)
+            };
+            let throw = |game: &mut crate::game::Game<'_>| {
+                let (container, state) = mount(game);
+                game.lan_guest_packet(
+                    12,
+                    play::Serverbound::ContainerClick(play::ContainerClick {
+                        container,
+                        state,
+                        slot: 2,
+                        button: 0,
+                        input: 4,
+                        changed: vec![],
+                        carried: None,
+                    }),
+                );
+                state
+            };
+            let state = throw(game);
+            assert_eq!(mount(game).1, (state + 1) & 0x7fff);
+            assert_eq!(game.mobs[0].extra.items[0], Some(cargo.clone()));
+            assert!(game.dropped.is_empty());
+            assert!(
+                sink.query_as(0, &Query::Release(cargo.stack_id), 2, Actor::Server)
+                    .lines[0]
+                    .ends_with("released.")
+            );
+            game.lan.as_mut().unwrap().hub.drain_provenance_alerts();
+            throw(game);
+            assert!(game.mobs[0].extra.items[0].is_none());
+        });
+    }
+
     /// `handleContainerClick` refuses a click on a menu that is no longer `stillValid`: a
     /// chested donkey that died this tick has already dropped its chest, so its body's slots
     /// must not be taken as well.

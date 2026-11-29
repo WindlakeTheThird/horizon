@@ -1217,7 +1217,7 @@ fn a_mod_restore_of_a_terminal_id_is_a_resurrection() {
     let restore = Transaction::new(3, Actor::Mod, Cause::ModWrite).after(&snapshot);
     assert_eq!(ledger.transaction(&restore), Verdict::Flag);
     assert_alert(&ledger, snapshot[0].id.raw(), AlertKind::Resurrection);
-    assert_eq!(standing(&ledger), [(snapshot[0].id.raw(), true)]);
+    assert!(standing(&ledger).is_empty());
     let log = fs::read_to_string(scratch.0.join(&config.log)).unwrap();
     assert!(
         log.contains("kind=Resurrection") && log.contains("actor=Some(Mod)"),
@@ -1541,8 +1541,10 @@ fn standing(sink: &dyn Sink) -> Vec<(u64, bool)> {
         .collect()
 }
 
+const QUARANTINE: &str = "[antidupe]\nenabled=true\nmode='quarantine'\nlog=''";
+
 #[test]
-fn quarantine_confirms_live_overlap_and_persists_release_across_restart() {
+fn alert_overlap_counts_only_a_confirmed_collision_and_never_persists_a_hold() {
     use horizon_core::provenance::Query;
     let scratch = Scratch::new();
     let ledger = scratch.ledger();
@@ -1550,32 +1552,6 @@ fn quarantine_confirms_live_overlap_and_persists_release_across_restart() {
     let original = [totem(id, slot(1, 0))];
     view(&*ledger, 1, Pass::Load, 1, &original);
     view(&*ledger, 2, Pass::Load, 2, &[totem(id, slot(2, 0))]);
-    assert!(standing(&*ledger).is_empty());
-    view(&*ledger, 3, Pass::Load, 1, &original);
-    assert_alert(&*ledger, id, AlertKind::LocationCollision);
-    assert_eq!(standing(&*ledger), [(id, true)]);
-    assert!(
-        ledger
-            .query(0, &Query::Status)
-            .lines
-            .iter()
-            .any(|s| s == "would quarantine 1")
-    );
-    assert!(!ledger.policy().quarantine);
-    ledger.flush(Flush::Shutdown);
-    drop(ledger);
-
-    let ledger = scratch.configured("[antidupe]\nenabled=true\nmode='quarantine'\nlog=''");
-    assert!(ledger.policy().quarantine);
-    assert_eq!(standing(&*ledger), [(id, true)]);
-    assert!(drain(&*ledger).is_empty());
-    ledger.query(0, &Query::Release(StackId::from_raw(id)));
-    assert_eq!(standing(&*ledger), [(id, false)]);
-    ledger.flush(Flush::Shutdown);
-    drop(ledger);
-
-    let ledger = scratch.ledger();
-    assert!(standing(&*ledger).is_empty());
     assert!(
         ledger
             .query(0, &Query::Status)
@@ -1583,6 +1559,98 @@ fn quarantine_confirms_live_overlap_and_persists_release_across_restart() {
             .iter()
             .any(|s| s == "would quarantine 0")
     );
+    view(&*ledger, 3, Pass::Load, 1, &original);
+    assert_alert(&*ledger, id, AlertKind::LocationCollision);
+    assert!(
+        ledger
+            .query(0, &Query::Status)
+            .lines
+            .iter()
+            .any(|s| s == "would quarantine 1")
+    );
+    assert!(standing(&*ledger).is_empty());
+    let refused = ledger.query_as(0, &Query::Quarantine(original[0].id), 4, Actor::Server);
+    assert!(refused.lines[0].contains("disabled"));
+    ledger.flush(Flush::Shutdown);
+    drop(ledger);
+    let ledger = scratch.configured(QUARANTINE);
+    assert!(standing(&*ledger).is_empty());
+}
+
+#[test]
+fn quarantine_release_is_visible_in_durable_wal_before_shutdown_and_has_an_audit_actor() {
+    use horizon_core::provenance::Query;
+    let scratch = Scratch::new();
+    let recovered = Scratch::new();
+    let ledger =
+        scratch.configured("[antidupe]\nenabled=true\nmode='quarantine'\nlog=''\nflush_ms=60000");
+    let id = StackId::from_raw(ledger.reserve(2).start);
+    let actor = Actor::Command { by: Some(123) };
+    let invalid = StackId::new(1, 0);
+    view(
+        &*ledger,
+        1,
+        Pass::Load,
+        1,
+        &[totem(invalid.raw(), slot(1, 1))],
+    );
+    assert!(
+        ledger
+            .query_as(0, &Query::Quarantine(invalid), 1, actor)
+            .lines[0]
+            .contains("not a valid issued ID")
+    );
+    let unissued = StackId::from_raw(id.raw() + 1);
+    assert!(
+        ledger
+            .query_as(0, &Query::Quarantine(unissued), 1, actor)
+            .lines[0]
+            .contains("not a known issued ID")
+    );
+    view(&*ledger, 1, Pass::Load, 1, &[totem(id.raw(), slot(1, 0))]);
+    assert!(ledger.query_as(0, &Query::Quarantine(id), 2, actor).lines[0].contains("held."));
+    assert_eq!(standing(&*ledger), [(id.raw(), true)]);
+    assert!(ledger.query_as(0, &Query::Release(id), 17, actor).lines[0].contains("released."));
+    assert_eq!(standing(&*ledger), [(id.raw(), false)]);
+    assert!(ledger.query_as(0, &Query::Release(id), 18, actor).lines[0].contains("not held."));
+    std::fs::create_dir_all(recovered.storage()).unwrap();
+    for name in ["wal.log", "id_state.bin"] {
+        fs::copy(scratch.storage().join(name), recovered.storage().join(name)).unwrap();
+    }
+    wal::assert_audited_release(&recovered.storage(), id.raw(), 17);
+    let after = recovered.configured(QUARANTINE);
+    assert!(standing(&*after).is_empty());
+}
+
+#[test]
+fn dirty_recovery_marks_old_findings_but_can_hold_a_new_live_collision() {
+    let scratch = Scratch::new();
+    let dir = scratch.storage();
+    let (_, mut allocator, writer, _) = wal::open(&dir, 0, Duration::from_secs(1)).unwrap();
+    let old = allocator.reserve(1).unwrap().start;
+    writer
+        .append(1, vec![RecordKind::Retire { id: old }])
+        .unwrap();
+    drop(writer);
+    drop(allocator);
+
+    let ledger = scratch.configured(QUARANTINE);
+    view(&*ledger, 2, Pass::Load, 1, &[totem(old, slot(1, 0))]);
+    assert!(assert_alert(&*ledger, old, AlertKind::Resurrection).post_crash);
+    assert!(standing(&*ledger).is_empty());
+    let new = ledger.reserve(1).start;
+    let original = [totem(new, slot(1, 1))];
+    view(&*ledger, 3, Pass::Save, 1, &original);
+    let live = [totem(new, slot(2, 2))];
+    assert_eq!(
+        ledger.transaction(&transaction(4, &[], &live).closed(false)),
+        Verdict::Allow
+    );
+    assert!(standing(&*ledger).is_empty());
+    // The original owner is still live. Its next census confirms the overlap.
+    view(&*ledger, 5, Pass::Save, 1, &original);
+    assert!(!assert_alert(&*ledger, new, AlertKind::LocationCollision).post_crash);
+    assert_eq!(standing(&*ledger), [(new, true)]);
 }
 
 #[test]

@@ -210,7 +210,21 @@ impl Game<'_> {
             }
             1 => external && held_slot,
             2 => slot.is_some() && !own && held_swap(),
-            4 => held_slot,
+            4 => {
+                held_slot
+                    || p.slot == -999 && held_cursor
+                    || !own
+                        && slot.is_some_and(|slot| {
+                            if !external {
+                                return guest
+                                    .menu_slot_ref(slot)
+                                    .is_some_and(|stack| standing.holds(stack));
+                            }
+                            self.quarantine_external_slot(conn, gi, p.container, slot)
+                                .as_ref()
+                                .is_some_and(|stack| standing.holds(stack))
+                        })
+            }
             // A drag's final packet does not carry the destination slots.
             5 => held_cursor,
             // A double-click can merge a second physical stack into the cursor.
@@ -227,6 +241,57 @@ impl Game<'_> {
         }
         self.resync_quarantine_click(conn, gi, p.container);
         true
+    }
+
+    fn quarantine_external_slot(
+        &self,
+        conn: u32,
+        gi: usize,
+        window: i32,
+        slot: usize,
+    ) -> Option<ItemStack> {
+        let host = self.lan.as_ref()?;
+        let guest = &host.hub.guests[gi];
+        if let Some(menu) = guest.menu.as_ref().filter(|m| m.window == window) {
+            return (slot < menu.size)
+                .then(|| host.hub.view_slot(gi, &self.world, slot))
+                .flatten();
+        }
+        if let Some(play) = host.play.get(&conn) {
+            if let Some(menu) = play.merchant.as_ref().filter(|m| m.window == window) {
+                return menu.slots.get(slot)?.clone();
+            }
+            if let Some(menu) = play.mount_window.as_ref().filter(|m| m.window == window) {
+                let index = self.mobs.iter().position(|mob| mob.id == menu.mob)?;
+                let (saddle, body, cargo) = self.mount_contents(index);
+                return match slot {
+                    0 => saddle,
+                    1 => body.flatten(),
+                    slot => cargo.get(slot - 2)?.clone(),
+                };
+            }
+            if let Some(menu) = play
+                .lectern
+                .as_ref()
+                .filter(|m| m.window == window && slot == 0)
+            {
+                let BlockEntity::Lectern(lectern) = self.world.block_entities.get(&menu.key)?
+                else {
+                    return None;
+                };
+                return lectern.book.clone();
+            }
+        }
+        let menus = host.menus.get(&conn)?;
+        if let Some(menu) = menus.station.as_ref().filter(|m| m.window == window) {
+            return (slot < menu.menu.slot_count() - 36)
+                .then(|| menu.menu.slot(slot).cloned())
+                .flatten();
+        }
+        let (id, _, menu, _) = menus.crafting.table.as_ref()?;
+        (*id == window && slot < menu.slot_count() - 36)
+            .then(|| menu.slot(slot).cloned())
+            .flatten()
     }
 
     fn resync_quarantine_click(&mut self, conn: u32, gi: usize, window: i32) {
@@ -268,7 +333,7 @@ impl Game<'_> {
             .and_then(|p| p.mount_window.as_ref())
             .is_some_and(|m| m.window == window)
         {
-            self.lan_send_mount(conn);
+            self.lan_resync_mount(conn);
         } else if host
             .play
             .get(&conn)
@@ -591,7 +656,13 @@ mod provenance_tests {
 
         let path = dir.path().join("r.0.0.mca");
         write_chest_region(&path, &[(0, sword.clone()), (1, sword.clone())]);
-        let (sink, mut host) = ledger(dir.path());
+        let Loaded::Active(sink) = horizon_antidupe::load_from_server_toml(
+            "[antidupe]\nenabled=true\nmode='quarantine'\nlog=''",
+            dir.path(),
+        ) else {
+            panic!("expected quarantine ledger")
+        };
+        let mut host = ProvenanceHost::new(sink.clone());
         let both = read_chest_region(&mut host, &path);
         host.census(2, Pass::Load, CHUNK, &both);
         let mut alerts = Vec::new();

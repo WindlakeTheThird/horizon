@@ -81,7 +81,11 @@ impl Game<'_> {
         let arguments = command_arguments();
         let hub = self.lan.as_ref().map(|host| &host.hub);
         if let Some(sink) = hub.and_then(|hub| hub.provenance()) {
-            crate::game::commands::provenance::register(&mut vanilla, sink.alert_level());
+            crate::game::commands::provenance::register(
+                &mut vanilla,
+                sink.alert_level(),
+                sink.policy().quarantine,
+            );
         }
         let (tree, levels, problems) = command_tree(
             &usages,
@@ -152,6 +156,7 @@ impl Game<'_> {
             crate::game::commands::provenance::register(
                 Arc::make_mut(&mut self.ui.dispatcher.0),
                 sink.alert_level(),
+                sink.policy().quarantine,
             );
         }
         if let Some(commands) = &self.native_commands.registered {

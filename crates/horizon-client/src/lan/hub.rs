@@ -2135,7 +2135,11 @@ impl Hub {
                 let dedicated = !self.config.integrated;
                 let mut extra = super::commands::with_session_tools(&self.mod_commands.0);
                 if let Some(sink) = self.provenance() {
-                    super::commands::with_provenance_tools(&mut extra, sink.alert_level().max(1));
+                    super::commands::with_provenance_tools(
+                        &mut extra,
+                        sink.alert_level().max(1),
+                        self.quarantine_enabled(),
+                    );
                 }
                 tree.packet_with_features(
                     permission,

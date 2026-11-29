@@ -5,15 +5,19 @@ use horizon_client::{
 };
 use horizon_core::provenance::{Actor, Location, MintSource, Minted, Query, StackId};
 
-pub(in crate::game) fn register(tree: &mut Dispatcher, level: u8) {
+pub(in crate::game) fn register(tree: &mut Dispatcher, level: u8, quarantine: bool) {
     // The dedicated hub attaches after resource loading builds the parser.
     // Give this root the same definition at startup and on command reload.
     if let Some(root) = tree.find("antidupe") {
-        if tree.nodes[root]
-            .children
-            .iter()
-            .any(|&child| tree.nodes[child].command == Some("antidupe.status"))
-        {
+        let has = |command| {
+            tree.nodes[root]
+                .children
+                .iter()
+                .any(|&child| tree.nodes[child].command == Some(command))
+        };
+        if has("antidupe.status") && tree.nodes[root].children.iter().any(|&child| {
+            matches!(&tree.nodes[child].kind, horizon_client::command::NodeKind::Literal(name) if name == "quarantine")
+        }) == quarantine {
             return;
         }
         tree.nodes[0].children.retain(|&child| child != root);
@@ -27,6 +31,9 @@ pub(in crate::game) fn register(tree: &mut Dispatcher, level: u8) {
         ("quarantine", "antidupe.quarantine"),
         ("release", "antidupe.release"),
     ] {
+        if name != "trace" && !quarantine {
+            continue;
+        }
         let command = tree.literal(root, name);
         let id = tree.argument(command, "id", ArgType::Word);
         tree.executes(id, handler);
@@ -165,6 +172,11 @@ impl Game<'_> {
             },
             _ => return Err(unavailable()),
         };
+        if matches!(query, Query::Quarantine(_) | Query::Release(_))
+            && !host.hub.quarantine_enabled()
+        {
+            return Err(unavailable());
+        }
         let report = host
             .hub
             .query_provenance(requester, &query)
@@ -351,6 +363,18 @@ mod tests {
             let mut nested = ItemStack::new("minecraft:totem_of_undying", 1);
             nested.stack_id = stack_id;
             stack.data_mut().container.push((0, nested));
+            sink.minted(&Minted {
+                tick: 1,
+                id: stack_id,
+                actor: Actor::Server,
+                source: MintSource::Command,
+                at: Location::PlayerSlot {
+                    player: 12,
+                    slot: 0,
+                },
+                item: "minecraft:totem_of_undying".into(),
+                count: 1,
+            });
             let hub = &mut game.lan.as_mut().unwrap().hub;
             hub.set_provenance(Some(sink));
             hub.update_guest(12, |guest| {
@@ -407,6 +431,167 @@ mod tests {
 
     #[test]
     #[ignore = "daily"]
+    fn provenance_quarantine_refuses_placement_pot_and_bundle_use_and_pauses_furnace() {
+        use horizon_protocol::packets::play::{Serverbound, UseItemOn};
+        with_guests(|game| {
+            game.build_registries();
+            game.set_allow_commands(true);
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+            game.block_ticks
+                .add_empty_chunk(horizon_core::position::BlockPos::new(0, 0, 0).chunk())
+                .unwrap();
+            assert!(game.run_command("setblock 4 63 5 stone"));
+            assert!(game.run_command("setblock 5 64 5 decorated_pot"));
+            let dir = tempfile::tempdir().unwrap();
+            let Loaded::Active(sink) = horizon_antidupe::load_from_server_toml(
+                "[antidupe]\nenabled=true\nmode='quarantine'\nlog=''",
+                dir.path(),
+            ) else {
+                panic!("expected quarantine ledger")
+            };
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .set_provenance(Some(sink.clone()));
+            let hold = |game: &mut Game<'_>, item: &str| {
+                let mut stack = ItemStack::new(item, 1);
+                stack.stack_id = StackId::from_raw(sink.reserve(1).start);
+                sink.minted(&Minted {
+                    tick: 1,
+                    id: stack.stack_id,
+                    item: stack.item.clone(),
+                    count: 1,
+                    actor: Actor::Server,
+                    source: MintSource::Command,
+                    at: Location::PlayerSlot {
+                        player: 12,
+                        slot: 0,
+                    },
+                });
+                assert!(
+                    sink.query_as(0, &Query::Quarantine(stack.stack_id), 1, Actor::Server)
+                        .lines[0]
+                        .ends_with("held.")
+                );
+                game.lan.as_mut().unwrap().hub.drain_provenance_alerts();
+                stack
+            };
+            let release = |game: &mut Game<'_>, id| {
+                assert!(
+                    sink.query_as(0, &Query::Release(id), 2, Actor::Server)
+                        .lines[0]
+                        .ends_with("released.")
+                );
+                game.lan.as_mut().unwrap().hub.drain_provenance_alerts();
+            };
+            let equip = |game: &mut Game<'_>, stack| {
+                game.lan
+                    .as_mut()
+                    .unwrap()
+                    .hub
+                    .update_guest(12, |g| g.inventory[g.selected] = stack)
+                    .unwrap();
+            };
+            let use_on = |game: &mut Game<'_>, pos, sequence| {
+                game.lan_guest_packet(
+                    12,
+                    Serverbound::UseItemOn(UseItemOn {
+                        hand: 0,
+                        pos,
+                        face: 1,
+                        cursor: [0.5, 1.0, 0.5],
+                        inside: false,
+                        world_border: false,
+                        sequence,
+                    }),
+                );
+            };
+
+            let shulker = hold(game, "minecraft:purple_shulker_box");
+            let air = game.world.block(4, 64, 5);
+            equip(game, Some(shulker.clone()));
+            use_on(game, [4, 63, 5], 1);
+            assert_eq!(game.world.block(4, 64, 5), air);
+            release(game, shulker.stack_id);
+            use_on(game, [4, 63, 5], 2);
+            assert_ne!(game.world.block(4, 64, 5), air);
+
+            let diamond = hold(game, "minecraft:diamond");
+            equip(game, Some(diamond.clone()));
+            use_on(game, [5, 64, 5], 3);
+            let pot_item = |game: &Game<'_>| {
+                game.pot_data([5, 64, 5])
+                    .and_then(|tag| tag.get("item").cloned())
+            };
+            assert!(pot_item(game).is_none());
+            release(game, diamond.stack_id);
+            use_on(game, [5, 64, 5], 4);
+            assert_eq!(
+                pot_item(game).unwrap().get("id"),
+                Some(&horizon_core::nbt::Tag::String("minecraft:diamond".into()))
+            );
+
+            let apple = hold(game, "minecraft:apple");
+            let mut bundle = ItemStack::new("minecraft:bundle", 1);
+            bundle.data_mut().bundle_contents.push(apple.clone());
+            equip(game, Some(bundle.clone()));
+            let bundled = |game: &Game<'_>| {
+                let guest = game.lan.as_ref().unwrap().hub.guest(12).unwrap();
+                guest.inventory[guest.selected]
+                    .as_ref()
+                    .unwrap()
+                    .data()
+                    .map_or(0, |d| d.bundle_contents.len())
+            };
+            game.as_guest(12, |g| g.drop_bundle_content(g.selected))
+                .unwrap();
+            assert_eq!(bundled(game), 1);
+            release(game, apple.stack_id);
+            game.as_guest(12, |g| g.drop_bundle_content(g.selected))
+                .unwrap();
+            assert_eq!(bundled(game), 0);
+
+            let ore = hold(game, "minecraft:raw_iron");
+            let pos = (6, 64, 5);
+            assert!(game.run_command("setblock 6 64 5 furnace"));
+            game.world.block_entities.insert(
+                pos,
+                BlockEntity::Furnace(Furnace {
+                    kind: FurnaceKind::Furnace,
+                    items: [
+                        Some(ore.clone()),
+                        Some(ItemStack::new("minecraft:coal", 1)),
+                        None,
+                    ],
+                    lit_remaining: 0,
+                    lit_total: 0,
+                    cooking_timer: 0,
+                    cooking_total: 200,
+                    speed: 1.0,
+                    recipes_used: Default::default(),
+                }),
+            );
+            game.tick_furnace(pos).unwrap();
+            let furnace = |game: &Game<'_>| {
+                let BlockEntity::Furnace(f) = &game.world.block_entities[&pos] else {
+                    panic!("expected furnace")
+                };
+                (f.lit_remaining, f.items[1].clone())
+            };
+            assert_eq!(furnace(game).0, 0);
+            assert!(furnace(game).1.is_some());
+            release(game, ore.stack_id);
+            game.tick_furnace(pos).unwrap();
+            assert!(furnace(game).0 > 0);
+            assert!(furnace(game).1.is_none());
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
     fn provenance_forensic_commands_and_gameplay_mints() {
         with_guests(|game| {
             game.build_registries();
@@ -444,12 +629,13 @@ mod tests {
                 .update_guest(12, |guest| guest.permission = 3)
                 .unwrap();
             game.refresh_provenance_commands();
+            for command in ["antidupe quarantine 0xabc", "antidupe release 0xabc"] {
+                assert!(!game.as_console_in_overworld(|g| g.run_command(command)));
+            }
             for command in [
                 "antidupe status",
                 "antidupe trace 0xabc",
                 "antidupe trace 18446744073709551615",
-                "antidupe quarantine 0xabc",
-                "antidupe release 0xabc",
                 "antidupe alerts",
                 "antidupe alerts 42",
             ] {

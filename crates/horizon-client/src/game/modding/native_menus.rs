@@ -49,10 +49,14 @@ pub(super) fn fit(
         for slot in inventory.iter_mut().take(36) {
             if left > 0 && slot.is_none() {
                 let n = max.min(left);
-                *slot = Some(ItemStack {
+                let mut placed = ItemStack {
                     count: n,
                     ..stack.clone()
-                });
+                };
+                if n != stack.count {
+                    placed.edit_provenance(&mut |id| *id = horizon_core::provenance::StackId::NONE);
+                }
+                *slot = Some(placed);
                 left -= n;
             }
         }

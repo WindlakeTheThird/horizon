@@ -14,3 +14,5 @@ horizon-client game::decorated_pot::provenance_tests::provenance_pot_hand_insert
 horizon-client game::commands::provenance::tests::provenance_command_mints_keep_the_issuer_and_count_inventory_and_overflow lib daily resources
 horizon-client game::commands::provenance::tests::provenance_native_collect_mints_successful_block_loot_once lib daily resources
 horizon-client game::commands::provenance::tests::provenance_quarantine_refuses_packet_transfer_until_operator_release lib daily resources
+horizon-client game::commands::provenance::tests::provenance_quarantine_refuses_placement_pot_and_bundle_use_and_pauses_furnace lib daily resources
+horizon-client game::lan_mount_menu::tests::provenance_quarantine_external_mount_throw_resends_an_unchanged_window lib daily resources

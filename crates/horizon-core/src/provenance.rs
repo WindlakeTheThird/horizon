@@ -398,6 +398,11 @@ pub trait Sink: Send + Sync {
             done: true,
         }
     }
+    /// Run an operator query with the server tick and its authenticated requester.
+    fn query_as(&self, ticket: u64, query: &Query, _tick: u64, _actor: Actor) -> Report {
+        self.query(ticket, query)
+    }
+
     fn reports(&self, _out: &mut Vec<(u64, Report)>) {}
     /// Drain changes to the held-ID set. The first call supplies saved holds.
     fn standing(&self, _out: &mut Vec<(StackId, bool)>) {}

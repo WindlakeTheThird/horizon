@@ -68,7 +68,7 @@ pub(super) fn with_session_tools(extra: &Value) -> Value {
 }
 
 /// Advertise forensic tools only when the server has a provenance sink.
-pub(super) fn with_provenance_tools(extra: &mut Value, level: u8) {
+pub(super) fn with_provenance_tools(extra: &mut Value, level: u8, quarantine: bool) {
     extra["children"]["antidupe"] = serde_json::json!({
         "type": "literal",
         "permissions": {"permission": {"level": level}},
@@ -92,6 +92,11 @@ pub(super) fn with_provenance_tools(extra: &mut Value, level: u8) {
             }}
         }
     });
+    if !quarantine && let Some(children) = extra["children"]["antidupe"]["children"].as_object_mut()
+    {
+        children.remove("quarantine");
+        children.remove("release");
+    }
 }
 
 /// A node of the filtered tree.

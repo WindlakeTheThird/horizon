@@ -12,7 +12,10 @@ use horizon_client::{
     lan::{guest::Guest, playerdata},
     save::{BODY_SLOT, Level, SADDLE_SLOT, read_dat, write_dat_checked},
 };
-use horizon_core::nbt::{JavaString, Tag};
+use horizon_core::{
+    nbt::{JavaString, Tag},
+    provenance::{StackId, with_disk_codec},
+};
 use horizon_protocol::packets::{
     Empty,
     play::{self, Clientbound as C, DialogHolder},
@@ -107,7 +110,12 @@ fn level_inventory(level: &Level, size: usize) -> Vec<Option<ItemStack>> {
     for (slot, item, count, damage) in &level.inventory {
         if let Some(i) = (0..size).find(|&i| file_slot(i) == Some(*slot)) {
             slots[i] = Some(ItemStack {
-                stack_id: horizon_core::provenance::StackId::NONE,
+                stack_id: level
+                    .inventory_provenance
+                    .as_ref()
+                    .and_then(|ids| ids.get(slot))
+                    .copied()
+                    .unwrap_or(StackId::NONE),
                 item: item.as_str().into(),
                 count: *count,
                 damage: *damage,
@@ -135,11 +143,20 @@ fn set_level_slots(level: &mut Level, kind: NativeInventoryKind, s: Vec<Option<I
             let edited = |slot| (0..41).any(|i| file_slot(i) == Some(slot));
             level.inventory.retain(|(slot, ..)| !edited(*slot));
             level.inventory_components.retain(|slot, _| !edited(*slot));
+            if let Some(ids) = &mut level.inventory_provenance {
+                ids.retain(|slot, _| !edited(*slot));
+            }
             for (i, stack) in s.into_iter().enumerate() {
                 if let (Some(slot), Some(st)) = (file_slot(i), stack) {
                     level
                         .inventory
                         .push((slot, st.item.to_string(), st.count, st.damage));
+                    if st.stack_id.is_tracked() {
+                        level
+                            .inventory_provenance
+                            .get_or_insert_with(Default::default)
+                            .insert(slot, st.stack_id);
+                    }
                     if let Some(extra) = st.extra {
                         level.inventory_components.insert(slot, extra);
                     }
@@ -164,7 +181,7 @@ fn read_level(world: &Path, uuid: u128) -> Option<SavedPlayer> {
         None => (read(&file.with_extension("dat_old"))?, true),
     };
     let mut level = Box::new(Level::default());
-    level.read_player(&tag);
+    with_disk_codec(|| level.read_player(&tag));
     level.player_extra = Some(tag);
     Some(SavedPlayer { level, backup_only })
 }
@@ -199,38 +216,50 @@ fn write_inventories(
     edit_player: bool,
     edit_ender: bool,
 ) -> Result<(), Error> {
-    let tag = saved_inventory_tag(level, edit_player, edit_ender);
-    let written = write_dat_checked(file, tag, |planned, saved| {
-        // The disk codec can change nested data without failing. Check the
-        // serialized inventories, including whichever inventory we left alone.
-        if ["Inventory", "equipment", "EnderItems"]
-            .into_iter()
-            .any(|key| planned.get(key) != saved.get(key))
-        {
-            return false;
-        }
-        let mut kept = Level::default();
-        kept.read_player(saved);
-        (!edit_player || slots_saved(level_inventory(level, 43), level_inventory(&kept, 43)))
-            && (!edit_ender
-                || slots_saved(
-                    level_slots(level, NativeInventoryKind::Ender),
-                    level_slots(&kept, NativeInventoryKind::Ender),
-                ))
+    with_disk_codec(|| {
+        let tag = saved_inventory_tag(level, edit_player, edit_ender);
+        let written = write_dat_checked(file, tag, |planned, saved| {
+            // The disk codec can change nested data without failing. Check the
+            // serialized inventories, including whichever inventory we left alone.
+            if ["Inventory", "equipment", "EnderItems"]
+                .into_iter()
+                .any(|key| planned.get(key) != saved.get(key))
+            {
+                return false;
+            }
+            let mut kept = Level::default();
+            kept.read_player(saved);
+            (!edit_player || slots_saved(level_inventory(level, 43), level_inventory(&kept, 43)))
+                && (!edit_ender
+                    || slots_saved(
+                        level_slots(level, NativeInventoryKind::Ender),
+                        level_slots(&kept, NativeInventoryKind::Ender),
+                    ))
+        })
+        .map_err(|e| Error::File(e.to_string()))?;
+        written.then_some(()).ok_or(Error::Unsaveable)
     })
-    .map_err(|e| Error::File(e.to_string()))?;
-    written.then_some(()).ok_or(Error::Unsaveable)
 }
 
 fn slots_saved(planned: Vec<Option<ItemStack>>, kept: Vec<Option<ItemStack>>) -> bool {
-    planned
-        .iter()
-        .zip(&kept)
-        .all(|(planned, kept)| match (planned, kept) {
-            (Some(planned), Some(kept)) => planned.matches_saved(kept),
-            (None, None) => true,
-            _ => false,
-        })
+    planned.len() == kept.len()
+        && planned
+            .iter()
+            .zip(&kept)
+            .all(|(planned, kept)| match (planned, kept) {
+                (Some(planned), Some(kept)) => {
+                    if !planned.matches_saved(kept) {
+                        return false;
+                    }
+                    let mut planned_ids = Vec::new();
+                    let mut kept_ids = Vec::new();
+                    planned.visit_provenance(&mut |id| planned_ids.push(id.raw()));
+                    kept.visit_provenance(&mut |id| kept_ids.push(id.raw()));
+                    planned_ids == kept_ids
+                }
+                (None, None) => true,
+                _ => false,
+            })
 }
 
 /// Where one side of a move lives while it is made.
@@ -590,6 +619,64 @@ mod tests {
             damage: 0,
             extra: None,
         }
+    }
+
+    #[test]
+    fn provenance_offline_slot_edit_keeps_unrelated_nested_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let uuid = 9001;
+        let file = playerdata::path(dir.path(), uuid);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let mut level = Level::default();
+        let mut container = ItemStack::new("minecraft:shulker_box", 1);
+        container.stack_id = StackId::from_raw(55);
+        let mut nested = ItemStack::new("minecraft:diamond_sword", 1);
+        nested.stack_id = StackId::from_raw(56);
+        container.data_mut().container.push((3, nested));
+        let mut slots = vec![None; 41];
+        slots[1] = Some(container.clone());
+        slots[2] = Some(ItemStack::new("minecraft:stone", 5));
+        set_level_slots(&mut level, NativeInventoryKind::Player, slots);
+        with_disk_codec(|| horizon_client::save::write_dat(&file, level.player_tag())).unwrap();
+
+        let mut saved = read_level(dir.path(), uuid).unwrap().level;
+        let before = saved
+            .player_extra
+            .as_ref()
+            .unwrap()
+            .get("Inventory")
+            .unwrap()
+            .clone();
+        let mut slots = level_slots(&saved, NativeInventoryKind::Player);
+        slots[2] = Some(ItemStack::new("minecraft:dirt", 2));
+        set_level_slots(&mut saved, NativeInventoryKind::Player, slots);
+        write_inventories(&file, &saved, true, false).unwrap();
+
+        let reread = read_level(dir.path(), uuid).unwrap().level;
+        let slots = level_slots(&reread, NativeInventoryKind::Player);
+        assert!(slots_saved(vec![Some(container)], vec![slots[1].clone()]));
+        assert_eq!(slots[2].as_ref().unwrap().item.as_ref(), "minecraft:dirt");
+        let slot_one = |list: &Tag| {
+            let Tag::List(items) = list else {
+                panic!("expected inventory list")
+            };
+            items
+                .iter()
+                .find(|tag| tag.get("Slot") == Some(&Tag::Byte(1)))
+                .cloned()
+                .unwrap()
+        };
+        assert_eq!(
+            slot_one(&before),
+            slot_one(
+                reread
+                    .player_extra
+                    .as_ref()
+                    .unwrap()
+                    .get("Inventory")
+                    .unwrap()
+            ),
+        );
     }
 
     #[test]

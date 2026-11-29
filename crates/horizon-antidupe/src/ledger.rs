@@ -383,7 +383,7 @@ struct Inner {
     state: State,
     allocator: Allocator,
     writer: Writer,
-    post_crash: bool,
+    recovery_bound: Option<u64>,
     alert_log: Option<File>,
     alerts: Vec<Alert>,
     alert_count: u64,
@@ -392,7 +392,11 @@ struct Inner {
     velocity: VelocityTracker,
     notify: bool,
     mod_copies: ModCopies,
-    standing: HashMap<u64, bool>,
+    quarantine: bool,
+    dry_run: HashSet<u64>,
+    published_held: HashSet<u64>,
+    standing_dirty: bool,
+    hold_limit_reached: bool,
     alert_tick: u64,
     reported: HashSet<(u8, u64, Arc<str>, String)>,
     // Only outstanding reservations can introduce an ID below the observed high-water mark.
@@ -404,6 +408,12 @@ impl Ledger {
     pub(crate) fn open(config: Config, world: &Path) -> io::Result<Self> {
         let (state, allocator, writer, post_crash) =
             wal::open_with_config(&world.join("horizon-antidupe"), config.instance, &config)?;
+        if state.held.len() > MAX_HELD {
+            return Err(io::Error::other(
+                "saved anti-dupe holds exceed the quarantine limit",
+            ));
+        }
+        let recovery_bound = post_crash.then(|| allocator.recovery_bound());
         let alert_log = if config.log.is_empty() {
             None
         } else {
@@ -445,11 +455,15 @@ impl Ledger {
             mint_items,
             history: writer.history().clone(),
             inner: Mutex::new(Inner {
-                standing: state.held.iter().map(|&id| (id, true)).collect(),
+                quarantine: config.mode == Mode::Quarantine,
+                dry_run: HashSet::new(),
+                published_held: HashSet::new(),
+                standing_dirty: !state.held.is_empty(),
+                hold_limit_reached: false,
                 state,
                 allocator,
                 writer,
-                post_crash,
+                recovery_bound,
                 alert_log,
                 alerts: Vec::new(),
                 alert_count: 0,
@@ -468,28 +482,44 @@ impl Ledger {
     }
 }
 
+const MAX_HELD: usize = 65_536;
+
 impl Inner {
     fn record(&mut self, tick: u64, records: &mut Vec<RecordKind>, record: RecordKind) {
         self.state.apply(tick, &record);
         records.push(record);
     }
 
-    fn set_held(&mut self, tick: u64, records: &mut Vec<RecordKind>, id: u64, held: bool) {
-        if id == 0 || self.state.held.contains(&id) == held {
-            return;
-        }
-        let record = if held {
-            RecordKind::Taint(id)
-        } else {
-            RecordKind::Release(id)
-        };
-        self.record(tick, records, record);
-        self.standing.insert(id, held);
+    fn recovery_ambiguous(&self, id: u64) -> bool {
+        let id = StackId::from_raw(id);
+        self.recovery_bound
+            .is_some_and(|bound| id.instance() != self.state.instance || id.seq() <= bound)
     }
 
-    fn hold_live(&mut self, tick: u64, records: &mut Vec<RecordKind>, id: u64) {
-        if !self.post_crash {
-            self.set_held(tick, records, id, true);
+    fn hold_live(&mut self, tick: u64, records: &mut Vec<RecordKind>, id: u64, post_crash: bool) {
+        if id == 0 || post_crash {
+            return;
+        }
+        let held = if self.quarantine {
+            &self.state.held
+        } else {
+            &self.dry_run
+        };
+        if held.contains(&id) {
+            return;
+        }
+        if held.len() == MAX_HELD {
+            if !self.hold_limit_reached {
+                log::warn!("anti-dupe quarantine reached its limit of {MAX_HELD} IDs");
+                self.hold_limit_reached = true;
+            }
+            return;
+        }
+        if self.quarantine {
+            self.record(tick, records, RecordKind::Taint(id));
+            self.standing_dirty = true;
+        } else {
+            self.dry_run.insert(id);
         }
     }
 
@@ -500,6 +530,23 @@ impl Inner {
         id: u64,
         item: Arc<str>,
         actor: Option<Actor>,
+        detail: String,
+    ) {
+        let post_crash = match kind {
+            AlertKind::Resurrection | AlertKind::LocationCollision => self.recovery_ambiguous(id),
+            AlertKind::CountInflation => actor.is_none() && self.recovery_bound.is_some(),
+            _ => false,
+        };
+        self.alert_with_recovery(tick, kind, id, item, (actor, post_crash), detail);
+    }
+
+    fn alert_with_recovery(
+        &mut self,
+        tick: u64,
+        kind: AlertKind,
+        id: u64,
+        item: Arc<str>,
+        (actor, post_crash): (Option<Actor>, bool),
         detail: String,
     ) {
         if self.alert_tick != tick {
@@ -524,7 +571,7 @@ impl Inner {
             && let Err(err) = writeln!(
                 file,
                 "tick={tick} kind={kind:?} id={id:#018x} item={item:?} actor={actor:?} post_crash={} detail={detail:?}",
-                self.post_crash
+                post_crash
             )
         {
             log::error!("write anti-dupe alert: {err}");
@@ -540,7 +587,7 @@ impl Inner {
             item,
             actor,
             detail,
-            post_crash: self.post_crash,
+            post_crash,
         };
         if self.recent_alerts.len() == 256 {
             self.recent_alerts.pop_front();
@@ -638,13 +685,14 @@ impl Inner {
                 std::collections::hash_map::Entry::Occupied(mut entry) => {
                     let (_, first) = *entry.get();
                     if first != loc {
-                        self.hold_live(tick, records, id);
-                        self.alert(
+                        let post_crash = actor.is_none() && self.recovery_ambiguous(id);
+                        self.hold_live(tick, records, id, post_crash);
+                        self.alert_with_recovery(
                             tick,
                             AlertKind::LocationCollision,
                             id,
                             stack.item.clone(),
-                            actor,
+                            (actor, post_crash),
                             format!("same view contains {first:?} and {loc:?}"),
                         );
                         if self
@@ -731,7 +779,7 @@ impl Inner {
             );
         let terminal = self.state.terminal.contains_key(&id);
         if terminal || stale {
-            self.hold_live(tick, records, id);
+            self.hold_live(tick, records, id, self.recovery_ambiguous(id));
             let detail = if terminal {
                 format!("{loc:?} contains a terminal ID")
             } else {
@@ -778,7 +826,7 @@ impl Inner {
                     .is_some_and(|saved| saved.sealed && saved.ids.contains(&id))
                 {
                     let detail = format!("{loc:?} conflicts with sealed home {:?}", old.home);
-                    self.hold_live(tick, records, id);
+                    self.hold_live(tick, records, id, self.recovery_ambiguous(id));
                     self.alert(
                         tick,
                         AlertKind::LocationCollision,
@@ -817,7 +865,7 @@ impl Inner {
         match self.acquire(stack.id, context.previous_high_water) {
             Ok(true) => {}
             Ok(false) => {
-                self.hold_live(tick, records, id);
+                self.hold_live(tick, records, id, self.recovery_ambiguous(id));
                 self.alert(
                     tick,
                     AlertKind::Resurrection,
@@ -911,7 +959,7 @@ impl Inner {
         for (id, mut sights) in resolving {
             self.record(tick, records, RecordKind::ClearPending { id });
             if ids.contains(&id) {
-                self.hold_live(tick, records, id);
+                self.hold_live(tick, records, id, self.recovery_ambiguous(id));
                 let home = self.state.active[&id].home;
                 for sight in sights {
                     self.alert(
@@ -958,10 +1006,10 @@ impl Inner {
     }
 
     fn append(&self, batch: Batch, records: Vec<RecordKind>) {
-        if !records.is_empty()
-            && let Err(err) = self.writer.append_batch(batch, records)
-        {
-            log::error!("queue anti-dupe ledger records: {err}");
+        if !records.is_empty() {
+            // The writer reports a queue failure once, then stops accepting
+            // batches until a checkpoint captures the current state.
+            let _ = self.writer.append_batch(batch, records);
         }
     }
 }
@@ -1326,7 +1374,15 @@ impl Sink for Ledger {
                 } else {
                     "would quarantine"
                 };
-                lines.push(format!("{label} {}", inner.state.held.len()));
+                let count = if inner.quarantine {
+                    inner.state.held.len()
+                } else {
+                    inner.dry_run.len()
+                };
+                lines.push(format!("{label} {count}"));
+                if inner.hold_limit_reached {
+                    lines.push(format!("Quarantine capacity reached ({MAX_HELD} IDs)."));
+                }
                 let [resurrection, collision, inflation, storage, velocity] = inner.alert_counts;
                 lines.push(format!("alerts: Resurrection={resurrection} LocationCollision={collision} CountInflation={inflation} StorageDegraded={storage} Velocity={velocity}"));
                 let mut missing: Vec<_> = missing.into_iter().collect();
@@ -1362,23 +1418,10 @@ impl Sink for Ledger {
                     .collect();
                 Report { lines, done: true }
             }
-            Query::Quarantine(id) | Query::Release(id) => {
-                let id = id.raw();
-                let held = matches!(query, Query::Quarantine(_));
-                let lines = if id == 0 {
-                    vec!["A tracked ID must be nonzero.".into()]
-                } else if inner.stopped || inner.writer.is_degraded() {
-                    vec!["Anti-dupe storage is unavailable.".into()]
-                } else {
-                    let tick = inner.alert_tick;
-                    let mut records = Vec::new();
-                    inner.set_held(tick, &mut records, id, held);
-                    inner.append(Batch::census(tick), records);
-                    let state = if held { "held" } else { "released" };
-                    vec![format!("{id:#018x} {state}.")]
-                };
-                Report { lines, done: true }
-            }
+            Query::Quarantine(_) | Query::Release(_) => Report {
+                lines: vec!["An authenticated operator is required for quarantine changes.".into()],
+                done: true,
+            },
             Query::Trace(id) => {
                 let id = id.raw();
                 let mut lines = if let Some(entry) = inner.state.active.get(&id) {
@@ -1440,15 +1483,87 @@ impl Sink for Ledger {
         }
     }
 
+    fn query_as(&self, ticket: u64, query: &Query, tick: u64, actor: Actor) -> Report {
+        let (id, held) = match *query {
+            Query::Quarantine(id) => (id.raw(), true),
+            Query::Release(id) => (id.raw(), false),
+            _ => return self.query(ticket, query),
+        };
+        let mut inner = self.inner.lock().unwrap();
+        let exists = inner.state.held.contains(&id);
+        let line = if !inner.quarantine {
+            "Quarantine mode is disabled.".into()
+        } else if !held && !exists {
+            format!("{id:#018x} not held.")
+        } else if held && exists {
+            format!("{id:#018x} already held.")
+        } else if held && StackId::from_raw(id).seq() == 0 {
+            format!("{id:#018x} is not a valid issued ID.")
+        } else if held
+            && !inner.state.active.contains_key(&id)
+            && !inner.state.minted.contains_key(&id)
+            && !inner.state.terminal.contains_key(&id)
+        {
+            format!("{id:#018x} is not a known issued ID.")
+        } else if held && inner.state.held.len() == MAX_HELD {
+            inner.hold_limit_reached = true;
+            format!("Quarantine capacity reached ({MAX_HELD} IDs).")
+        } else if inner.stopped || inner.writer.is_degraded() {
+            "Anti-dupe storage is unavailable.".into()
+        } else {
+            let record = if held {
+                RecordKind::Taint(id)
+            } else {
+                RecordKind::Release(id)
+            };
+            let batch = Batch {
+                actor: Some(actor),
+                cause: Some(Cause::Command),
+                ..Batch::census(tick)
+            };
+            match inner.writer.append_durable(batch, record) {
+                Ok(()) => {
+                    inner.state.apply(
+                        tick,
+                        &if held {
+                            RecordKind::Taint(id)
+                        } else {
+                            RecordKind::Release(id)
+                        },
+                    );
+                    inner.standing_dirty = true;
+                    let action = if held { "held" } else { "released" };
+                    format!("{id:#018x} {action}.")
+                }
+                Err(err) => format!("Quarantine change could not be saved: {err}"),
+            }
+        };
+        Report {
+            lines: vec![line],
+            done: true,
+        }
+    }
+
     fn standing(&self, out: &mut Vec<(StackId, bool)>) {
+        let mut inner = self.inner.lock().unwrap();
+        if !inner.quarantine || !inner.standing_dirty {
+            return;
+        }
         out.extend(
-            self.inner
-                .lock()
-                .unwrap()
-                .standing
-                .drain()
-                .map(|(id, held)| (StackId::from_raw(id), held)),
+            inner
+                .state
+                .held
+                .difference(&inner.published_held)
+                .map(|&id| (StackId::from_raw(id), true)),
         );
+        out.extend(
+            inner
+                .published_held
+                .difference(&inner.state.held)
+                .map(|&id| (StackId::from_raw(id), false)),
+        );
+        inner.published_held = inner.state.held.clone();
+        inner.standing_dirty = false;
     }
 
     fn reports(&self, out: &mut Vec<(u64, Report)>) {

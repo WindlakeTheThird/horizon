@@ -49,6 +49,26 @@ impl PlayerObservation {
 }
 
 impl Game<'_> {
+    fn refuse_quarantined_hand(&mut self, gi: usize, hand: Hand) -> bool {
+        let Some(host) = self.lan.as_mut() else {
+            return false;
+        };
+        let guest = &host.hub.guests[gi];
+        let hand = match hand {
+            Hand::Main => guest.inventory.get(guest.selected).and_then(Option::as_ref),
+            Hand::Off => guest.offhand.as_ref(),
+        };
+        if hand
+            .zip(host.hub.provenance_host())
+            .is_some_and(|(stack, host)| host.holds(stack))
+        {
+            host.hub.send_inventory(gi);
+            true
+        } else {
+            false
+        }
+    }
+
     pub(in crate::game) fn provenance_player_destruction_on(&self) -> bool {
         self.lan_acting_uuid.is_some()
             && self
@@ -733,6 +753,14 @@ impl Game<'_> {
             self.lan_log_event(horizon_client::lan::hub::HostEvent::Warn(line));
             return Err(ActionRefused::OutOfReach);
         }
+        if self.refuse_quarantined_hand(gi, hand) {
+            if let Some(host) = self.lan.as_mut() {
+                for pos in [hit.pos, hit.beside()] {
+                    host.hub.send_block_correction(conn, &self.world, pos);
+                }
+            }
+            return Ok(false);
+        }
         let spectator = self
             .lan
             .as_ref()
@@ -832,6 +860,10 @@ impl Game<'_> {
         hand: Hand,
         rotation: Option<(f32, f32)>,
     ) -> Result<bool, ActionRefused> {
+        if self.refuse_quarantined_hand(gi, hand) {
+            return Ok(false);
+        }
+
         let Some(host) = self.lan.as_ref() else {
             return Err(ActionRefused::Stale);
         };
@@ -903,6 +935,10 @@ impl Game<'_> {
         hand: Hand,
         location: [f64; 3],
     ) -> Result<bool, ActionRefused> {
+        if self.refuse_quarantined_hand(gi, hand) {
+            return Ok(false);
+        }
+
         if let Some(target) = self.guest_target_box(gi, id) {
             if !self.inside_border(&target) {
                 return Err(ActionRefused::Protected);
@@ -966,6 +1002,10 @@ impl Game<'_> {
         gi: usize,
         id: i32,
     ) -> Result<bool, ActionRefused> {
+        if self.refuse_quarantined_hand(gi, Hand::Main) {
+            return Ok(false);
+        }
+
         let Some(host) = self.lan.as_ref() else {
             return Err(ActionRefused::Stale);
         };

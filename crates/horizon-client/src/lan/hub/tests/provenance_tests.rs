@@ -742,7 +742,26 @@ fn provenance_disabled_command_packet_is_byte_identical_and_enabled_tools_are_re
         .iter()
         .map(|&child| packet.nodes[child as usize].name.as_str())
         .collect();
-    assert_eq!(names, ["alerts", "quarantine", "release", "status", "trace"]);
+    assert_eq!(names, ["alerts", "status", "trace"]);
+    let quarantine = tempfile::tempdir().unwrap();
+    let horizon_core::provenance::Loaded::Active(sink) = horizon_antidupe::load_from_server_toml(
+        "[antidupe]\nenabled=true\nmode='quarantine'\nalert_level=3\nlog=''",
+        quarantine.path(),
+    ) else {
+        panic!("expected quarantine ledger")
+    };
+    hub.set_provenance(Some(sink));
+    let packet = hub.commands_packet(3);
+    let tools = packet.nodes.iter().find(|n| n.name == "antidupe").unwrap();
+    let names: Vec<_> = tools
+        .children
+        .iter()
+        .map(|&child| packet.nodes[child as usize].name.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        ["alerts", "quarantine", "release", "status", "trace"]
+    );
 }
 
 #[test]

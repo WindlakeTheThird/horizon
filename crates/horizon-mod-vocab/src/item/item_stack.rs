@@ -497,14 +497,28 @@ impl ItemStack {
     /// Vanilla item compounds remain readable and have no tracked identity.
     pub fn from_saved_nbt(host: &dyn crate::Host, value: &Compound) -> Option<Self> {
         let mut stack = Self::from_nbt(host, value)?;
-        if let Some(Tag::LongArray(ids)) = value.get(&JavaString::from("horizon:provenance"))
+        let key = JavaString::from("horizon:provenance");
+        let binding = JavaString::from("horizon:provenance_binding");
+        if let Some(Tag::LongArray(ids)) = value.get(&key)
             && let Some((&own, nested)) = ids.split_first()
         {
-            stack.origin = StackId::from_raw(own as u64);
-            stack.nested = nested
-                .iter()
-                .map(|&id| StackId::from_raw(id as u64))
-                .collect();
+            let mut seen = std::collections::HashSet::new();
+            let unique = ids.iter().all(|&id| id == 0 || seen.insert(id));
+            if unique {
+                // Legacy sidecars can safely retain the top-level ID. Only a
+                // bound sidecar can identify a particular descendant.
+                stack.origin = StackId::from_raw(own as u64);
+                if !nested.is_empty()
+                    && saved_child_binding(value)
+                        .as_ref()
+                        .is_some_and(|expected| value.get(&binding) == Some(expected))
+                {
+                    stack.nested = nested
+                        .iter()
+                        .map(|&id| StackId::from_raw(id as u64))
+                        .collect();
+                }
+            }
         }
         Some(stack)
     }
@@ -650,10 +664,29 @@ impl ItemStack {
                 .chain(self.nested.iter().copied())
                 .map(|id| id.raw() as i64)
                 .collect();
+            if !self.nested.is_empty()
+                && let Some(binding) = saved_child_binding(&value)
+            {
+                value.insert(JavaString::from("horizon:provenance_binding"), binding);
+            }
             value.insert(JavaString::from("horizon:provenance"), Tag::LongArray(ids));
         }
         Some(value)
     }
+}
+
+fn saved_child_binding(value: &Compound) -> Option<Tag> {
+    let Tag::Compound(patch) = value.get(&JavaString::from("components"))? else {
+        return None;
+    };
+    let children: Compound = ["minecraft:container", "minecraft:bundle_contents"]
+        .into_iter()
+        .filter_map(|key| {
+            let key = JavaString::from(key);
+            Some((key.clone(), patch.get(&key)?.clone()))
+        })
+        .collect();
+    (!children.is_empty()).then_some(Tag::Compound(children))
 }
 
 fn nested_component(id: &str) -> bool {
@@ -697,7 +730,17 @@ mod tests {
 
     #[test]
     fn provenance_saved_nbt_round_trips_nested_ids_without_changing_value() {
-        let plain = ItemStack::of(ItemKey(1));
+        let mut plain = ItemStack::of(ItemKey(1));
+        let child = |id: &str| Tag::compound([("id", Tag::String(id.into()))]);
+        plain
+            .set_components(
+                [(
+                    JavaString::from("minecraft:bundle_contents"),
+                    Tag::List(vec![child("minecraft:apple"), child("minecraft:stick")]),
+                )]
+                .into(),
+            )
+            .unwrap();
         let mut tracked = plain.clone();
         tracked.set_nested(vec![StackId::NONE, StackId::from_raw(u64::MAX)]);
         tracked.set_flagged(true);
@@ -723,6 +766,35 @@ mod tests {
             tracked.to_nbt(&Definitions),
             plain.to_saved_nbt(&Definitions)
         );
+    }
+
+    #[test]
+    fn provenance_saved_nbt_drops_ids_when_equal_length_children_change() {
+        let key = JavaString::from("minecraft:bundle_contents");
+        let child = |id: &str| Tag::compound([("id", Tag::String(id.into()))]);
+        let mut stack = ItemStack::of(ItemKey(1));
+        stack
+            .set_components([(key.clone(), Tag::List(vec![child("minecraft:stick")]))].into())
+            .unwrap();
+        stack.set_nested(vec![StackId::from_raw(19)]);
+        let mut saved = stack.to_saved_nbt(&Definitions).unwrap();
+        let Tag::Compound(patch) = saved.get_mut(&JavaString::from("components")).unwrap() else {
+            panic!("expected component patch");
+        };
+        patch.insert(key, Tag::List(vec![child("minecraft:apple")]));
+        assert!(
+            ItemStack::from_saved_nbt(&Definitions, &saved)
+                .unwrap()
+                .nested()
+                .is_empty()
+        );
+        saved.insert(
+            JavaString::from("horizon:provenance"),
+            Tag::LongArray(vec![19, 19]),
+        );
+        let malformed = ItemStack::from_saved_nbt(&Definitions, &saved).unwrap();
+        assert!(!malformed.origin().is_tracked());
+        assert!(malformed.nested().is_empty());
     }
 
     #[test]

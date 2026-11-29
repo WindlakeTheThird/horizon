@@ -215,6 +215,12 @@ impl Hub {
         (&mut self.guests, self.provenance.as_deref_mut())
     }
 
+    pub fn quarantine_enabled(&self) -> bool {
+        self.provenance
+            .as_ref()
+            .is_some_and(|host| host.policy.quarantine)
+    }
+
     pub fn query_provenance(
         &mut self,
         requester: ProvenanceRequester,
@@ -231,7 +237,11 @@ impl Hub {
         }
         host.next_ticket = host.next_ticket.wrapping_add(1);
         let ticket = host.next_ticket;
-        let report = host.sink.query(ticket, query);
+        let actor = match requester {
+            ProvenanceRequester::Console => Actor::Command { by: None },
+            ProvenanceRequester::Guest { uuid, .. } => Actor::Command { by: Some(uuid) },
+        };
+        let report = host.sink.query_as(ticket, query, self.ticks, actor);
         if !report.done {
             host.pending_reports.insert(ticket, (requester, now));
         }

@@ -423,7 +423,17 @@ fn encode_stack(
     if !nested.is_empty() {
         let mut size = 0;
         stack.visit_provenance(&mut |_| size += 1);
-        if size == nested.len() + 1 {
+        // A mod-supplied component can decode lossily (for example, an
+        // invalid slot can be clamped). Only attach positional IDs when
+        // the child components survived decoding intact.
+        let decoded = horizon_items::item_data::encode_extra_components(&stack);
+        let children_unchanged = ["minecraft:container", "minecraft:bundle_contents"]
+            .iter()
+            .all(|key| {
+                patch.as_ref().and_then(|tag| tag.get(key))
+                    == decoded.as_ref().and_then(|tag| tag.get(key))
+            });
+        if size == nested.len() + 1 && children_unchanged {
             let mut ids = std::iter::once(stack.stack_id).chain(nested.iter().copied());
             stack.edit_provenance(&mut |id| *id = ids.next().unwrap_or(StackId::NONE));
         }
