@@ -30,6 +30,10 @@ pub struct Config {
     pub alert_level: u8,
     pub log: String,
     pub flush_ms: u64,
+    pub checkpoint_mb: u64,
+    pub history_mb: u64,
+    pub history_days: u64,
+    pub velocity: VelocityConfig,
 }
 
 impl Default for Config {
@@ -61,6 +65,10 @@ impl Default for Config {
             alert_level: 2,
             log: "logs/antidupe.log".into(),
             flush_ms: 1000,
+            checkpoint_mb: 16,
+            history_mb: 512,
+            history_days: 30,
+            velocity: VelocityConfig::default(),
         }
     }
 }
@@ -81,6 +89,9 @@ impl Config {
         }
         if self.flush_ms == 0 {
             return Err("antidupe.flush_ms must be above zero".into());
+        }
+        if self.velocity.window_s < 10 {
+            return Err("antidupe.velocity.window_s must be at least 10".into());
         }
         if Path::new(&self.log).has_root()
             || self.log.contains(':')
@@ -103,3 +114,98 @@ pub fn parse_section(server_toml: &str) -> Result<Config, String> {
     server.antidupe.check()?;
     Ok(server.antidupe)
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct VelocityConfig {
+    pub enabled: bool,
+    pub window_s: u64,
+    pub rule: Vec<VelocityRule>,
+}
+
+impl Default for VelocityConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            window_s: 600,
+            rule: vec![
+                VelocityRule {
+                    items: [
+                        "diamond",
+                        "diamond_ore",
+                        "deepslate_diamond_ore",
+                        "ancient_debris",
+                    ]
+                    .map(|item| format!("minecraft:{item}"))
+                    .into(),
+                    per: VelocityScope::Player,
+                    max: 256,
+                    sources: vec![
+                        MintSourceConfig::BlockBreak,
+                        MintSourceConfig::MobDrop,
+                        MintSourceConfig::LootChest,
+                    ],
+                },
+                VelocityRule {
+                    items: ["rail", "powered_rail", "detector_rail", "activator_rail"]
+                        .map(|item| format!("minecraft:{item}"))
+                        .into(),
+                    per: VelocityScope::Chunk,
+                    max: 512,
+                    sources: vec![MintSourceConfig::BlockBreak],
+                },
+            ],
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VelocityRule {
+    pub items: Vec<String>,
+    pub per: VelocityScope,
+    pub max: u32,
+    #[serde(default)]
+    pub sources: Vec<MintSourceConfig>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VelocityScope {
+    Player,
+    Chunk,
+}
+
+macro_rules! mint_sources {
+    ($($source:ident),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        pub enum MintSourceConfig { $($source),+, Menu }
+
+        impl MintSourceConfig {
+            pub(crate) fn matches(self, source: horizon_core::provenance::MintSource) -> bool {
+                use horizon_core::provenance::MintSource;
+                match self {
+                    $(Self::$source => matches!(source, MintSource::$source),)+
+                    Self::Menu => matches!(source, MintSource::Menu(_)),
+                }
+            }
+        }
+    };
+}
+
+mint_sources!(
+    Unattributed,
+    Adopted,
+    Creative,
+    Command,
+    BlockBreak,
+    Craft,
+    Smelt,
+    MobDrop,
+    LootChest,
+    Trade,
+    Fishing,
+    Copy,
+    Mod,
+);

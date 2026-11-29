@@ -1,19 +1,19 @@
 use crate::{
     Config, Track,
-    wal::{self, Allocator, RecordKind, Writer},
+    velocity::VelocityTracker,
+    wal::{self, Allocator, Batch, RecordKind, Writer},
 };
 use horizon_core::provenance::{
-    Actor, Alert, AlertKind, Cause, Census, Flush, Held, Location, MintSource, Origin, Pass, Place,
-    Policy, Sink, StackId, Transaction, Verdict,
+    Actor, Alert, AlertKind, Cause, Census, Flush, Held, Location, MintSource, Minted, Origin,
+    Pass, Place, Policy, Query, Report, Sink, StackId, Transaction, Verdict,
 };
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     fs::{self, File, OpenOptions},
     io::{self, Write},
     ops::Range,
     path::Path,
     sync::{Arc, Mutex},
-    time::Duration,
 };
 
 // StackId's value equality deliberately ignores identity. Every key below uses raw IDs.
@@ -36,6 +36,19 @@ impl LocationKey {
             Location::Nested { within, index } => Self::Nested(within.raw(), index),
             _ => return None,
         })
+    }
+
+    pub(crate) fn location(self) -> Location {
+        match self {
+            Self::PlayerSlot(player, slot) => Location::PlayerSlot { player, slot },
+            Self::EnderChest(player, slot) => Location::EnderChest { player, slot },
+            Self::Block(dim, pos, slot) => Location::Block { dim, pos, slot },
+            Self::Entity(uuid, slot) => Location::Entity { uuid, slot },
+            Self::Nested(id, index) => Location::Nested {
+                within: StackId::from_raw(id),
+                index,
+            },
+        }
     }
 
     pub(crate) fn place(self) -> PlaceKey {
@@ -114,6 +127,9 @@ pub(crate) struct State {
     pub(crate) instance: u16,
     pub(crate) high_water_seq: u64,
     pub(crate) active: HashMap<u64, ActiveEntry>,
+    pub(crate) minted: HashMap<u64, Minted>,
+    pub(crate) sources: HashMap<u64, MintSource>,
+    children: HashMap<u64, BTreeSet<u64>>,
     homes: HashMap<PlaceKey, HashSet<u64>>,
     pub(crate) terminal: HashMap<u64, TerminalState>,
     pub(crate) departed: HashMap<u64, PlaceKey>,
@@ -128,12 +144,29 @@ impl State {
             instance,
             high_water_seq: 0,
             active: HashMap::new(),
+            minted: HashMap::new(),
+            sources: HashMap::new(),
+            children: HashMap::new(),
             homes: HashMap::new(),
             terminal: HashMap::new(),
             departed: HashMap::new(),
             sealed_places: HashMap::new(),
             pending_collisions: HashMap::new(),
             candidates: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn for_checkpoint(&self) -> Self {
+        Self {
+            high_water_seq: self.high_water_seq,
+            active: self.active.clone(),
+            minted: self.minted.clone(),
+            sources: self.sources.clone(),
+            terminal: self.terminal.clone(),
+            departed: self.departed.clone(),
+            sealed_places: self.sealed_places.clone(),
+            pending_collisions: self.pending_collisions.clone(),
+            ..Self::new(self.instance)
         }
     }
 
@@ -148,7 +181,16 @@ impl State {
         self.observe_id(id);
         let place = entry.place.clone();
         let home = entry.home;
-        if let Some(old) = self.active.insert(id, entry) {
+        let parent = entry.parent;
+        let old = self.active.insert(id, entry);
+        let previous_parent = old.as_ref().map_or(0, |entry| entry.parent);
+        if previous_parent != parent {
+            self.remove_child(previous_parent, id);
+            if parent != 0 {
+                self.children.entry(parent).or_default().insert(id);
+            }
+        }
+        if let Some(old) = old {
             if old.home != home || old.place != place {
                 self.clear_pending(id);
             }
@@ -165,6 +207,16 @@ impl State {
         self.homes.entry(place).or_default().insert(id);
     }
 
+    fn remove_child(&mut self, parent: u64, child: u64) {
+        if let std::collections::hash_map::Entry::Occupied(mut entry) = self.children.entry(parent)
+        {
+            entry.get_mut().remove(&child);
+            if entry.get().is_empty() {
+                entry.remove();
+            }
+        }
+    }
+
     fn remove_home(&mut self, id: u64, place: &PlaceKey) {
         if let std::collections::hash_map::Entry::Occupied(mut home) =
             self.homes.entry(place.clone())
@@ -178,9 +230,12 @@ impl State {
 
     fn terminate(&mut self, id: u64, terminal: TerminalState) {
         if let Some(old) = self.active.remove(&id) {
+            self.remove_child(old.parent, id);
             self.remove_home(id, &old.place);
         }
         self.observe_id(id);
+        self.minted.remove(&id);
+        self.sources.remove(&id);
         self.terminal.insert(id, terminal);
         self.departed.remove(&id);
         self.clear_pending(id);
@@ -188,9 +243,24 @@ impl State {
 
     pub(crate) fn apply(&mut self, tick: u64, record: &RecordKind) {
         match record {
-            RecordKind::Mint { id, entry, .. }
-            | RecordKind::Split { id, entry, .. }
-            | RecordKind::Move { id, entry } => self.set_active(*id, entry.clone()),
+            RecordKind::Mint {
+                id, entry, source, ..
+            }
+            | RecordKind::Split {
+                id, entry, source, ..
+            } => {
+                self.minted.remove(id);
+                self.sources.insert(*id, *source);
+                self.set_active(*id, entry.clone());
+            }
+            RecordKind::Move { id, entry } => self.set_active(*id, entry.clone()),
+            RecordKind::Minted(minted) => {
+                let id = minted.id.raw();
+                if id != 0 && !self.active.contains_key(&id) && !self.terminal.contains_key(&id) {
+                    self.observe_id(id);
+                    self.minted.entry(id).or_insert_with(|| minted.clone());
+                }
+            }
             RecordKind::Merge { id, .. } | RecordKind::Retire { id } => {
                 self.terminate(*id, TerminalState::Retired);
             }
@@ -295,6 +365,8 @@ impl State {
 pub(crate) struct Ledger {
     config: Config,
     watched: Arc<[Arc<str>]>,
+    mint_items: Arc<[Arc<str>]>,
+    history: wal::History,
     inner: Mutex<Inner>,
 }
 
@@ -306,6 +378,9 @@ struct Inner {
     alert_log: Option<File>,
     alerts: Vec<Alert>,
     alert_count: u64,
+    alert_counts: [u64; 5],
+    recent_alerts: VecDeque<Alert>,
+    velocity: VelocityTracker,
     notify: bool,
     alert_tick: u64,
     reported: HashSet<(u8, u64, Arc<str>, String)>,
@@ -316,11 +391,8 @@ struct Inner {
 
 impl Ledger {
     pub(crate) fn open(config: Config, world: &Path) -> io::Result<Self> {
-        let (state, allocator, writer, post_crash) = wal::open(
-            &world.join("horizon-antidupe"),
-            config.instance,
-            Duration::from_millis(config.flush_ms),
-        )?;
+        let (state, allocator, writer, post_crash) =
+            wal::open_with_config(&world.join("horizon-antidupe"), config.instance, &config)?;
         let alert_log = if config.log.is_empty() {
             None
         } else {
@@ -342,8 +414,25 @@ impl Ledger {
         } else {
             Arc::from([])
         };
+        let mint_items = config
+            .watched
+            .iter()
+            .chain(
+                config
+                    .velocity
+                    .rule
+                    .iter()
+                    .filter(|_| config.velocity.enabled)
+                    .flat_map(|rule| &rule.items),
+            )
+            .map(|item| Arc::from(item.as_str()))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
         Ok(Self {
             watched,
+            mint_items,
+            history: writer.history().clone(),
             inner: Mutex::new(Inner {
                 state,
                 allocator,
@@ -352,6 +441,9 @@ impl Ledger {
                 alert_log,
                 alerts: Vec::new(),
                 alert_count: 0,
+                alert_counts: [0; 5],
+                recent_alerts: VecDeque::new(),
+                velocity: VelocityTracker::new(&config.velocity),
                 notify: config.alerts,
                 alert_tick: 0,
                 reported: HashSet::new(),
@@ -387,6 +479,7 @@ impl Inner {
             AlertKind::LocationCollision => 1,
             AlertKind::CountInflation => 2,
             AlertKind::StorageDegraded => 3,
+            AlertKind::Velocity => 4,
             _ => return,
         };
         if !self
@@ -407,17 +500,51 @@ impl Inner {
         if matches!(kind, AlertKind::Resurrection) && matches!(actor, Some(Actor::Mod)) {
             return;
         }
-        self.alert_count = self.alert_count.wrapping_add(1);
-        if self.notify {
-            self.alerts.push(Alert {
-                kind,
-                tick,
-                id: StackId::from_raw(id),
-                item,
-                actor,
+        if !matches!(kind, AlertKind::Velocity | AlertKind::StorageDegraded) {
+            self.alert_count = self.alert_count.wrapping_add(1);
+        }
+        self.alert_counts[usize::from(tag)] += 1;
+        let alert = Alert {
+            kind,
+            tick,
+            id: StackId::from_raw(id),
+            item,
+            actor,
+            detail,
+            post_crash: self.post_crash,
+        };
+        if self.recent_alerts.len() == 256 {
+            self.recent_alerts.pop_front();
+        }
+        self.recent_alerts.push_back(alert.clone());
+        if self.notify || matches!(kind, AlertKind::StorageDegraded) {
+            self.alerts.push(alert);
+        }
+    }
+
+    fn velocity(&mut self, mint: &Minted) {
+        for detail in self.velocity.record(mint) {
+            self.alert(
+                mint.tick,
+                AlertKind::Velocity,
+                mint.id.raw(),
+                mint.item.clone(),
+                Some(mint.actor),
                 detail,
-                post_crash: self.post_crash,
-            });
+            );
+        }
+    }
+
+    fn storage_alerts(&mut self) {
+        for detail in self.writer.take_failures() {
+            self.alert(
+                self.alert_tick,
+                AlertKind::StorageDegraded,
+                0,
+                Arc::from(""),
+                None,
+                detail,
+            );
         }
     }
 
@@ -518,6 +645,9 @@ impl Inner {
         if id.instance() != self.state.instance {
             return Ok(true);
         }
+        if self.state.minted.contains_key(&id.raw()) {
+            return Ok(true);
+        }
         if id.seq() == 0 {
             return Ok(false);
         }
@@ -542,7 +672,9 @@ impl Inner {
         let id = stack.id.raw();
         let tick = context.tick;
         let actor = context.actor;
-        let stale = context.loading
+        let stamped = self.state.minted.get(&id).map(|m| (m.source, m.actor));
+        let stale = stamped.is_none()
+            && context.loading
             && matches!(stack.origin, Origin::Kept)
             && self.state.active.get(&id).is_none_or(|entry| {
                 let restored_player_vehicle = entry.home == loc
@@ -659,7 +791,19 @@ impl Inner {
                 return;
             }
         }
-        let source = mint_source(stack.origin, actor, context.cause);
+        let (source, actor) = stamped.map_or_else(
+            || {
+                let source = if matches!(stack.origin, Origin::Fresh)
+                    && !matches!(context.mint, MintSource::Unattributed)
+                {
+                    context.mint
+                } else {
+                    mint_source(stack.origin, actor, context.cause)
+                };
+                (source, actor)
+            },
+            |(source, actor)| (source, Some(actor)),
+        );
         let record = if entry.parent != 0
             && stack.max > 1
             && context.before.iter().any(|before| {
@@ -757,12 +901,9 @@ impl Inner {
         if self.stopped {
             return;
         }
-        match self.writer.checkpoint(&self.state, shutdown) {
+        self.writer.collect_checkpoint(&mut self.state);
+        match self.writer.save(&mut self.state, shutdown) {
             Ok(()) => {
-                let instance = self.state.instance;
-                self.state
-                    .terminal
-                    .retain(|id, _| StackId::from_raw(*id).instance() != instance);
                 if shutdown && let Err(err) = self.allocator.clean_shutdown() {
                     log::error!("mark anti-dupe shutdown clean: {err}");
                 }
@@ -773,9 +914,9 @@ impl Inner {
         self.stopped = shutdown;
     }
 
-    fn append(&self, tick: u64, records: Vec<RecordKind>) {
+    fn append(&self, batch: Batch, records: Vec<RecordKind>) {
         if !records.is_empty()
-            && let Err(err) = self.writer.append(tick, records)
+            && let Err(err) = self.writer.append_batch(batch, records)
         {
             log::error!("queue anti-dupe ledger records: {err}");
         }
@@ -788,6 +929,7 @@ struct Observation<'a, 'b> {
     tick: u64,
     actor: Option<Actor>,
     cause: Option<Cause>,
+    mint: MintSource,
     before: &'a [Held],
     view: &'b View<'a>,
     loading: bool,
@@ -838,6 +980,7 @@ impl Sink for Ledger {
         let mut policy = Policy::default();
         policy.track_stackables = self.config.track == Track::All;
         policy.watched = self.watched.clone();
+        policy.mint_items = self.mint_items.clone();
         policy
     }
 
@@ -909,6 +1052,7 @@ impl Sink for Ledger {
             tick: t.tick,
             actor: Some(t.actor),
             cause: Some(t.cause),
+            mint: t.mint,
             before: t.before,
             view: &view,
             loading: false,
@@ -1007,7 +1151,44 @@ impl Sink for Ledger {
                 inner.record(t.tick, &mut records, record);
             }
         }
-        inner.append(t.tick, records);
+        let batch = Batch::transaction(t);
+        if matches!(
+            t.mint,
+            MintSource::Craft | MintSource::Smelt | MintSource::Trade
+        ) {
+            let mut gains = BTreeMap::<&str, (i64, Option<&Held>)>::new();
+            for stack in t.before {
+                gains.entry(&stack.item).or_default().0 -= i64::from(stack.count);
+            }
+            for stack in t.after {
+                let (gain, sample) = gains.entry(&stack.item).or_default();
+                *gain += i64::from(stack.count);
+                if sample.is_none() || matches!(stack.at, Location::PlayerSlot { .. }) {
+                    *sample = Some(stack);
+                }
+            }
+            for (_, (gain, sample)) in gains {
+                if gain > 0
+                    && let Some(stack) = sample
+                    && (stack.id.is_tracked() || self.mint_items.binary_search(&stack.item).is_ok())
+                {
+                    let minted = Minted {
+                        tick: t.tick,
+                        id: StackId::NONE,
+                        item: stack.item.clone(),
+                        count: gain.min(i64::from(u32::MAX)) as u32,
+                        source: t.mint,
+                        actor: t.actor,
+                        at: stack.at,
+                    };
+                    if !matches!(t.actor, Actor::Player { creative: true, .. }) {
+                        inner.velocity(&minted);
+                    }
+                    records.push(RecordKind::Minted(minted));
+                }
+            }
+        }
+        inner.append(batch, records);
         if inner.alert_count > alerts_before {
             Verdict::Flag
         } else {
@@ -1025,18 +1206,168 @@ impl Sink for Ledger {
 
     fn alerts(&self, out: &mut Vec<Alert>) {
         let mut inner = self.inner.lock().unwrap();
+        inner.storage_alerts();
+        let Inner { writer, state, .. } = &mut *inner;
+        writer.collect_checkpoint(state);
         out.append(&mut inner.alerts);
-        for detail in inner.writer.take_failures() {
-            out.push(Alert {
-                kind: AlertKind::StorageDegraded,
-                tick: inner.alert_tick,
-                id: StackId::NONE,
-                item: Arc::from(""),
-                actor: None,
-                detail,
-                post_crash: inner.post_crash,
-            });
+    }
+
+    fn minted(&self, minted: &Minted) {
+        if minted.count == 0 || LocationKey::from_location(minted.at).is_none() {
+            return;
         }
+        let mut inner = self.inner.lock().unwrap();
+        if inner.stopped {
+            return;
+        }
+        if minted.id.is_tracked() {
+            if inner.state.active.contains_key(&minted.id.raw())
+                || inner.state.minted.contains_key(&minted.id.raw())
+                || inner.state.terminal.contains_key(&minted.id.raw())
+            {
+                return;
+            }
+            let high_water = inner.state.high_water_seq;
+            match inner.acquire(minted.id, high_water) {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(err) => {
+                    log::error!("persist anti-dupe minted ID bound: {err}");
+                    return;
+                }
+            }
+        }
+        let mut records = Vec::new();
+        inner.record(
+            minted.tick,
+            &mut records,
+            RecordKind::Minted(minted.clone()),
+        );
+        inner.append(Batch::minted(minted), records);
+        inner.velocity(minted);
+    }
+
+    fn query(&self, ticket: u64, query: &Query) -> Report {
+        let mut inner = self.inner.lock().unwrap();
+        match *query {
+            Query::Status => {
+                inner.storage_alerts();
+                let mut missing = BTreeMap::<Arc<str>, usize>::new();
+                for entry in inner
+                    .state
+                    .active
+                    .values()
+                    .filter(|entry| entry.missing_since_tick.is_some())
+                {
+                    *missing.entry(entry.item.clone()).or_default() += 1;
+                }
+                let missing_count: usize = missing.values().sum();
+                let (segments, history_bytes) = self.history.stats();
+                let mut lines = vec![format!(
+                    "active={} missing={} terminal={} unsighted minted={} WAL={} bytes history={} bytes ({} segments) degraded={}",
+                    inner.state.active.len() - missing_count,
+                    missing_count,
+                    inner.state.terminal.len(),
+                    inner.state.minted.len(),
+                    inner.writer.wal_bytes(),
+                    history_bytes,
+                    segments,
+                    inner.writer.is_degraded()
+                )];
+                let [resurrection, collision, inflation, storage, velocity] = inner.alert_counts;
+                lines.push(format!("alerts: Resurrection={resurrection} LocationCollision={collision} CountInflation={inflation} StorageDegraded={storage} Velocity={velocity}"));
+                let mut missing: Vec<_> = missing.into_iter().collect();
+                missing.sort_by(|(a, x), (b, y)| y.cmp(x).then_with(|| a.cmp(b)));
+                lines.extend(
+                    missing
+                        .into_iter()
+                        .take(5)
+                        .map(|(item, count)| format!("missing {item}: {count}")),
+                );
+                lines.extend(inner.velocity.top());
+                Report { lines, done: true }
+            }
+            Query::Alerts { limit } => {
+                inner.storage_alerts();
+                let lines = inner
+                    .recent_alerts
+                    .iter()
+                    .rev()
+                    .take(limit.min(256))
+                    .map(|a| {
+                        format!(
+                            "{:?} {:#018x} {} tick={} actor={:?} post_crash={}: {}",
+                            a.kind,
+                            a.id.raw(),
+                            a.item,
+                            a.tick,
+                            a.actor,
+                            a.post_crash,
+                            a.detail
+                        )
+                    })
+                    .collect();
+                Report { lines, done: true }
+            }
+            Query::Trace(id) => {
+                let id = id.raw();
+                let mut lines = if let Some(entry) = inner.state.active.get(&id) {
+                    vec![format!(
+                        "{id:#018x} item={} count={} home={:?} place={:?} parent={:#018x} missing={:?} mint_source={:?}",
+                        entry.item,
+                        entry.count,
+                        entry.home,
+                        entry.place,
+                        entry.parent,
+                        entry.missing_since_tick,
+                        inner.state.sources.get(&id)
+                    )]
+                } else if let Some(minted) = inner.state.minted.get(&id) {
+                    vec![format!("{id:#018x} unsighted mint {minted:?}")]
+                } else {
+                    vec![format!("{id:#018x} has no live entry.")]
+                };
+                let mut parents = Vec::new();
+                let mut current = id;
+                for _ in 0..16 {
+                    let Some(parent) = inner
+                        .state
+                        .active
+                        .get(&current)
+                        .map(|entry| entry.parent)
+                        .filter(|&parent| parent != 0)
+                    else {
+                        break;
+                    };
+                    parents.push((current, parent));
+                    current = parent;
+                }
+                let children = inner.state.children.get(&id).cloned().unwrap_or_default();
+                drop(inner);
+                if self.history.stats().0 == 0 {
+                    if !children.is_empty() {
+                        lines.push(format!("children: {children:x?}"));
+                    }
+                    return Report { lines, done: true };
+                }
+                let queued = self.history.trace(ticket, id, parents, children);
+                if !queued {
+                    lines.push("Anti-dupe history queries are busy. Retry shortly.".into());
+                }
+                Report {
+                    lines,
+                    done: !queued,
+                }
+            }
+            _ => Report {
+                lines: vec!["Unsupported anti-dupe query.".into()],
+                done: true,
+            },
+        }
+    }
+
+    fn reports(&self, out: &mut Vec<(u64, Report)>) {
+        self.history.reports(out);
     }
 
     fn alert_level(&self) -> u8 {
@@ -1184,6 +1515,7 @@ impl Ledger {
             tick: c.tick,
             actor: None,
             cause: None,
+            mint: MintSource::Unattributed,
             before: &[],
             view: &view,
             loading: matches!(c.pass, Pass::Load),
@@ -1234,7 +1566,7 @@ impl Ledger {
             }
             _ => {}
         }
-        inner.append(c.tick, records);
+        inner.append(Batch::census(c.tick), records);
     }
 }
 

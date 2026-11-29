@@ -2,9 +2,13 @@
 
 mod config;
 mod ledger;
+mod velocity;
 mod wal;
 
-pub use config::{Config, Mode, Track, parse_section};
+pub use config::{
+    Config, MintSourceConfig, Mode, Track, VelocityConfig, VelocityRule, VelocityScope,
+    parse_section,
+};
 use horizon_core::provenance::{self, Loaded};
 use std::{path::Path, sync::Arc};
 

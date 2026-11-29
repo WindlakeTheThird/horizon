@@ -301,6 +301,7 @@ pub struct Policy {
     pub tracked: Arc<[Arc<str>]>,
     pub watched: Arc<[Arc<str>]>,
     pub quarantine: bool,
+    pub mint_items: Arc<[Arc<str>]>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

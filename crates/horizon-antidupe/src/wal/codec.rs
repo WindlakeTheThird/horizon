@@ -1,10 +1,10 @@
 //! Stable binary payloads inside the CRC-framed storage files.
-use super::{RecordKind, VERSION, invalid};
+use super::{BATCH_VERSION, Batch, RecordKind, VERSION, invalid};
 use crate::ledger::{
     ActiveEntry, LocationKey, PendingCollision, PlaceKey, SealedState, State, VehicleCounts,
     WatchedCounts,
 };
-use horizon_core::provenance::{Actor, MintSource};
+use horizon_core::provenance::{Actor, Cause, Destroy, MintSource, Minted, StackId};
 use std::{
     collections::{HashMap, HashSet},
     io,
@@ -149,10 +149,66 @@ impl Encode {
             MintSource::Copy => 4,
             MintSource::Mod => 5,
             MintSource::Menu(_) => 6,
+            MintSource::BlockBreak => 7,
+            MintSource::Craft => 8,
+            MintSource::Smelt => 9,
+            MintSource::MobDrop => 10,
+            MintSource::LootChest => 11,
+            MintSource::Trade => 12,
+            MintSource::Fishing => 13,
             _ => return Err(invalid("unsupported anti-dupe mint source")),
         });
         if let MintSource::Menu(menu) = source {
             self.i32(menu);
+        }
+        Ok(())
+    }
+
+    fn minted(&mut self, m: &Minted) -> io::Result<()> {
+        self.u64(m.tick);
+        self.u64(m.id.raw());
+        self.string(&m.item)?;
+        self.u32(m.count);
+        self.source(m.source)?;
+        self.actor(Some(m.actor))?;
+        self.loc(
+            LocationKey::from_location(m.at).ok_or_else(|| invalid("unsupported mint location"))?,
+        );
+        Ok(())
+    }
+
+    fn cause(&mut self, cause: Option<Cause>) -> io::Result<()> {
+        let tag = match cause {
+            None => 0,
+            Some(Cause::Click { .. }) => 1,
+            Some(Cause::CreativeSlot) => 2,
+            Some(Cause::Pickup) => 3,
+            Some(Cause::Drop) => 4,
+            Some(Cause::Command) => 5,
+            Some(Cause::ModWrite) => 6,
+            Some(Cause::Destroy(_)) => 7,
+            Some(Cause::Place) => 8,
+            Some(Cause::Tick) => 9,
+            _ => return Err(invalid("unsupported anti-dupe cause")),
+        };
+        self.u8(tag);
+        match cause {
+            Some(Cause::Click { menu, mode }) => {
+                self.i32(menu);
+                self.u8(mode);
+            }
+            Some(Cause::Destroy(reason)) => self.u8(match reason {
+                Destroy::Despawn => 0,
+                Destroy::Burn => 1,
+                Destroy::Void => 2,
+                Destroy::Damage => 3,
+                Destroy::Explosion => 4,
+                Destroy::Used => 5,
+                Destroy::Broke => 6,
+                Destroy::Command => 7,
+                _ => return Err(invalid("unsupported anti-dupe destruction")),
+            }),
+            _ => {}
         }
         Ok(())
     }
@@ -318,8 +374,56 @@ impl<'a> Decode<'a> {
             4 => MintSource::Copy,
             5 => MintSource::Mod,
             6 => MintSource::Menu(self.i32()?),
+            7 => MintSource::BlockBreak,
+            8 => MintSource::Craft,
+            9 => MintSource::Smelt,
+            10 => MintSource::MobDrop,
+            11 => MintSource::LootChest,
+            12 => MintSource::Trade,
+            13 => MintSource::Fishing,
             _ => return Err(invalid("unsupported anti-dupe mint source")),
         })
+    }
+
+    fn minted(&mut self) -> io::Result<Minted> {
+        Ok(Minted {
+            tick: self.u64()?,
+            id: StackId::from_raw(self.u64()?),
+            item: self.string()?,
+            count: self.u32()?,
+            source: self.source()?,
+            actor: self.actor()?.ok_or_else(|| invalid("missing mint actor"))?,
+            at: self.loc()?.location(),
+        })
+    }
+
+    fn cause(&mut self) -> io::Result<Option<Cause>> {
+        Ok(Some(match self.u8()? {
+            0 => return Ok(None),
+            1 => Cause::Click {
+                menu: self.i32()?,
+                mode: self.u8()?,
+            },
+            2 => Cause::CreativeSlot,
+            3 => Cause::Pickup,
+            4 => Cause::Drop,
+            5 => Cause::Command,
+            6 => Cause::ModWrite,
+            7 => Cause::Destroy(match self.u8()? {
+                0 => Destroy::Despawn,
+                1 => Destroy::Burn,
+                2 => Destroy::Void,
+                3 => Destroy::Damage,
+                4 => Destroy::Explosion,
+                5 => Destroy::Used,
+                6 => Destroy::Broke,
+                7 => Destroy::Command,
+                _ => return Err(invalid("unsupported anti-dupe destruction")),
+            }),
+            8 => Cause::Place,
+            9 => Cause::Tick,
+            _ => return Err(invalid("unsupported anti-dupe cause")),
+        }))
     }
 
     fn entry(&mut self, item: Arc<str>) -> io::Result<ActiveEntry> {
@@ -387,6 +491,10 @@ pub(super) fn read_marker(bytes: &[u8]) -> io::Result<u64> {
 
 fn encode_record(out: &mut Encode, record: &RecordKind) -> io::Result<()> {
     match record {
+        RecordKind::Minted(minted) => {
+            out.u8(12);
+            out.minted(minted)?;
+        }
         RecordKind::Mint {
             id,
             entry,
@@ -529,6 +637,7 @@ fn decode_record(reader: &mut Decode<'_>) -> io::Result<RecordKind> {
                 vehicles,
             }
         }
+        12 => RecordKind::Minted(reader.minted()?),
         7 => RecordKind::Retire { id: reader.u64()? },
         8 => RecordKind::Pending {
             id: reader.u64()?,
@@ -544,10 +653,13 @@ fn decode_record(reader: &mut Decode<'_>) -> io::Result<RecordKind> {
     Ok(record)
 }
 
-pub(super) fn batch(tick: u64, wall_ms: u64, records: &[RecordKind]) -> io::Result<Vec<u8>> {
+pub(super) fn batch(batch: Batch, wall_ms: u64, records: &[RecordKind]) -> io::Result<Vec<u8>> {
     let mut out = Encode(Vec::new());
-    out.u64(tick);
+    out.u64(batch.tick);
     out.u64(wall_ms);
+    out.actor(batch.actor)?;
+    out.cause(batch.cause)?;
+    out.source(batch.mint)?;
     out.len(records.len())?;
     for record in records {
         encode_record(&mut out, record)?;
@@ -555,16 +667,22 @@ pub(super) fn batch(tick: u64, wall_ms: u64, records: &[RecordKind]) -> io::Resu
     Ok(out.0)
 }
 
-pub(super) fn read_batch(bytes: &[u8]) -> io::Result<(u64, Vec<RecordKind>)> {
+pub(super) fn read_batch(version: u8, bytes: &[u8]) -> io::Result<(Batch, Vec<RecordKind>)> {
     let mut input = Decode(bytes);
     let tick = input.u64()?;
     let _wall_ms = input.u64()?;
+    let mut batch = Batch::census(tick);
+    if version == BATCH_VERSION {
+        batch.actor = input.actor()?;
+        batch.cause = input.cause()?;
+        batch.mint = input.source()?;
+    }
     let count = input.count(9)?;
     let records = (0..count)
         .map(|_| decode_record(&mut input))
         .collect::<io::Result<Vec<_>>>()?;
     input.done()?;
-    Ok((tick, records))
+    Ok((batch, records))
 }
 
 pub(super) fn snapshot(state: &State) -> io::Result<Vec<u8>> {
@@ -620,11 +738,22 @@ pub(super) fn snapshot(state: &State) -> io::Result<Vec<u8>> {
         .iter()
         .filter_map(|(place, saved)| Some((place, saved.watched.as_ref()?, &saved.vehicles)))
         .collect::<Vec<_>>();
-    if !watched.is_empty() {
+    if !watched.is_empty() || !state.minted.is_empty() || !state.sources.is_empty() {
         out.len(watched.len())?;
         for (place, counts, vehicles) in watched {
             out.place(place)?;
             out.watched(counts, vehicles)?;
+        }
+    }
+    if !state.minted.is_empty() || !state.sources.is_empty() {
+        out.len(state.minted.len())?;
+        for minted in state.minted.values() {
+            out.minted(minted)?;
+        }
+        out.len(state.sources.len())?;
+        for (&id, &source) in &state.sources {
+            out.u64(id);
+            out.source(source)?;
         }
     }
     Ok(out.0)
@@ -707,6 +836,16 @@ pub(super) fn read_snapshot(bytes: &[u8], instance: u16) -> io::Result<(State, u
                 .ok_or_else(|| invalid("watched totals refer to an unknown place"))?;
             saved.watched = Some(counts);
             saved.vehicles = vehicles;
+        }
+    }
+    if !reader.0.is_empty() {
+        for _ in 0..reader.count(30)? {
+            let minted = reader.minted()?;
+            state.apply(minted.tick, &RecordKind::Minted(minted));
+        }
+        for _ in 0..reader.count(9)? {
+            let id = reader.u64()?;
+            state.sources.insert(id, reader.source()?);
         }
     }
     state

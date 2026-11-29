@@ -55,7 +55,11 @@ impl Scratch {
     }
 
     fn ledger(&self) -> Arc<dyn Sink> {
-        match load_from_server_toml(ENABLED, &self.world()) {
+        self.configured(ENABLED)
+    }
+
+    fn configured(&self, config: &str) -> Arc<dyn Sink> {
+        match load_from_server_toml(config, &self.world()) {
             Loaded::Active(ledger) => ledger,
             Loaded::Error(err) => panic!("{err}"),
             _ => panic!("expected active ledger"),
@@ -671,9 +675,14 @@ fn snapshot_rename_before_wal_truncate_does_not_replay_old_records() {
     writer.checkpoint(&state, false).unwrap();
     drop(writer);
     drop(allocator);
-    fs::write(path, old_wal).unwrap();
+    // Simulate power loss after the snapshot rename, before either the
+    // history hard-link or the WAL replacement was made durable.
+    fs::remove_file(dir.join("history/0.wal")).unwrap();
+    fs::remove_file(dir.join("history/0.idx")).unwrap();
+    fs::write(path, &old_wal).unwrap();
 
     let ledger = scratch.ledger();
+    assert_eq!(fs::read(dir.join("history/0.wal")).unwrap(), old_wal);
     view(&*ledger, 2, Pass::Load, 1, &[totem(id, slot(1, 0))]);
     let alert = assert_alert(&*ledger, id, AlertKind::Resurrection);
     assert!(
@@ -809,12 +818,14 @@ fn empty_manifest_entries_and_local_tombstones_compact_while_foreign_tombstones_
 #[test]
 fn checkpoint_reports_failure_once_and_recovers_authoritative_state_and_wal() {
     let scratch = Scratch::new();
-    let ledger = scratch.ledger();
+    let ledger = scratch.configured(&format!("{ENABLED}\ncheckpoint_mb = 0"));
     let id = ledger.reserve(3).start;
     let block_wal = scratch.storage().join("wal.log.tmp");
     fs::create_dir(&block_wal).unwrap();
     let original = [totem(id, slot(1, 0))];
     view(&*ledger, 1, Pass::Load, 1, &original);
+    ledger.flush(Flush::Save);
+    // The next save barrier observes the failed background rotation.
     ledger.flush(Flush::Save);
     let mut alerts = drain(&*ledger);
     assert_eq!(alerts.len(), 1);
@@ -1131,7 +1142,7 @@ fn watched_only_seal_replays_after_a_phase_one_wal_batch() {
     let scratch = Scratch::new();
     let dir = scratch.storage();
     let period = Duration::from_secs(1);
-    let (mut state, allocator, mut writer, _) = wal::open(&dir, 0, period).unwrap();
+    let (mut state, allocator, writer, _) = wal::open(&dir, 0, period).unwrap();
     let place = PlaceKey::Chunk(1, 0, 0);
     let legacy = RecordKind::Seal {
         place: place.clone(),
@@ -1287,5 +1298,188 @@ fn expanding_watch_items_only_compares_previously_covered_items() {
     assert_eq!(
         items.iter().map(AsRef::as_ref).collect::<Vec<&str>>(),
         ["minecraft:emerald", "minecraft:iron_ingot"]
+    );
+}
+
+#[test]
+fn provenance_minted_sources_survive_wal_and_snapshot_before_first_sight() {
+    use horizon_core::provenance::{MintSource, Minted, Query};
+    let sources = [
+        MintSource::BlockBreak,
+        MintSource::MobDrop,
+        MintSource::LootChest,
+        MintSource::Fishing,
+        MintSource::Craft,
+        MintSource::Smelt,
+        MintSource::Trade,
+        MintSource::Command,
+    ];
+    for checkpoint in [false, true] {
+        let scratch = Scratch::new();
+        let dir = scratch.storage();
+        let (mut state, mut ids, mut writer, _) =
+            wal::open(&dir, 0, Duration::from_secs(60)).unwrap();
+        let start = ids.reserve(sources.len() as u32).unwrap().start;
+        for (index, source) in sources.into_iter().enumerate() {
+            let id = start + index as u64;
+            let record = RecordKind::Minted(Minted {
+                tick: 2,
+                id: StackId::from_raw(id),
+                item: "minecraft:totem_of_undying".into(),
+                count: 1,
+                source,
+                actor: SURVIVAL,
+                at: slot(1, index as u16),
+            });
+            state.apply(2, &record);
+            writer.append(2, vec![record]).unwrap();
+        }
+        if checkpoint {
+            writer.checkpoint(&state, false).unwrap();
+        }
+        drop(writer);
+        drop(ids);
+        let ledger = scratch.ledger();
+        assert!(ledger.query(0, &Query::Status).lines[0].contains("unsighted minted=8"));
+        for (index, source) in sources.into_iter().enumerate() {
+            let id = start + index as u64;
+            let held = [totem(id, slot(1, index as u16))];
+            assert_eq!(
+                ledger.transaction(&transaction(3, &held, &held)),
+                Verdict::Allow
+            );
+            let report = ledger.query(index as u64, &Query::Trace(held[0].id));
+            assert!(
+                report.lines[0].contains(&format!("mint_source=Some({source:?})")),
+                "{report:?}"
+            );
+        }
+        assert!(drain(&*ledger).is_empty());
+        assert!(ledger.query(0, &Query::Status).lines[0].contains("unsighted minted=0"));
+    }
+}
+
+#[test]
+fn provenance_velocity_alerts_are_advisory_and_visible_in_queries() {
+    use horizon_core::provenance::{MintSource, Minted, Query};
+    let scratch = Scratch::new();
+    let ledger = scratch.ledger();
+    let mut mint = Minted {
+        tick: 1,
+        id: StackId::NONE,
+        item: "minecraft:rail".into(),
+        count: 513,
+        source: MintSource::BlockBreak,
+        actor: Actor::Server,
+        at: Location::Block {
+            dim: 0,
+            pos: [-1, 64, 16],
+            slot: 0,
+        },
+    };
+    ledger.minted(&mint);
+    ledger.minted(&mint);
+    mint.item = "minecraft:diamond".into();
+    mint.count = 257;
+    mint.actor = SURVIVAL;
+    mint.source = MintSource::MobDrop;
+    ledger.minted(&mint);
+    let alerts = drain(&*ledger);
+    assert_eq!(alerts.len(), 2);
+    assert!(alerts.iter().all(|a| matches!(a.kind, AlertKind::Velocity)));
+    assert!(alerts[0].detail.contains("Chunk(0, -1, 1)"));
+    assert!(alerts[1].detail.contains("Player(1)"));
+    assert!(ledger.query(0, &Query::Alerts { limit: 1 }).lines[0].contains("Player(1)"));
+    assert!(
+        ledger
+            .query(0, &Query::Status)
+            .lines
+            .iter()
+            .any(|line| line.contains("Velocity=2"))
+    );
+    assert_eq!(
+        ledger.transaction(&transaction(1, &[], &[])),
+        Verdict::Allow
+    );
+}
+
+#[test]
+fn provenance_save_barrier_does_not_create_a_below_threshold_snapshot() {
+    use horizon_core::provenance::{MintSource, Minted};
+    let scratch = Scratch::new();
+    let ledger = scratch.ledger();
+    let dir = scratch.storage();
+    let marker_len = fs::metadata(dir.join("wal.log")).unwrap().len();
+    ledger.minted(&Minted {
+        tick: 1,
+        id: StackId::NONE,
+        count: 1,
+        item: "minecraft:diamond".into(),
+        source: MintSource::Fishing,
+        actor: SURVIVAL,
+        at: slot(1, 0),
+    });
+    ledger.flush(Flush::Save);
+    assert!(fs::metadata(dir.join("wal.log")).unwrap().len() > marker_len);
+    assert!(!dir.join("snapshot.bin").exists());
+    assert!(!dir.join("history").exists());
+    ledger.flush(Flush::Shutdown);
+    assert!(dir.join("snapshot.bin").is_file());
+    assert!(dir.join("history/0.idx").is_file());
+}
+
+#[test]
+fn provenance_history_trace_follows_rotated_parents_and_children() {
+    use horizon_core::provenance::{MintSource, Query};
+    let scratch = Scratch::new();
+    let dir = scratch.storage();
+    let mut parent = 0;
+    let mut chain = Vec::new();
+    for tick in 1..=4 {
+        let (mut state, mut ids, mut writer, _) =
+            wal::open(&dir, 0, Duration::from_secs(60)).unwrap();
+        let id = ids.reserve(1).unwrap().start;
+        let record = RecordKind::Split {
+            id,
+            entry: ActiveEntry {
+                parent,
+                ..entry(tick as u16)
+            },
+            source: MintSource::Copy,
+            actor: Some(SURVIVAL),
+        };
+        state.apply(tick, &record);
+        writer.append(tick, vec![record]).unwrap();
+        writer.save(&mut state, true).unwrap();
+        chain.push(id);
+        parent = id;
+    }
+    let ledger = scratch.ledger();
+    let ticket = 55;
+    let trace = ledger.query(ticket, &Query::Trace(StackId::from_raw(chain[2])));
+    assert!(!trace.done);
+    assert!(trace.lines[0].contains("mint_source=Some(Copy)"));
+    let started = Instant::now();
+    let mut out = Vec::new();
+    while out.is_empty() && started.elapsed() < Duration::from_secs(3) {
+        std::thread::yield_now();
+        ledger.reports(&mut out);
+    }
+    let (received, report) = out.pop().expect("async trace response");
+    assert_eq!(received, ticket);
+    assert!(report.done);
+    for (index, generation) in [0, 1, 2].into_iter().enumerate() {
+        assert!(
+            report
+                .lines
+                .iter()
+                .any(|line| line
+                    .starts_with(&format!("history {generation} #{:#018x}", chain[index]))),
+            "{report:?}"
+        );
+    }
+    assert_eq!(
+        report.lines.last().unwrap(),
+        &format!("children: {:#018x}", chain[3])
     );
 }
