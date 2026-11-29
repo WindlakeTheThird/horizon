@@ -431,6 +431,8 @@ pub struct Guest {
     pub carried: Option<ItemStack>,
     /// The inventory was full when quarantine prevented dropping this cursor.
     pub retained_cursor: bool,
+    /// Held inputs from closed menus waiting for an empty inventory slot.
+    pub retained_inputs: Vec<ItemStack>,
     pub provenance_print: u64,
     pub provenance_observation: Option<std::sync::Arc<()>>,
     /// The inventory menu's crafting grid (2x2) and its result
@@ -881,6 +883,7 @@ impl Guest {
             selected: 0,
             carried: None,
             retained_cursor: false,
+            retained_inputs: Vec::new(),
             provenance_print: 0,
             provenance_observation: None,
             craft_grid: Default::default(),

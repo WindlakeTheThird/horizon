@@ -782,6 +782,10 @@ impl<'a> View<'a> {
                 );
             }
         }
+        // Keep these locations outside the ordinary inventory and menu slots.
+        for (slot, stack) in (1024..=u16::MAX).zip(&mut guest.retained_inputs) {
+            self.stack(Location::PlayerSlot { player, slot }, stack);
+        }
         if cursor || guest.retained_cursor {
             self.slot(
                 Location::PlayerSlot {

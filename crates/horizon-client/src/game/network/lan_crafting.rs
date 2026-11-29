@@ -9,7 +9,7 @@ use horizon_client::lan::recipes;
 use horizon_client::{
     containers::{BlockEntity, ModMenuType},
     furnace::FurnaceCooking,
-    items::ItemStack,
+    items::{ItemStack, Items},
     lan::{
         guest::Guest,
         menu::{ModCraft, Slots, linked_slot_count, read_links, write_links},
@@ -122,6 +122,13 @@ pub(super) fn store_player(menu: &mut Menu, g: &mut Guest) {
     }
     g.offhand = menu.player_item(OFFHAND).cloned();
     g.carried = menu.carried.take();
+}
+
+/// Try intact insertion into the guest's main inventory. The rest stay saved with the player.
+fn return_retained_inputs(guest: &mut Guest, items: &Items) {
+    guest.retained_inputs.retain(|stack| {
+        !crate::game::place_whole_in_empty(&mut guest.inventory, stack.max_stack_size(items), stack)
+    });
 }
 
 /// Inventory.placeItemBackInInventory for each stack: what doesn't fit is
@@ -1737,7 +1744,7 @@ impl Game<'_> {
         closed
     }
 
-    /// Remove only input slots; disconnected players drop their inputs.
+    /// Remove only input slots; disconnected players drop ordinary inputs.
     pub(super) fn lan_crafting_removed(
         &mut self,
         conn: u32,
@@ -1751,11 +1758,11 @@ impl Game<'_> {
             return false;
         };
         let crafting = &mut host.menus.entry(conn).or_default().crafting;
-        let grid: Vec<ItemStack> = if window == Some(0) {
+        let mut grid: Vec<Option<ItemStack>> = if window == Some(0) {
             *crafting.inventory = None;
             host.hub.guests.update(gi, |g| {
                 g.craft_result = None;
-                g.craft_grid.iter_mut().filter_map(Option::take).collect()
+                g.craft_grid.iter_mut().map(Option::take).collect()
             })
         } else {
             match crafting
@@ -1765,18 +1772,22 @@ impl Game<'_> {
                 Some((table, _, menu, _)) => {
                     let mut grid: Vec<Option<ItemStack>> =
                         (1..10).map(|s| menu.slot(s).cloned()).collect();
-                    // A mod's table with no block: the mods may keep its grid first, unless
-                    // the player left.
+                    self.retain_held_menu_inputs(gi, &mut grid);
+                    // A mod's table with no block may keep ordinary inputs, unless the player left.
                     if matches!(removal, MenuRemoval::Live) {
                         self.portable_station_closing(conn, table, "minecraft:crafting", &mut grid);
                     } else {
                         self.portable_station_closed(conn, table);
                     }
-                    grid.into_iter().flatten().collect()
+                    grid
                 }
                 None => return false,
             }
         };
+        if window == Some(0) {
+            self.retain_held_menu_inputs(gi, &mut grid);
+        }
+        let grid: Vec<_> = grid.into_iter().flatten().collect();
         if !grid.is_empty() {
             match removal {
                 MenuRemoval::Live => self.lan_place_back(gi, grid),
@@ -1784,6 +1795,41 @@ impl Game<'_> {
             }
         }
         true
+    }
+
+    fn take_held_menu_inputs(&self, inputs: &mut [Option<ItemStack>]) -> Vec<ItemStack> {
+        inputs
+            .iter_mut()
+            .filter_map(|slot| slot.take_if(|stack| self.quarantine_holds(stack)))
+            .collect()
+    }
+
+    /// Save held inputs in the player's custody before any ordinary close returns or drops.
+    pub(super) fn retain_held_menu_inputs(&mut self, gi: usize, inputs: &mut [Option<ItemStack>]) {
+        let held = self.take_held_menu_inputs(inputs);
+        if held.is_empty() {
+            return;
+        }
+        if let Some(host) = self.lan.as_mut() {
+            host.hub
+                .guests
+                .update(gi, |guest| guest.retained_inputs.extend(held));
+        }
+        self.guest_return_retained_inputs(gi);
+    }
+
+    pub(super) fn guest_return_retained_inputs(&mut self, gi: usize) {
+        let Some(guest) = self.lan.as_ref().map(|host| &host.hub.guests[gi]) else {
+            return;
+        };
+        if guest.retained_inputs.is_empty() || guest.inventory.iter().all(Option::is_some) {
+            return;
+        }
+        let items = self.res.items();
+        let host = self.lan.as_mut().unwrap();
+        host.hub
+            .guests
+            .update(gi, |guest| return_retained_inputs(guest, items));
     }
 
     /// `Inventory.placeItemBackInInventory` of `stacks` for guest `gi`, what
@@ -1802,17 +1848,23 @@ impl Game<'_> {
             return;
         };
         let play = host.menus.get_mut(&g.conn);
-        let mut grid: Vec<ItemStack> = g.craft_grid.iter_mut().filter_map(Option::take).collect();
+        let mut grid: Vec<_> = g.craft_grid.iter_mut().map(Option::take).collect();
         g.craft_result = None;
         if let Some(play) = play {
             if let Some((_, _, menu, _)) = play.crafting.table.take() {
-                grid.extend((1..10).filter_map(|s| menu.slot(s).cloned()));
+                grid.extend((1..10).map(|s| menu.slot(s).cloned()));
             }
             // A workstation's inputs too.
             if let Some(station) = play.station.take() {
                 grid.extend(super::lan_stations::station_inputs(&station));
             }
         }
+        g.retained_inputs
+            .extend(self.take_held_menu_inputs(&mut grid));
+        if !g.retained_inputs.is_empty() {
+            return_retained_inputs(g, self.items());
+        }
+        let grid: Vec<_> = grid.into_iter().flatten().collect();
         if grid.is_empty() {
             return;
         }

@@ -231,8 +231,39 @@ impl Game<'_> {
                                 .is_some_and(|stack| standing.holds(stack))
                         })
             }
-            // A drag's final packet does not carry the destination slots.
-            5 => held_cursor,
+            5 => {
+                held_cursor
+                    || p.button & 3 >= 2 && {
+                        let drag = if external {
+                            guest
+                                .menu
+                                .as_ref()
+                                .filter(|m| m.window == p.container)
+                                .and_then(|m| m.drag.as_ref())
+                        } else {
+                            guest.drag.as_ref()
+                        };
+                        let hosted = drag.map_or(&[][..], |(_, slots)| slots);
+                        let engine = menus.map_or(&[][..], |m| m.quick_craft_slots(p.container));
+                        hosted.iter().chain(engine).copied().any(|slot| {
+                            if !external {
+                                return guest
+                                    .menu_slot_ref(slot)
+                                    .is_some_and(|stack| standing.holds(stack));
+                            }
+                            if let Some(index) = slot.checked_sub(external_slots) {
+                                return index < 36
+                                    && guest
+                                        .inventory
+                                        .get((index + 9) % 36)
+                                        .and_then(Option::as_ref)
+                                        .is_some_and(|stack| standing.holds(stack));
+                            }
+                            self.quarantine_external_slot(conn, gi, p.container, slot)
+                                .is_some_and(|stack| standing.holds(&stack))
+                        })
+                    }
+            }
             // A double-click collects any matching stack in the active window.
             6 => guest.carried.as_ref().is_some_and(|cursor| {
                 let held_match = |stack: &ItemStack| {
@@ -256,6 +287,20 @@ impl Game<'_> {
         };
         if !blocked {
             return false;
+        }
+        if p.input == 5
+            && let Some(host) = self.lan.as_mut()
+        {
+            host.hub.guests.update(gi, |guest| {
+                if p.container == 0 {
+                    guest.drag = None;
+                } else if let Some(menu) = guest.menu.as_mut().filter(|m| m.window == p.container) {
+                    menu.drag = None;
+                }
+            });
+            if let Some(menus) = host.menus.get_mut(&conn) {
+                menus.reset_quick_craft(p.container);
+            }
         }
         self.resync_quarantine_click(conn, gi, p.container);
         true
@@ -493,7 +538,7 @@ mod quarantine_tests {
 
     #[test]
     #[ignore = "daily"]
-    fn provenance_quarantine_chest_keeps_held_stacks_out_of_the_cursor_and_pickup_all() {
+    fn provenance_quarantine_chest_blocks_held_pickup_collect_and_drag() {
         with_guests(|game| {
             game.build_registries();
             game.set_allow_commands(true);
@@ -568,23 +613,58 @@ mod quarantine_tests {
                     .carried
                     .clone()
             };
-            let click = |game: &mut Game<'_>, slot, input| {
+            let packet = |game: &mut Game<'_>, slot, button, input| {
                 game.lan_guest_packet(
                     12,
                     play::Serverbound::ContainerClick(play::ContainerClick {
                         container: window,
                         state: 0,
                         slot,
-                        button: 0,
+                        button,
                         input,
                         changed: vec![],
                         carried: None,
                     }),
                 );
             };
+            let click = |game: &mut Game<'_>, slot, input| packet(game, slot, 0, input);
             click(game, 3, 0);
             assert!(cursor(game).is_none());
             assert_eq!(chest(game).unwrap().stack_id.raw(), held.stack_id.raw());
+
+            game.lan.as_mut().unwrap().hub.update_guest(12, |guest| {
+                guest.carried = Some(ItemStack::new("minecraft:diamond", 8));
+            });
+            packet(game, -999, 0, 5);
+            packet(game, 3, 1, 5);
+            packet(game, 4, 1, 5);
+            let window_state = |game: &Game<'_>| {
+                let menu = game
+                    .lan
+                    .as_ref()
+                    .unwrap()
+                    .hub
+                    .guest(12)
+                    .unwrap()
+                    .menu
+                    .as_ref()
+                    .unwrap();
+                (
+                    menu.state,
+                    menu.drag.as_ref().map(|(_, slots)| slots.clone()),
+                )
+            };
+            let (state, destinations) = window_state(game);
+            assert_eq!(destinations, Some(vec![3, 4]));
+            packet(game, -999, 2, 5);
+            assert_eq!(window_state(game), ((state + 1) & 0x7fff, None));
+            assert_eq!(cursor(game).unwrap().count, 8);
+            assert_eq!(chest(game).unwrap().stack_id.raw(), held.stack_id.raw());
+            assert_eq!(chest(game).unwrap().count, 4);
+            let BlockEntity::Chest(items) = &game.world.block_entities[&key] else {
+                panic!("expected chest")
+            };
+            assert!(items[4].is_none());
 
             game.lan.as_mut().unwrap().hub.update_guest(12, |guest| {
                 guest.carried = Some(ItemStack::new("minecraft:diamond", 1));

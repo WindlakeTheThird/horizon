@@ -57,6 +57,7 @@ pub fn exists(world: &Path, uuid: u128) -> bool {
 /// The key `ServerPlayer.addAdditionalSaveData` stores the `WardenSpawnTracker` under.
 pub const WARDEN_TRACKER_KEY: &str = "warden_spawn_tracker";
 const RETAINED_CURSOR: &str = "horizon:retained_cursor";
+const RETAINED_INPUTS: &str = "horizon:retained_inputs";
 
 /// Put a player's `warden_spawn_tracker` into the compound `store` writes from
 /// (`guest.saved`), so a save keeps it rather than the older one loaded with
@@ -308,6 +309,18 @@ pub fn apply(guest: &mut Guest, level: &Level, prototypes: &crate::item_data::It
         .and_then(crate::save::item_from_nbt)
         .map(clean);
     guest.retained_cursor = guest.carried.is_some();
+    guest.retained_inputs = match level
+        .player_extra
+        .as_ref()
+        .and_then(|tag| tag.get(RETAINED_INPUTS))
+    {
+        Some(Tag::List(items)) => items
+            .iter()
+            .filter_map(crate::save::item_from_nbt)
+            .map(clean)
+            .collect(),
+        _ => Vec::new(),
+    };
     let attachments = match attachment_compound(
         guest
             .saved
@@ -400,18 +413,7 @@ fn encode_player_tag(guest: &Guest) -> Tag {
         ..Level::default()
     };
     store(guest, &mut level, None);
-    let mut tag = level.player_tag();
-    if let Tag::Compound(fields) = &mut tag {
-        let key = RETAINED_CURSOR.into();
-        if guest.retained_cursor
-            && let Some(stack) = &guest.carried
-        {
-            fields.insert(key, crate::save::item_to_nbt(stack));
-        } else {
-            fields.remove(&key);
-        }
-    }
-    tag
+    level.player_tag()
 }
 
 /// Save a leaving guest, including its saved vehicle tree. True if its file was written.
@@ -688,6 +690,29 @@ pub fn store(guest: &Guest, level: &mut Level, vehicle: Option<Tag>) {
     let extra = level
         .player_extra
         .get_or_insert_with(|| Tag::Compound(Default::default()));
+    if let Tag::Compound(map) = extra {
+        if guest.retained_cursor
+            && let Some(stack) = &guest.carried
+        {
+            map.insert(RETAINED_CURSOR.into(), crate::save::item_to_nbt(stack));
+        } else {
+            map.remove(&RETAINED_CURSOR.into());
+        }
+        if guest.retained_inputs.is_empty() {
+            map.remove(&RETAINED_INPUTS.into());
+        } else {
+            map.insert(
+                RETAINED_INPUTS.into(),
+                Tag::List(
+                    guest
+                        .retained_inputs
+                        .iter()
+                        .map(crate::save::item_to_nbt)
+                        .collect(),
+                ),
+            );
+        }
+    }
     if let Tag::Compound(map) = extra
         && attachment_compound(map.get(&ATTACHMENTS_KEY.into())).is_ok()
     {
