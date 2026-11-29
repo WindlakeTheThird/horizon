@@ -491,6 +491,14 @@ pub(super) fn read_marker(bytes: &[u8]) -> io::Result<u64> {
 
 fn encode_record(out: &mut Encode, record: &RecordKind) -> io::Result<()> {
     match record {
+        RecordKind::Taint(id) | RecordKind::Release(id) => {
+            out.u8(if matches!(record, RecordKind::Taint(_)) {
+                13
+            } else {
+                14
+            });
+            out.u64(*id);
+        }
         RecordKind::Minted(minted) => {
             out.u8(12);
             out.minted(minted)?;
@@ -638,6 +646,8 @@ fn decode_record(reader: &mut Decode<'_>) -> io::Result<RecordKind> {
             }
         }
         12 => RecordKind::Minted(reader.minted()?),
+        13 => RecordKind::Taint(reader.u64()?),
+        14 => RecordKind::Release(reader.u64()?),
         7 => RecordKind::Retire { id: reader.u64()? },
         8 => RecordKind::Pending {
             id: reader.u64()?,
@@ -738,14 +748,16 @@ pub(super) fn snapshot(state: &State) -> io::Result<Vec<u8>> {
         .iter()
         .filter_map(|(place, saved)| Some((place, saved.watched.as_ref()?, &saved.vehicles)))
         .collect::<Vec<_>>();
-    if !watched.is_empty() || !state.minted.is_empty() || !state.sources.is_empty() {
+    let provenance =
+        !state.minted.is_empty() || !state.sources.is_empty() || !state.held.is_empty();
+    if !watched.is_empty() || provenance {
         out.len(watched.len())?;
         for (place, counts, vehicles) in watched {
             out.place(place)?;
             out.watched(counts, vehicles)?;
         }
     }
-    if !state.minted.is_empty() || !state.sources.is_empty() {
+    if provenance {
         out.len(state.minted.len())?;
         for minted in state.minted.values() {
             out.minted(minted)?;
@@ -755,6 +767,9 @@ pub(super) fn snapshot(state: &State) -> io::Result<Vec<u8>> {
             out.u64(id);
             out.source(source)?;
         }
+    }
+    if !state.held.is_empty() {
+        out.ids(&state.held)?;
     }
     Ok(out.0)
 }
@@ -847,6 +862,9 @@ pub(super) fn read_snapshot(bytes: &[u8], instance: u16) -> io::Result<(State, u
             let id = reader.u64()?;
             state.sources.insert(id, reader.source()?);
         }
+    }
+    if !reader.0.is_empty() {
+        state.held = reader.ids()?;
     }
     state
         .sealed_places

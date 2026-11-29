@@ -625,6 +625,7 @@ fn reopen_recovers_torn_tail_and_crc_damage_and_tags_alerts() {
         );
         view(&*ledger, 4, Pass::Load, 1, &[totem(id + 1, slot(1, 1))]);
         assert!(assert_alert(&*ledger, id + 1, AlertKind::Resurrection).post_crash);
+        assert!(standing(&*ledger).is_empty());
     }
 }
 
@@ -1200,7 +1201,7 @@ fn a_bucket_transformation_with_the_same_id_keeps_its_lineage() {
 }
 
 #[test]
-fn a_mod_resurrection_is_logged_without_an_operator_alert() {
+fn a_mod_restore_of_a_terminal_id_is_a_resurrection() {
     use horizon_core::provenance::Destroy;
     let scratch = Scratch::new();
     let config = Config {
@@ -1214,8 +1215,9 @@ fn a_mod_resurrection_is_logged_without_an_operator_alert() {
         Transaction::new(2, SURVIVAL, Cause::Destroy(Destroy::Used)).destroyed(&snapshot);
     assert_eq!(ledger.transaction(&consumed), Verdict::Allow);
     let restore = Transaction::new(3, Actor::Mod, Cause::ModWrite).after(&snapshot);
-    assert_eq!(ledger.transaction(&restore), Verdict::Allow);
-    assert!(drain(&ledger).is_empty());
+    assert_eq!(ledger.transaction(&restore), Verdict::Flag);
+    assert_alert(&ledger, snapshot[0].id.raw(), AlertKind::Resurrection);
+    assert_eq!(standing(&ledger), [(snapshot[0].id.raw(), true)]);
     let log = fs::read_to_string(scratch.0.join(&config.log)).unwrap();
     assert!(
         log.contains("kind=Resurrection") && log.contains("actor=Some(Mod)"),
@@ -1528,4 +1530,84 @@ fn provenance_trace_reads_pending_consumption_from_the_active_wal() {
     );
     assert_eq!(report.lines.last().unwrap(), "... truncated");
     assert!(!scratch.storage().join("snapshot.bin").exists());
+}
+
+fn standing(sink: &dyn Sink) -> Vec<(u64, bool)> {
+    let mut changes = Vec::new();
+    sink.standing(&mut changes);
+    changes
+        .into_iter()
+        .map(|(id, held)| (id.raw(), held))
+        .collect()
+}
+
+#[test]
+fn quarantine_confirms_live_overlap_and_persists_release_across_restart() {
+    use horizon_core::provenance::Query;
+    let scratch = Scratch::new();
+    let ledger = scratch.ledger();
+    let id = ledger.reserve(1).start;
+    let original = [totem(id, slot(1, 0))];
+    view(&*ledger, 1, Pass::Load, 1, &original);
+    view(&*ledger, 2, Pass::Load, 2, &[totem(id, slot(2, 0))]);
+    assert!(standing(&*ledger).is_empty());
+    view(&*ledger, 3, Pass::Load, 1, &original);
+    assert_alert(&*ledger, id, AlertKind::LocationCollision);
+    assert_eq!(standing(&*ledger), [(id, true)]);
+    assert!(
+        ledger
+            .query(0, &Query::Status)
+            .lines
+            .iter()
+            .any(|s| s == "would quarantine 1")
+    );
+    assert!(!ledger.policy().quarantine);
+    ledger.flush(Flush::Shutdown);
+    drop(ledger);
+
+    let ledger = scratch.configured("[antidupe]\nenabled=true\nmode='quarantine'\nlog=''");
+    assert!(ledger.policy().quarantine);
+    assert_eq!(standing(&*ledger), [(id, true)]);
+    assert!(drain(&*ledger).is_empty());
+    ledger.query(0, &Query::Release(StackId::from_raw(id)));
+    assert_eq!(standing(&*ledger), [(id, false)]);
+    ledger.flush(Flush::Shutdown);
+    drop(ledger);
+
+    let ledger = scratch.ledger();
+    assert!(standing(&*ledger).is_empty());
+    assert!(
+        ledger
+            .query(0, &Query::Status)
+            .lines
+            .iter()
+            .any(|s| s == "would quarantine 0")
+    );
+}
+
+#[test]
+fn mod_copy_policy_rekeys_with_mod_attribution_and_alerts_only_when_configured() {
+    use horizon_core::provenance::Query;
+    for (mode, expected) in [("allow", Verdict::Allow), ("alert", Verdict::Flag)] {
+        let scratch = Scratch::new();
+        let ledger = scratch.configured(&format!("{ENABLED}\nmod_copies='{mode}'"));
+        let id = ledger.reserve(2).start;
+        let original = totem(id, slot(1, 0));
+        let copy = Held {
+            origin: Origin::CopyOf(original.id),
+            ..totem(id + 1, slot(1, 1))
+        };
+        view(&*ledger, 1, Pass::Load, 1, std::slice::from_ref(&original));
+        let both = [original, copy];
+        let t = Transaction::new(2, Actor::Mod, Cause::ModWrite).after(&both);
+        assert_eq!(ledger.transaction(&t), expected);
+        let report = ledger.query(1, &Query::Trace(both[1].id));
+        assert!(
+            report
+                .lines
+                .iter()
+                .any(|s| s.contains("mint_source=Some(Mod)"))
+        );
+        assert!(standing(&*ledger).is_empty());
+    }
 }

@@ -447,8 +447,40 @@ impl Game<'_> {
         }
     }
 
+    pub(super) fn lan_resync_merchant(&mut self, conn: u32) {
+        let Some(mut merchant) = self
+            .lan
+            .as_mut()
+            .and_then(|host| host.play.get_mut(&conn))
+            .and_then(|play| play.merchant.take())
+        else {
+            return;
+        };
+        self.lan_send_merchant_content(conn, &mut merchant);
+        if let Some(play) = self.lan.as_mut().and_then(|host| host.play.get_mut(&conn)) {
+            play.merchant = Some(merchant);
+        }
+    }
+
     /// A container click on the guest's trading window.
     pub(super) fn lan_merchant_click(&mut self, conn: u32, p: &play::ContainerClick) -> bool {
+        if p.slot == 2
+            && self
+                .lan
+                .as_ref()
+                .and_then(|host| host.play.get(&conn))
+                .and_then(|play| play.merchant.as_ref())
+                .is_some_and(|menu| {
+                    menu.window == p.container
+                        && menu.slots[..2]
+                            .iter()
+                            .flatten()
+                            .any(|stack| self.quarantine_holds(stack))
+                })
+        {
+            self.lan_resync_merchant(conn);
+            return true;
+        }
         let input = match p.input {
             0 => Input::Pickup,
             1 => Input::QuickMove,
@@ -523,6 +555,29 @@ impl Game<'_> {
         else {
             return;
         };
+        if self.lan.as_ref().is_some_and(|host| {
+            let Some(standing) = host.hub.provenance_host().filter(|s| s.held_items()) else {
+                return false;
+            };
+            let offer = host
+                .play
+                .get(&conn)
+                .and_then(|play| play.merchant.as_ref())
+                .and_then(|menu| menu.merchant.session.offers.get(index));
+            host.hub
+                .guest(conn)
+                .zip(offer)
+                .is_some_and(|(guest, offer)| {
+                    guest.inventory.iter().flatten().any(|stack| {
+                        standing.holds(stack)
+                            && (offer.base_cost_a.test(stack)
+                                || offer.cost_b.as_ref().is_some_and(|b| b.test(stack)))
+                    })
+                })
+        }) {
+            self.lan_resync_merchant(conn);
+            return;
+        }
         if self.lan_merchant_op(conn, None, false, |menu, env| {
             menu.merchant_select(env, index)
         }) {

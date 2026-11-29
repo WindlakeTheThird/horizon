@@ -920,6 +920,41 @@ impl ItemStack {
     pub fn custom_name(&self) -> Option<String> {
         self.data()?.custom_name_plain()
     }
+    /// Visit this item and its container and bundle contents in provenance order.
+    pub fn visit_provenance(&self, visit: &mut impl FnMut(horizon_core::provenance::StackId)) {
+        if self.count == 0 {
+            return;
+        }
+        visit(self.stack_id);
+        if let Some(data) = self.data() {
+            for (_, child) in &data.container {
+                child.visit_provenance(visit);
+            }
+            for child in &data.bundle_contents {
+                child.visit_provenance(visit);
+            }
+        }
+    }
+
+    /// Edit the identity of each nonempty stack in the same order.
+    pub fn edit_provenance(
+        &mut self,
+        edit: &mut impl FnMut(&mut horizon_core::provenance::StackId),
+    ) {
+        if self.count == 0 {
+            return;
+        }
+        edit(&mut self.stack_id);
+        if let Some(data) = self.extra.as_deref_mut() {
+            for (_, child) in &mut data.container {
+                child.edit_provenance(edit);
+            }
+            for child in &mut data.bundle_contents {
+                child.edit_provenance(edit);
+            }
+        }
+    }
+
     /// Non-empty slots of a `minecraft:container` component.
     pub fn container(&self) -> &[(u8, ItemStack)] {
         self.data().map_or(&[], |d| &d.container)

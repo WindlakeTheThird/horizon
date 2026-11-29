@@ -394,7 +394,7 @@ impl Game<'_> {
 
     /// The lectern's book and page for the client: everything (`all`), or
     /// what changed since it was last sent.
-    fn lan_send_lectern(&mut self, conn: u32, all: bool) {
+    pub(super) fn lan_send_lectern(&mut self, conn: u32, all: bool) {
         let Some((key, window, sent)) = self
             .lan
             .as_ref()
@@ -773,6 +773,23 @@ impl Game<'_> {
 
     /// A click on the guest's station window; false for other windows.
     pub(super) fn lan_station_click(&mut self, conn: u32, p: &play::ContainerClick) -> bool {
+        if self
+            .lan
+            .as_ref()
+            .and_then(|host| host.menus.get(&conn))
+            .and_then(|play| play.station.as_ref())
+            .filter(|station| station.window == p.container)
+            .and_then(|station| menu_of(station.kind).map(|(_, _, inputs)| (station, inputs)))
+            .is_some_and(|(station, inputs)| {
+                p.slot as usize == inputs.end
+                    && inputs
+                        .filter_map(|slot| station.menu.slot(slot))
+                        .any(|stack| self.quarantine_holds(stack))
+            })
+        {
+            self.lan_send_station(conn);
+            return true;
+        }
         let mut observation = None;
         let mut input_count = 0;
         if let Some((kind, window)) = self
@@ -921,6 +938,21 @@ impl Game<'_> {
             .and_then(|p| p.station.as_ref())
             .filter(|s| s.window == window)
             .map(|s| s.kind);
+        if kind == Some(StationKind::Enchanting)
+            && self
+                .lan
+                .as_ref()
+                .and_then(|host| host.menus.get(&conn))
+                .and_then(|p| p.station.as_ref())
+                .is_some_and(|station| {
+                    (0..2)
+                        .filter_map(|slot| station.menu.slot(slot))
+                        .any(|stack| self.quarantine_holds(stack))
+                })
+        {
+            self.lan_send_station(conn);
+            return;
+        }
         self.lan_station_op(conn, Some(window), |menu, env| {
             selected = menu.button(env, id);
         });
@@ -939,7 +971,7 @@ impl Game<'_> {
 
     /// The whole station menu and its changed data slots for the client
     /// (`sendAllDataToRemote` / `broadcastChanges`).
-    fn lan_send_station(&mut self, conn: u32) {
+    pub(super) fn lan_send_station(&mut self, conn: u32) {
         let Some(host) = self.lan.as_mut() else {
             return;
         };
@@ -1153,6 +1185,17 @@ impl Game<'_> {
                 };
                 powers[k] = Some((id, name.to_owned()));
             }
+        }
+        if self
+            .lan
+            .as_ref()
+            .and_then(|host| host.menus.get(&conn))
+            .and_then(|p| p.station.as_ref())
+            .and_then(|s| s.menu.slot(0))
+            .is_some_and(|stack| self.quarantine_holds(stack))
+        {
+            self.lan_send_station(conn);
+            return;
         }
         let data = self.beacon_data(pos);
         let mut updated = None;

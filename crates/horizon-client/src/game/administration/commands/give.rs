@@ -98,7 +98,11 @@ impl Game<'_> {
         if let Some(event) = mint.prepare(
             world_items!(self),
             stack,
-            MintSource::Command,
+            if matches!(issuer, Actor::Mod) {
+                MintSource::Mod
+            } else {
+                MintSource::Command
+            },
             issuer,
             at,
             Some(count),

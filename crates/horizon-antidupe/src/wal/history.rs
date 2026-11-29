@@ -571,6 +571,7 @@ impl RecordKind {
                 visit(*into);
             }
             Self::Load { ids, .. } | Self::Seal { ids, .. } => ids.iter().copied().for_each(visit),
+            Self::Taint(id) | Self::Release(id) => visit(*id),
             Self::Consume { id }
             | Self::Retire { id }
             | Self::Pending { id, .. }

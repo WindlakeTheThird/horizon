@@ -313,6 +313,7 @@ pub(super) enum After {
         Option<horizon_core::provenance::Actor>,
     ),
     ProvenanceMint(Box<horizon_core::provenance::Minted>),
+    ProvenanceModWrite(u128),
     PlayerEquip(u128, String, Option<ItemStack>),
     /// An item split off an item entity, dropped where it is (`Block.popResource`'s delay).
     Spawn([f64; 3], ItemStack),
@@ -1095,6 +1096,11 @@ impl Game<'_> {
             }
             After::GiveRest(uuid, stack, owner, issuer) => {
                 self.native_as_player(uuid, |g| g.give_remainder(stack, owner, issuer));
+            }
+            After::ProvenanceModWrite(uuid) => {
+                if let Some(host) = self.lan.as_mut() {
+                    host.hub.mark_provenance_mod_write(uuid);
+                }
             }
             After::ProvenanceMint(event) => {
                 if let Some(sink) = self.lan.as_ref().and_then(|host| host.hub.provenance()) {

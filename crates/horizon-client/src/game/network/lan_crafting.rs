@@ -394,6 +394,18 @@ impl Game<'_> {
         if host.hub.guests[gi].spectator() {
             return true;
         }
+        if p.slot == 0
+            && host.hub.provenance_host().is_some_and(|standing| {
+                host.hub.guests[gi]
+                    .craft_grid
+                    .iter()
+                    .flatten()
+                    .any(|stack| standing.holds(stack))
+            })
+        {
+            host.hub.send_inventory(gi);
+            return true;
+        }
         let crafting = host.menus.entry(conn).or_default();
         let mut menu = crafting
             .crafting
@@ -717,6 +729,28 @@ impl Game<'_> {
         }
     }
 
+    fn quarantine_recipe_inputs(&self, guest: &Guest, recipe: &str) -> bool {
+        let Some(standing) = self
+            .lan
+            .as_ref()
+            .and_then(|host| host.hub.provenance_host())
+            .filter(|host| host.held_items())
+        else {
+            return false;
+        };
+        world_recipes!(self)
+            .placement(recipe)
+            .is_some_and(|placement| {
+                guest.inventory.iter().flatten().any(|stack| {
+                    standing.holds(stack)
+                        && placement
+                            .ingredients
+                            .iter()
+                            .any(|ingredient| ingredient.items.contains(stack.item.as_ref()))
+                })
+            })
+    }
+
     /// ServerGamePacketListenerImpl.handlePlaceRecipe: the guest's recipe
     /// book places a known recipe in their inventory grid, crafting table or furnace
     /// (`ServerPlaceRecipe`), and answers with a ghost recipe when the items
@@ -748,6 +782,7 @@ impl Game<'_> {
         };
         // An unknown or impossible recipe is refused outright.
         if !g.recipe_book.knows(&id)
+            || self.quarantine_recipe_inputs(g, &id)
             || world_recipes!(self)
                 .placement(&id)
                 .is_none_or(|placement| placement.impossible())
@@ -897,6 +932,9 @@ impl Game<'_> {
         else {
             return;
         };
+        if self.quarantine_recipe_inputs(g, &id) {
+            return;
+        }
         let blocked = container == 0 && (g.menu.is_some() || g.creative());
         // A mod menu's part moves the ingredients itself; without one the grid transfer runs.
         let answered = self.guest_menu_transfer(gi, container, &id, all, false);
@@ -1170,6 +1208,17 @@ impl Game<'_> {
         else {
             return false;
         };
+        if p.slot == 0
+            && host.hub.provenance_host().is_some_and(|standing| {
+                (1..10)
+                    .filter_map(|slot| menu.slot(slot))
+                    .any(|stack| standing.holds(stack))
+            })
+        {
+            *host.menus.entry(conn).or_default().crafting.table = Some((window, state, menu, pos));
+            self.lan_send_table_content(conn);
+            return true;
+        }
         // handleContainerClick: broadcastFullState only for a click on an old
         // state, else only what the client got wrong. The whole menu after every
         // click would undo the clicks it has predicted since.
@@ -1621,7 +1670,7 @@ impl Game<'_> {
     }
 
     /// The whole crafting table menu for the client (`sendAllDataToRemote`).
-    fn lan_send_table_content(&mut self, conn: u32) {
+    pub(super) fn lan_send_table_content(&mut self, conn: u32) {
         let Some(host) = self.lan.as_mut() else {
             return;
         };

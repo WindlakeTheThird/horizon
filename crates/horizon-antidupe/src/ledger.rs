@@ -1,5 +1,5 @@
 use crate::{
-    Config, Track,
+    Config, ModCopies, Mode, Track,
     velocity::VelocityTracker,
     wal::{self, Allocator, Batch, RecordKind, Writer},
 };
@@ -126,6 +126,7 @@ pub(crate) struct PendingCollision {
 pub(crate) struct State {
     pub(crate) instance: u16,
     pub(crate) high_water_seq: u64,
+    pub(crate) held: HashSet<u64>,
     pub(crate) active: HashMap<u64, ActiveEntry>,
     pub(crate) minted: HashMap<u64, Minted>,
     pub(crate) sources: HashMap<u64, MintSource>,
@@ -143,6 +144,7 @@ impl State {
         Self {
             instance,
             high_water_seq: 0,
+            held: HashSet::new(),
             active: HashMap::new(),
             minted: HashMap::new(),
             sources: HashMap::new(),
@@ -159,6 +161,7 @@ impl State {
     pub(crate) fn for_checkpoint(&self) -> Self {
         Self {
             high_water_seq: self.high_water_seq,
+            held: self.held.clone(),
             active: self.active.clone(),
             minted: self.minted.clone(),
             sources: self.sources.clone(),
@@ -243,6 +246,12 @@ impl State {
 
     pub(crate) fn apply(&mut self, tick: u64, record: &RecordKind) {
         match record {
+            RecordKind::Taint(id) => {
+                self.held.insert(*id);
+            }
+            RecordKind::Release(id) => {
+                self.held.remove(id);
+            }
             RecordKind::Mint {
                 id, entry, source, ..
             }
@@ -382,6 +391,8 @@ struct Inner {
     recent_alerts: VecDeque<Alert>,
     velocity: VelocityTracker,
     notify: bool,
+    mod_copies: ModCopies,
+    standing: HashMap<u64, bool>,
     alert_tick: u64,
     reported: HashSet<(u8, u64, Arc<str>, String)>,
     // Only outstanding reservations can introduce an ID below the observed high-water mark.
@@ -434,6 +445,7 @@ impl Ledger {
             mint_items,
             history: writer.history().clone(),
             inner: Mutex::new(Inner {
+                standing: state.held.iter().map(|&id| (id, true)).collect(),
                 state,
                 allocator,
                 writer,
@@ -445,6 +457,7 @@ impl Ledger {
                 recent_alerts: VecDeque::new(),
                 velocity: VelocityTracker::new(&config.velocity),
                 notify: config.alerts,
+                mod_copies: config.mod_copies,
                 alert_tick: 0,
                 reported: HashSet::new(),
                 reserved: BTreeMap::new(),
@@ -459,6 +472,25 @@ impl Inner {
     fn record(&mut self, tick: u64, records: &mut Vec<RecordKind>, record: RecordKind) {
         self.state.apply(tick, &record);
         records.push(record);
+    }
+
+    fn set_held(&mut self, tick: u64, records: &mut Vec<RecordKind>, id: u64, held: bool) {
+        if id == 0 || self.state.held.contains(&id) == held {
+            return;
+        }
+        let record = if held {
+            RecordKind::Taint(id)
+        } else {
+            RecordKind::Release(id)
+        };
+        self.record(tick, records, record);
+        self.standing.insert(id, held);
+    }
+
+    fn hold_live(&mut self, tick: u64, records: &mut Vec<RecordKind>, id: u64) {
+        if !self.post_crash {
+            self.set_held(tick, records, id, true);
+        }
     }
 
     fn alert(
@@ -496,9 +528,6 @@ impl Inner {
             )
         {
             log::error!("write anti-dupe alert: {err}");
-        }
-        if matches!(kind, AlertKind::Resurrection) && matches!(actor, Some(Actor::Mod)) {
-            return;
         }
         if !matches!(kind, AlertKind::Velocity | AlertKind::StorageDegraded) {
             self.alert_count = self.alert_count.wrapping_add(1);
@@ -548,7 +577,13 @@ impl Inner {
         }
     }
 
-    fn observe_view<'a>(&mut self, tick: u64, actor: Option<Actor>, held: &'a [Held]) -> View<'a> {
+    fn observe_view<'a>(
+        &mut self,
+        tick: u64,
+        actor: Option<Actor>,
+        held: &'a [Held],
+        records: &mut Vec<RecordKind>,
+    ) -> View<'a> {
         let mut view = HashMap::with_capacity(held.len());
         for stack in held {
             let id = stack.id.raw();
@@ -573,8 +608,10 @@ impl Inner {
                             | Actor::Command { .. }
                             | Actor::Player { creative: true, .. }
                     )
-                );
-                let survival_copy = !allowed && (actor.is_none() || stack.max == 1);
+                ) || matches!(actor, Some(Actor::Mod))
+                    && self.mod_copies == ModCopies::Allow;
+                let survival_copy = !allowed
+                    && (actor.is_none() || stack.max == 1 || matches!(actor, Some(Actor::Mod)));
                 if survival_copy {
                     self.alert(
                         tick,
@@ -601,6 +638,7 @@ impl Inner {
                 std::collections::hash_map::Entry::Occupied(mut entry) => {
                     let (_, first) = *entry.get();
                     if first != loc {
+                        self.hold_live(tick, records, id);
                         self.alert(
                             tick,
                             AlertKind::LocationCollision,
@@ -693,6 +731,7 @@ impl Inner {
             );
         let terminal = self.state.terminal.contains_key(&id);
         if terminal || stale {
+            self.hold_live(tick, records, id);
             let detail = if terminal {
                 format!("{loc:?} contains a terminal ID")
             } else {
@@ -738,13 +777,15 @@ impl Inner {
                     .get(&old.place)
                     .is_some_and(|saved| saved.sealed && saved.ids.contains(&id))
                 {
+                    let detail = format!("{loc:?} conflicts with sealed home {:?}", old.home);
+                    self.hold_live(tick, records, id);
                     self.alert(
                         tick,
                         AlertKind::LocationCollision,
                         id,
                         stack.item.clone(),
                         actor,
-                        format!("{loc:?} conflicts with sealed home {:?}", old.home),
+                        detail,
                     );
                     return;
                 }
@@ -776,6 +817,7 @@ impl Inner {
         match self.acquire(stack.id, context.previous_high_water) {
             Ok(true) => {}
             Ok(false) => {
+                self.hold_live(tick, records, id);
                 self.alert(
                     tick,
                     AlertKind::Resurrection,
@@ -869,6 +911,7 @@ impl Inner {
         for (id, mut sights) in resolving {
             self.record(tick, records, RecordKind::ClearPending { id });
             if ids.contains(&id) {
+                self.hold_live(tick, records, id);
                 let home = self.state.active[&id].home;
                 for sight in sights {
                     self.alert(
@@ -938,6 +981,7 @@ struct Observation<'a, 'b> {
 
 fn mint_source(origin: Origin, actor: Option<Actor>, cause: Option<Cause>) -> MintSource {
     match (origin, actor, cause) {
+        (Origin::CopyOf(_), Some(Actor::Mod), _) => MintSource::Mod,
         (Origin::CopyOf(_), _, _) => MintSource::Copy,
         (Origin::Kept, _, _) => MintSource::Adopted,
         (_, Some(Actor::Player { creative: true, .. }), _) => MintSource::Creative,
@@ -980,6 +1024,7 @@ impl Sink for Ledger {
         let mut policy = Policy::default();
         policy.track_stackables = self.config.track == Track::All;
         policy.watched = self.watched.clone();
+        policy.quarantine = self.config.mode == Mode::Quarantine;
         policy.mint_items = self.mint_items.clone();
         policy
     }
@@ -1047,7 +1092,8 @@ impl Sink for Ledger {
                 }
             }
         }
-        let view = inner.observe_view(t.tick, Some(t.actor), t.after);
+        let mut records = Vec::new();
+        let view = inner.observe_view(t.tick, Some(t.actor), t.after, &mut records);
         let context = Observation {
             tick: t.tick,
             actor: Some(t.actor),
@@ -1058,7 +1104,6 @@ impl Sink for Ledger {
             loading: false,
             previous_high_water: inner.state.high_water_seq,
         };
-        let mut records = Vec::new();
         for before in t.before {
             let id = before.id.raw();
             let Some(sights) = inner.state.pending_collisions.get(&id) else {
@@ -1125,10 +1170,12 @@ impl Sink for Ledger {
             };
             inner.record(t.tick, &mut records, record);
         }
-        if matches!(t.cause, Cause::Tick)
-            && t.before.is_empty()
-            && let Actor::Player { uuid, .. } = t.actor
-        {
+        let reconcile_player = match (t.actor, t.cause, t.player_view) {
+            (Actor::Player { uuid, .. }, Cause::Tick, _) if t.before.is_empty() => Some(uuid),
+            (Actor::Mod, Cause::ModWrite, player) => player,
+            _ => None,
+        };
+        if let Some(uuid) = reconcile_player {
             let place = PlaceKey::Player(uuid);
             let ids = view.keys().copied().collect();
             inner.reconcile(t.tick, &place, &ids, &mut records);
@@ -1274,6 +1321,12 @@ impl Sink for Ledger {
                     segments,
                     inner.writer.is_degraded()
                 )];
+                let label = if self.config.mode == Mode::Quarantine {
+                    "quarantined"
+                } else {
+                    "would quarantine"
+                };
+                lines.push(format!("{label} {}", inner.state.held.len()));
                 let [resurrection, collision, inflation, storage, velocity] = inner.alert_counts;
                 lines.push(format!("alerts: Resurrection={resurrection} LocationCollision={collision} CountInflation={inflation} StorageDegraded={storage} Velocity={velocity}"));
                 let mut missing: Vec<_> = missing.into_iter().collect();
@@ -1307,6 +1360,23 @@ impl Sink for Ledger {
                         )
                     })
                     .collect();
+                Report { lines, done: true }
+            }
+            Query::Quarantine(id) | Query::Release(id) => {
+                let id = id.raw();
+                let held = matches!(query, Query::Quarantine(_));
+                let lines = if id == 0 {
+                    vec!["A tracked ID must be nonzero.".into()]
+                } else if inner.stopped || inner.writer.is_degraded() {
+                    vec!["Anti-dupe storage is unavailable.".into()]
+                } else {
+                    let tick = inner.alert_tick;
+                    let mut records = Vec::new();
+                    inner.set_held(tick, &mut records, id, held);
+                    inner.append(Batch::census(tick), records);
+                    let state = if held { "held" } else { "released" };
+                    vec![format!("{id:#018x} {state}.")]
+                };
                 Report { lines, done: true }
             }
             Query::Trace(id) => {
@@ -1368,6 +1438,17 @@ impl Sink for Ledger {
                 done: true,
             },
         }
+    }
+
+    fn standing(&self, out: &mut Vec<(StackId, bool)>) {
+        out.extend(
+            self.inner
+                .lock()
+                .unwrap()
+                .standing
+                .drain()
+                .map(|(id, held)| (StackId::from_raw(id), held)),
+        );
     }
 
     fn reports(&self, out: &mut Vec<(u64, Report)>) {
@@ -1511,9 +1592,9 @@ impl Ledger {
                 );
             }
         }
-        let view = inner.observe_view(c.tick, None, c.held);
-        let ids: HashSet<u64> = view.keys().copied().collect();
         let mut records = Vec::new();
+        let view = inner.observe_view(c.tick, None, c.held, &mut records);
+        let ids: HashSet<u64> = view.keys().copied().collect();
         inner.reconcile(c.tick, &place, &ids, &mut records);
         let context = Observation {
             tick: c.tick,

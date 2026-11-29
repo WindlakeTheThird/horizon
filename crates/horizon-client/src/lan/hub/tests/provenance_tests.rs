@@ -742,7 +742,7 @@ fn provenance_disabled_command_packet_is_byte_identical_and_enabled_tools_are_re
         .iter()
         .map(|&child| packet.nodes[child as usize].name.as_str())
         .collect();
-    assert_eq!(names, ["alerts", "status", "trace"]);
+    assert_eq!(names, ["alerts", "quarantine", "release", "status", "trace"]);
 }
 
 #[test]

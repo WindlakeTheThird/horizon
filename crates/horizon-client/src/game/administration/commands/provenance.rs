@@ -22,9 +22,15 @@ pub(in crate::game) fn register(tree: &mut Dispatcher, level: u8) {
     tree.requires(root, level.max(1));
     let status = tree.literal(root, "status");
     tree.executes(status, "antidupe.status");
-    let trace = tree.literal(root, "trace");
-    let id = tree.argument(trace, "id", ArgType::Word);
-    tree.executes(id, "antidupe.trace");
+    for (name, handler) in [
+        ("trace", "antidupe.trace"),
+        ("quarantine", "antidupe.quarantine"),
+        ("release", "antidupe.release"),
+    ] {
+        let command = tree.literal(root, name);
+        let id = tree.argument(command, "id", ArgType::Word);
+        tree.executes(id, handler);
+    }
     let alerts = tree.literal(root, "alerts");
     tree.executes(alerts, "antidupe.alerts");
     let limit = tree.argument(
@@ -130,9 +136,10 @@ impl Game<'_> {
         } else {
             return Err(unavailable());
         };
-        let query = match id {
+        let id_name = id;
+        let query = match id_name {
             "antidupe.status" => Query::Status,
-            "antidupe.trace" => {
+            "antidupe.trace" | "antidupe.quarantine" | "antidupe.release" => {
                 let Some(Arg::Str(id)) = ctx.get("id") else {
                     return Err(unavailable());
                 };
@@ -143,7 +150,12 @@ impl Game<'_> {
                         id.parse()
                     };
                 let id = parsed.map_err(|_| err("parsing.int.invalid", &[id]))?;
-                Query::Trace(StackId::from_raw(id))
+                let stack = StackId::from_raw(id);
+                match id_name {
+                    "antidupe.quarantine" => Query::Quarantine(stack),
+                    "antidupe.release" => Query::Release(stack),
+                    _ => Query::Trace(stack),
+                }
             }
             "antidupe.alerts" => Query::Alerts {
                 limit: match ctx.get("limit") {
@@ -321,6 +333,80 @@ mod tests {
 
     #[test]
     #[ignore = "daily"]
+    fn provenance_quarantine_refuses_packet_transfer_until_operator_release() {
+        use horizon_protocol::packets::play::{PlayerAction, Serverbound};
+        with_guests(|game| {
+            game.build_registries();
+            game.set_allow_commands(true);
+            let dir = tempfile::tempdir().unwrap();
+            let Loaded::Active(sink) = horizon_antidupe::load_from_server_toml(
+                "[antidupe]\nenabled=true\nmode='quarantine'\nlog=''",
+                dir.path(),
+            ) else {
+                panic!("expected quarantine ledger")
+            };
+            let id = sink.reserve(1).start;
+            let stack_id = StackId::from_raw(id);
+            let mut stack = ItemStack::new("minecraft:purple_shulker_box", 1);
+            let mut nested = ItemStack::new("minecraft:totem_of_undying", 1);
+            nested.stack_id = stack_id;
+            stack.data_mut().container.push((0, nested));
+            let hub = &mut game.lan.as_mut().unwrap().hub;
+            hub.set_provenance(Some(sink));
+            hub.update_guest(12, |guest| {
+                guest.inventory[guest.selected] = Some(stack.clone());
+            })
+            .unwrap();
+            game.refresh_provenance_commands();
+            assert!(
+                game.as_console_in_overworld(
+                    |g| g.run_command(&format!("antidupe quarantine {id}"))
+                )
+            );
+            game.lan.as_mut().unwrap().hub.drain_provenance_alerts();
+
+            let held = |game: &Game<'_>| {
+                let guest = game.lan.as_ref().unwrap().hub.guest(12).unwrap();
+                guest.inventory[guest.selected].clone()
+            };
+            let drop = || {
+                Serverbound::PlayerAction(PlayerAction {
+                    action: 5,
+                    pos: [0; 3],
+                    direction: 1,
+                    sequence: 1,
+                })
+            };
+            game.lan_guest_packet(12, drop());
+            assert_eq!(held(game), Some(stack.clone()));
+            let state = game.lan.as_ref().unwrap().hub.guest(12).unwrap().menu_state;
+            game.lan_guest_packet(
+                12,
+                Serverbound::ContainerClick(ContainerClick {
+                    container: 0,
+                    state,
+                    slot: 36,
+                    button: 0,
+                    input: 4,
+                    changed: Vec::new(),
+                    carried: None,
+                }),
+            );
+            assert_eq!(held(game), Some(stack));
+            assert!(game.dropped.is_empty());
+
+            assert!(
+                game.as_console_in_overworld(|g| g.run_command(&format!("antidupe release {id}")))
+            );
+            game.lan.as_mut().unwrap().hub.drain_provenance_alerts();
+            game.lan_guest_packet(12, drop());
+            assert!(held(game).is_none());
+            assert_eq!(game.dropped.len(), 1);
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
     fn provenance_forensic_commands_and_gameplay_mints() {
         with_guests(|game| {
             game.build_registries();
@@ -362,6 +448,8 @@ mod tests {
                 "antidupe status",
                 "antidupe trace 0xabc",
                 "antidupe trace 18446744073709551615",
+                "antidupe quarantine 0xabc",
+                "antidupe release 0xabc",
                 "antidupe alerts",
                 "antidupe alerts 42",
             ] {

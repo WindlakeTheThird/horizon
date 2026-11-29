@@ -13,3 +13,4 @@ horizon-client game::machines::tests::provenance_hopper_merge_preserves_the_pot_
 horizon-client game::decorated_pot::provenance_tests::provenance_pot_hand_insert_retains_identity_only_for_a_whole_survival_stack lib daily resources
 horizon-client game::commands::provenance::tests::provenance_command_mints_keep_the_issuer_and_count_inventory_and_overflow lib daily resources
 horizon-client game::commands::provenance::tests::provenance_native_collect_mints_successful_block_loot_once lib daily resources
+horizon-client game::commands::provenance::tests::provenance_quarantine_refuses_packet_transfer_until_operator_release lib daily resources

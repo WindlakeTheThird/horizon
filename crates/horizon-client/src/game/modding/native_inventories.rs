@@ -278,7 +278,9 @@ impl Game<'_> {
         self.finish_inventory_autosaves(&[uuid])?;
         let side = self.inventory_side(uuid)?;
         let NativeInventory { slots, online } = self.inventory_snapshot(side, kind.into());
-        let slots = slots.try_into_api().map_err(|_| Error::InvalidStack)?;
+        let held = self.native_provenance_held();
+        let slots = super::api_values::with_mod_held(held, || slots.try_into_api())
+            .map_err(|_| Error::InvalidStack)?;
         Ok(PlayerInventorySnapshot::new(slots, online))
     }
 

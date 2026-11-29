@@ -112,7 +112,8 @@ enabled = true               # false pauses it and keeps the webhook
 
 # [antidupe]
 # enabled = true             # record item provenance and report anomalies
-# mode = "alert"             # Phase 1 reports anomalies without blocking gameplay
+# mode = "alert"             # "quarantine" also blocks transfers of held identities
+# mod_copies = "allow"       # "alert" reports native inventory writes that make a copy
 # track = "unstackable"      # "all" also tracks stackable items
 
 # The chat filter (docs/chat-filter.md) is on: a message, sign, anvil name or book title with a hate slur reaches

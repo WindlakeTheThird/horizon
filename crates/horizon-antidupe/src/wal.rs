@@ -35,6 +35,8 @@ const WAL_FILE: &str = "wal.log";
 #[derive(Debug)]
 pub(crate) enum RecordKind {
     Minted(Minted),
+    Taint(u64),
+    Release(u64),
     Mint {
         id: u64,
         entry: ActiveEntry,

@@ -333,6 +333,19 @@ impl Game<'_> {
                     }
                 }
                 4 | 5 => {
+                    if let Some(host) = self.lan.as_mut()
+                        && host.hub.provenance_host().is_some_and(|standing| {
+                            let guest = &host.hub.guests[gi];
+                            guest
+                                .inventory
+                                .get(guest.selected)
+                                .and_then(Option::as_ref)
+                                .is_some_and(|stack| standing.holds(stack))
+                        })
+                    {
+                        host.hub.send_inventory(gi);
+                        return;
+                    }
                     if !spectator {
                         self.provenance_player_action(conn, Cause::Drop, |game| {
                             game.guest_drop_held(gi, conn, a.action == 4);
@@ -747,6 +760,9 @@ impl Game<'_> {
             S::ContainerClick(p) => {
                 // The mods' veto precedes every implementation of the click.
                 if self.lan_container_click_vetoed(conn, &p) {
+                    return;
+                }
+                if self.quarantine_click(conn, gi, &p) {
                     return;
                 }
                 if self.lan_mod_quick_move(conn, &p)

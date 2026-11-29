@@ -241,6 +241,7 @@ pub struct Transaction<'a> {
     pub actor: Actor,
     pub cause: Cause,
     pub closed: bool,
+    pub player_view: Option<u128>,
     pub before: &'a [Held],
     pub after: &'a [Held],
     pub destroyed: &'a [Held],
@@ -254,6 +255,7 @@ impl<'a> Transaction<'a> {
             actor,
             cause,
             closed: false,
+            player_view: None,
             before: &[],
             after: &[],
             destroyed: &[],
@@ -262,6 +264,12 @@ impl<'a> Transaction<'a> {
     }
     pub fn closed(mut self, closed: bool) -> Self {
         self.closed = closed;
+        self
+    }
+
+    /// The player whose complete inventory this view covers.
+    pub fn player_view(mut self, player: u128) -> Self {
+        self.player_view = Some(player);
         self
     }
 
@@ -391,6 +399,7 @@ pub trait Sink: Send + Sync {
         }
     }
     fn reports(&self, _out: &mut Vec<(u64, Report)>) {}
+    /// Drain changes to the held-ID set. The first call supplies saved holds.
     fn standing(&self, _out: &mut Vec<(StackId, bool)>) {}
     fn flush(&self, why: Flush);
 }

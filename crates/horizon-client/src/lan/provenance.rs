@@ -26,6 +26,9 @@ pub struct ProvenanceHost {
     policy: Policy,
     ids: std::sync::Mutex<(u64, u64)>,
     minted_items: FxHashSet<Arc<str>>,
+    held: Arc<FxHashSet<u64>>,
+    standing: Vec<(StackId, bool)>,
+    mod_writes: FxHashSet<u128>,
     next_ticket: u64,
     pending_reports: std::collections::HashMap<u64, (ProvenanceRequester, Instant)>,
 }
@@ -40,14 +43,52 @@ impl ProvenanceHost {
             .chain(&*policy.tracked)
             .cloned()
             .collect();
-        Self {
+        let mut host = Self {
             policy,
             sink,
             ids: std::sync::Mutex::new((0, 0)),
             minted_items,
+            held: Default::default(),
+            standing: Vec::new(),
+            mod_writes: Default::default(),
             next_ticket: 0,
             pending_reports: Default::default(),
+        };
+        host.refresh_standing();
+        host
+    }
+
+    fn refresh_standing(&mut self) {
+        self.sink.standing(&mut self.standing);
+        if self.standing.is_empty() || !self.policy.quarantine {
+            self.standing.clear();
+            return;
         }
+        let held = Arc::make_mut(&mut self.held);
+        for (id, add) in self.standing.drain(..) {
+            if add {
+                held.insert(id.raw());
+            } else {
+                held.remove(&id.raw());
+            }
+        }
+    }
+
+    pub fn mod_held(&self) -> Option<Arc<FxHashSet<u64>>> {
+        (!self.held.is_empty()).then(|| self.held.clone())
+    }
+
+    pub fn held_items(&self) -> bool {
+        !self.held.is_empty()
+    }
+
+    pub fn holds(&self, stack: &ItemStack) -> bool {
+        if !self.held_items() {
+            return false;
+        }
+        let mut held = false;
+        stack.visit_provenance(&mut |id| held |= self.held.contains(&id.raw()));
+        held
     }
 
     fn expire_reports(&mut self, now: Instant) {
@@ -256,11 +297,13 @@ impl Hub {
         }
     }
 
-    pub fn drain_provenance_alerts(&self) {
+    pub fn drain_provenance_alerts(&mut self) {
         use horizon_core::nbt::Tag;
-        let Some(sink) = self.provenance() else {
+        let Some(host) = self.provenance.as_mut() else {
             return;
         };
+        host.refresh_standing();
+        let sink = host.sink.as_ref();
         let mut alerts = Vec::new();
         sink.alerts(&mut alerts);
         let level = sink.alert_level();
@@ -295,6 +338,12 @@ impl Hub {
         Some(view.finish())
     }
 
+    pub fn mark_provenance_mod_write(&mut self, uuid: u128) {
+        if let Some(host) = self.provenance.as_mut() {
+            host.mod_writes.insert(uuid);
+        }
+    }
+
     pub fn provenance_turn_pending(&self, index: usize) -> bool {
         let guest = &self.guests[index];
         !(guest
@@ -305,10 +354,22 @@ impl Hub {
     }
 
     pub fn provenance_turn(&mut self, index: usize, max_stack: &dyn Fn(&ItemStack) -> u32) {
-        if self.provenance.is_none() || !self.provenance_turn_pending(index) {
+        let uuid = self.guests[index].uuid;
+        if !self.provenance_turn_pending(index) {
+            if let Some(host) = self.provenance.as_mut()
+                && self.guests[index]
+                    .provenance_observation
+                    .as_ref()
+                    .is_none_or(|token| Arc::strong_count(token) <= 1)
+            {
+                host.mod_writes.remove(&uuid);
+            }
             return;
         }
-        let host = self.provenance.as_mut().unwrap();
+        let Some(host) = self.provenance.as_mut() else {
+            return;
+        };
+        let mod_write = host.mod_writes.remove(&uuid);
         let mut view = host.hygiene_and_collect(max_stack);
         let actor = self.guests.update(index, |guest| {
             view.player(guest, true, true);
@@ -316,7 +377,16 @@ impl Hub {
             player_actor(guest)
         });
         let after = view.finish();
-        host.transaction(&Transaction::new(self.ticks, actor, Cause::Tick).after(&after));
+        let (actor, cause) = if mod_write {
+            (Actor::Mod, Cause::ModWrite)
+        } else {
+            (actor, Cause::Tick)
+        };
+        host.transaction(
+            &Transaction::new(self.ticks, actor, cause)
+                .player_view(uuid)
+                .after(&after),
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -359,7 +429,13 @@ impl Hub {
         let Some(host) = self.provenance.as_mut() else {
             return;
         };
-        if matches!(cause, Cause::Click { .. }) {
+        let mod_write = host.mod_writes.remove(&self.guests[index].uuid);
+        let (cause, by, closed) = if mod_write {
+            (Cause::ModWrite, Some(Actor::Mod), false)
+        } else {
+            (cause, by, closed)
+        };
+        if matches!(cause, Cause::Click { .. } | Cause::ModWrite) {
             let mut candidate = host.snapshot(max_stack);
             self.guests
                 .update(index, |guest| candidate.player(guest, true, true));
@@ -381,6 +457,7 @@ impl Hub {
         host.transaction(
             &Transaction::new(self.ticks, by.unwrap_or(actor), cause)
                 .closed(closed)
+                .player_view(self.guests[index].uuid)
                 .before(before)
                 .after(&after)
                 .destroyed(destroyed)

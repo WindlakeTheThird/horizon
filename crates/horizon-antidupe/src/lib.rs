@@ -6,7 +6,7 @@ mod velocity;
 mod wal;
 
 pub use config::{
-    Config, MintSourceConfig, Mode, Track, VelocityConfig, VelocityRule, VelocityScope,
+    Config, MintSourceConfig, ModCopies, Mode, Track, VelocityConfig, VelocityRule, VelocityScope,
     parse_section,
 };
 use horizon_core::provenance::{self, Loaded};

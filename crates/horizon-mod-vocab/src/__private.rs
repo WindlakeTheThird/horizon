@@ -16,6 +16,17 @@ pub fn set_item_stack_origin(stack: &mut ItemStack, origin: StackId) {
     stack.set_origin(origin);
 }
 
+/// Read contained provenance in the engine's item walk order.
+pub fn item_stack_nested(stack: &ItemStack) -> &[StackId] {
+    stack.nested()
+}
+
+/// Carry contained identities and the host's current quarantine flag.
+pub fn set_item_stack_provenance(stack: &mut ItemStack, nested: Vec<StackId>, flagged: bool) {
+    stack.set_nested(nested);
+    stack.set_flagged(flagged);
+}
+
 /// Native libraries' launcher-to-game registration contract, not a mod-facing API.
 /// The launcher generates manifest rows independently of hook factories. The game checks
 /// them against the packages beside its executable (`horizon_mod_package::runtime`).

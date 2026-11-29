@@ -23,6 +23,11 @@ pub(super) struct GuestMount {
     sent: Option<(Vec<Option<ItemStack>>, Option<ItemStack>)>,
 }
 
+impl GuestMount {
+    pub(super) fn own_slots(&self) -> usize {
+        2 + 3 * self.columns
+    }
+}
 impl Game<'_> {
     /// `ServerPlayer.openHorseInventory` for mount `mob`: the open menu
     /// closes, the client gets the mount screen and the menu's slots.
@@ -71,7 +76,7 @@ impl Game<'_> {
 
     /// The menu's slots (the mount's, then the inventory and the hotbar)
     /// and the carried stack, sent when they changed since the last time.
-    fn lan_send_mount(&mut self, conn: u32) {
+    pub(super) fn lan_send_mount(&mut self, conn: u32) {
         let Some(host) = self.lan.as_ref() else {
             return;
         };

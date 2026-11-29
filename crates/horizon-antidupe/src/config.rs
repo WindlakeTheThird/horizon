@@ -6,7 +6,16 @@ use std::path::Path;
 pub enum Mode {
     #[default]
     Alert,
+    Quarantine,
     Enforce,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModCopies {
+    #[default]
+    Allow,
+    Alert,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -23,6 +32,7 @@ pub enum Track {
 pub struct Config {
     pub enabled: bool,
     pub mode: Mode,
+    pub mod_copies: ModCopies,
     pub track: Track,
     pub watched: Vec<String>,
     pub instance: u16,
@@ -41,6 +51,7 @@ impl Default for Config {
         Self {
             enabled: false,
             mode: Mode::Alert,
+            mod_copies: ModCopies::Allow,
             track: Track::Unstackable,
             watched: [
                 "minecraft:diamond",

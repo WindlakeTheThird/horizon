@@ -105,6 +105,187 @@ impl Game<'_> {
         true
     }
 
+    /// A client click can transfer a held inventory slot, the hotbar/offhand it
+    /// swaps with, or a held cursor. Use authoritative stacks, not packet hashes.
+    pub(super) fn quarantine_click(
+        &mut self,
+        conn: u32,
+        gi: usize,
+        p: &play::ContainerClick,
+    ) -> bool {
+        let Some(host) = self.lan.as_ref() else {
+            return false;
+        };
+        let Some(standing) = host.hub.provenance_host().filter(|host| host.held_items()) else {
+            return false;
+        };
+        let guest = &host.hub.guests[gi];
+        let external = p.container != 0;
+        let play = host.play.get(&conn);
+        let menus = host.menus.get(&conn);
+        let own_slots = guest
+            .menu
+            .as_ref()
+            .filter(|menu| menu.window == p.container)
+            .map(|menu| menu.size)
+            .or_else(|| {
+                play?
+                    .merchant
+                    .as_ref()
+                    .filter(|menu| menu.window == p.container)
+                    .map(|_| 3)
+            })
+            .or_else(|| {
+                play?
+                    .lectern
+                    .as_ref()
+                    .filter(|menu| menu.window == p.container)
+                    .map(|_| 1)
+            })
+            .or_else(|| {
+                play?
+                    .mount_window
+                    .as_ref()
+                    .filter(|menu| menu.window == p.container)
+                    .map(|menu| menu.own_slots())
+            })
+            .or_else(|| {
+                menus?
+                    .station
+                    .as_ref()
+                    .filter(|menu| menu.window == p.container)
+                    .map(|menu| menu.menu.slot_count() - 36)
+            })
+            .or_else(|| {
+                menus?
+                    .crafting
+                    .table
+                    .as_ref()
+                    .filter(|(window, ..)| *window == p.container)
+                    .map(|(_, _, menu, _)| menu.slot_count() - 36)
+            });
+        if external && own_slots.is_none() {
+            return false;
+        }
+        let slot = usize::try_from(p.slot).ok();
+        // The inventory menu's craft grid is also a destination for transfers.
+        let own = slot.is_some_and(|slot| {
+            if external {
+                own_slots.is_some_and(|own| (own..own + 36).contains(&slot))
+            } else {
+                (5..46).contains(&slot)
+            }
+        });
+        let owned_stack =
+            slot.filter(|_| own)
+                .and_then(|slot| match own_slots.filter(|_| external) {
+                    Some(own) => guest.inventory.get((slot - own + 9) % 36)?.as_ref(),
+                    None => guest.menu_slot_ref(slot),
+                });
+        let held_slot = owned_stack.is_some_and(|stack| standing.holds(stack));
+        let held_cursor = guest
+            .carried
+            .as_ref()
+            .is_some_and(|stack| standing.holds(stack));
+        let held_swap = || {
+            let stack = match p.button {
+                0..=8 => guest
+                    .inventory
+                    .get(p.button as usize)
+                    .and_then(Option::as_ref),
+                40 => guest.offhand.as_ref(),
+                _ => None,
+            };
+            stack.is_some_and(|stack| standing.holds(stack))
+        };
+        let blocked = match p.input {
+            // Picking up from a personal slot is reversible via the cursor.
+            0 => {
+                held_cursor && (p.slot == -999 || slot.is_some() && !own)
+                    || owned_stack
+                        .zip(guest.carried.as_ref())
+                        .is_some_and(|(slot, cursor)| {
+                            (held_slot || held_cursor) && slot.same_item_same_components(cursor)
+                        })
+            }
+            1 => external && held_slot,
+            2 => slot.is_some() && !own && held_swap(),
+            4 => held_slot,
+            // A drag's final packet does not carry the destination slots.
+            5 => held_cursor,
+            // A double-click can merge a second physical stack into the cursor.
+            6 => guest.carried.as_ref().is_some_and(|cursor| {
+                held_cursor
+                    || guest.inventory.iter().flatten().any(|stack| {
+                        stack.same_item_same_components(cursor) && standing.holds(stack)
+                    })
+            }),
+            _ => false,
+        };
+        if !blocked {
+            return false;
+        }
+        self.resync_quarantine_click(conn, gi, p.container);
+        true
+    }
+
+    fn resync_quarantine_click(&mut self, conn: u32, gi: usize, window: i32) {
+        let Some(host) = self.lan.as_mut() else {
+            return;
+        };
+        if window == 0 {
+            host.hub.send_inventory(gi);
+        } else if host.hub.guests[gi]
+            .menu
+            .as_ref()
+            .is_some_and(|m| m.window == window)
+        {
+            host.hub.resend_menu(conn, window, &self.world);
+        } else if host
+            .play
+            .get(&conn)
+            .and_then(|p| p.merchant.as_ref())
+            .is_some_and(|m| m.window == window)
+        {
+            self.lan_resync_merchant(conn);
+        } else if host
+            .menus
+            .get(&conn)
+            .and_then(|p| p.station.as_ref())
+            .is_some_and(|m| m.window == window)
+        {
+            self.lan_send_station(conn);
+        } else if host
+            .menus
+            .get(&conn)
+            .and_then(|p| p.crafting.table.as_ref())
+            .is_some_and(|m| m.0 == window)
+        {
+            self.lan_send_table_content(conn);
+        } else if host
+            .play
+            .get(&conn)
+            .and_then(|p| p.mount_window.as_ref())
+            .is_some_and(|m| m.window == window)
+        {
+            self.lan_send_mount(conn);
+        } else if host
+            .play
+            .get(&conn)
+            .and_then(|p| p.lectern.as_ref())
+            .is_some_and(|m| m.window == window)
+        {
+            self.lan_send_lectern(conn, true);
+        }
+    }
+
+    pub(in crate::game) fn quarantine_holds(&self, stack: &ItemStack) -> bool {
+        self.lan
+            .as_ref()
+            .and_then(|host| host.hub.provenance_host())
+            .is_some_and(|host| host.holds(stack))
+    }
+
     /// `ServerGamePacketListenerImpl.handleContainerClick` for the guest `conn`: the hub's
     /// click, run with the host lifted out of the game. Returns the stacks the click threw out.
     pub(super) fn lan_hub_click(
@@ -326,14 +507,107 @@ mod provenance_tests {
         let mut alerts = Vec::new();
         sink.alerts(&mut alerts);
         assert!(
-            alerts.iter().any(|alert| {
-                matches!(
-                    alert.kind,
-                    AlertKind::Resurrection | AlertKind::LocationCollision
-                )
-            }),
+            alerts
+                .iter()
+                .any(|alert| matches!(alert.kind, AlertKind::Resurrection)),
             "{alerts:?}"
         );
+    }
+
+    fn write_chest_region(path: &Path, chests: &[(i32, ItemStack)]) {
+        use horizon_core::{
+            nbt::{Limits, NamedTag, Tag},
+            position::ChunkPos,
+        };
+        use horizon_world::{
+            compression::Compression,
+            region::{ChunkRecord, RegionFile},
+        };
+        let chests = maybe_disk_codec(true, || {
+            chests
+                .iter()
+                .map(|(x, stack)| {
+                    save::block_entity_encode::encode(
+                        (*x, 64, 0),
+                        &BlockEntity::Chest(vec![Some(stack.clone())]),
+                        "minecraft:chest",
+                    )
+                })
+                .collect()
+        });
+        let record = ChunkRecord::from_nbt(
+            &NamedTag {
+                name: "".into(),
+                tag: Tag::compound([("block_entities", Tag::List(chests))]),
+            },
+            Compression::Zlib,
+            0,
+            Limits::saved(),
+        )
+        .unwrap();
+        let mut region = RegionFile::open_writable(path, true).unwrap();
+        region.write(ChunkPos::new(0, 0), &record).unwrap();
+        region.sync().unwrap();
+    }
+
+    fn read_chest_region(host: &mut ProvenanceHost, path: &Path) -> Vec<Held> {
+        use horizon_core::{nbt::Limits, position::ChunkPos};
+        let mut region = horizon_world::region::RegionFile::open(path).unwrap();
+        let root = region
+            .read(ChunkPos::new(0, 0))
+            .unwrap()
+            .unwrap()
+            .nbt(Limits::saved())
+            .unwrap();
+        let mut view = host.census_view(&maximum);
+        let Some(horizon_core::nbt::Tag::List(chests)) = root.tag.get("block_entities") else {
+            panic!("region fixture is missing its block entities");
+        };
+        for tag in chests {
+            let ((x, y, z), mut chest) =
+                maybe_disk_codec(true, || save::decode_block_entity(tag)).unwrap();
+            view.slot(
+                Location::Block {
+                    dim: 0,
+                    slot: 0,
+                    pos: [x, y, z],
+                },
+                &mut chest.slots_mut()[0],
+            );
+        }
+        view.finish()
+    }
+
+    #[test]
+    fn provenance_two_persisted_chests_with_one_id_confirm_a_collision() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sink, mut host) = ledger(dir.path());
+        let mut sword = ItemStack::new("minecraft:netherite_sword", 1);
+        let before = held(&mut host, CHEST, &mut sword);
+        host.census(1, Pass::Save, CHUNK, &before);
+        sink.flush(Flush::Shutdown);
+        drop(host);
+        drop(sink);
+
+        let path = dir.path().join("r.0.0.mca");
+        write_chest_region(&path, &[(0, sword.clone()), (1, sword.clone())]);
+        let (sink, mut host) = ledger(dir.path());
+        let both = read_chest_region(&mut host, &path);
+        host.census(2, Pass::Load, CHUNK, &both);
+        let mut alerts = Vec::new();
+        sink.alerts(&mut alerts);
+        assert!(
+            alerts
+                .iter()
+                .any(|alert| matches!(alert.kind, AlertKind::LocationCollision)
+                    && alert.id.same_id(sword.stack_id)
+                    && !alert.post_crash),
+            "{alerts:?}"
+        );
+        let mut standing = Vec::new();
+        sink.standing(&mut standing);
+        assert_eq!(standing.len(), 1);
+        assert!(standing[0].0.same_id(sword.stack_id) && standing[0].1);
     }
 
     #[test]
@@ -343,24 +617,18 @@ mod provenance_tests {
         let mut sword = ItemStack::new("minecraft:netherite_sword", 1);
         let before = held(&mut host, CHEST, &mut sword);
         host.census(1, Pass::Load, CHUNK, &before);
-        let chest = BlockEntity::Chest(vec![Some(sword.clone())]);
-        let path = dir.path().join("chest.dat");
-        save::write_dat(
-            &path,
-            maybe_disk_codec(true, || {
-                save::block_entity_encode::encode((0, 64, 0), &chest, "minecraft:chest")
-            }),
-        )
-        .unwrap();
+        let path = dir.path().join("r.0.0.mca");
+        write_chest_region(&path, &[(0, sword.clone())]);
+        let old_region = std::fs::read(&path).unwrap();
         let after = held(&mut host, PLAYER_SLOT, &mut sword);
         move_item(&host, &before, &after);
         host.census(3, Pass::Save, CHUNK, &[]);
         host.census(3, Pass::Unload, CHUNK, &[]);
         sink.flush(Flush::Save);
 
-        let tag = save::read_dat(&path).unwrap();
-        let (_, mut chest) = maybe_disk_codec(true, || save::decode_block_entity(&tag)).unwrap();
-        let stale = held(&mut host, CHEST, chest.slots_mut()[0].as_mut().unwrap());
+        write_chest_region(&path, &[]);
+        std::fs::write(&path, old_region).unwrap();
+        let stale = read_chest_region(&mut host, &path);
         host.census(4, Pass::Load, CHUNK, &stale);
         let mut alerts = Vec::new();
         sink.alerts(&mut alerts);

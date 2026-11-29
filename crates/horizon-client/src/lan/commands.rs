@@ -78,6 +78,14 @@ pub(super) fn with_provenance_tools(extra: &mut Value, level: u8) {
                 "id": {"type": "argument", "parser": "brigadier:string",
                        "properties": {"type": "word"}, "executable": true}
             }},
+            "quarantine": {"type": "literal", "children": {
+                "id": {"type": "argument", "parser": "brigadier:string",
+                       "properties": {"type": "word"}, "executable": true}
+            }},
+            "release": {"type": "literal", "children": {
+                "id": {"type": "argument", "parser": "brigadier:string",
+                       "properties": {"type": "word"}, "executable": true}
+            }},
             "alerts": {"type": "literal", "executable": true, "children": {
                 "limit": {"type": "argument", "parser": "brigadier:integer",
                           "properties": {"min": 1}, "executable": true}
