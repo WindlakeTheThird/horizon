@@ -126,6 +126,7 @@ impl World {
     fn cached(&self, chunk: &Chunk, cache: &BlockEntityCache) -> Vec<u8> {
         let caches = SaveCaches {
             palettes: None,
+            provenance: false,
             block_entities: Some(cache),
         };
         let root = encode_saved(
@@ -436,6 +437,7 @@ fn cached_saves_write_byte_identical_region_files() {
     let write_region =
         |path: &std::path::Path, chunks: &[Arc<Chunk>], cache: Option<Arc<BlockEntityCache>>| {
             let encoding = Arc::new(Encoding {
+                provenance: false,
                 registry: w.registry,
                 biomes: Arc::clone(&w.biomes),
                 tables: None,
@@ -569,6 +571,7 @@ fn bench_repeated_block_entity_saves() {
     let encode = |chunks: &[Arc<Chunk>], cache: Option<&BlockEntityCache>| -> Vec<NamedTag> {
         let caches = SaveCaches {
             palettes: None,
+            provenance: false,
             block_entities: cache,
         };
         let shape = LevelShape::OVERWORLD;
@@ -579,6 +582,7 @@ fn bench_repeated_block_entity_saves() {
     };
     let full = |chunks: &[Arc<Chunk>], cache: Option<Arc<BlockEntityCache>>| -> Vec<Vec<u8>> {
         let encoding = Arc::new(Encoding {
+            provenance: false,
             registry,
             biomes: Arc::clone(&biomes),
             tables: None,

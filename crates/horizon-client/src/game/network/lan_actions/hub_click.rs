@@ -107,7 +107,14 @@ impl Game<'_> {
 
     /// `ServerGamePacketListenerImpl.handleContainerClick` for the guest `conn`: the hub's
     /// click, run with the host lifted out of the game. Returns the stacks the click threw out.
-    pub(super) fn lan_hub_click(&mut self, conn: u32, p: &play::ContainerClick) -> Vec<ItemStack> {
+    pub(super) fn lan_hub_click(
+        &mut self,
+        conn: u32,
+        p: &play::ContainerClick,
+    ) -> (
+        Vec<ItemStack>,
+        Option<horizon_client::lan::containers::ObservedClick>,
+    ) {
         self.with_lan_lifted(|game, host| {
             // The game is lent to the click as the mods' `menu_slot_rules` (their read-only `Host`).
             // `self.lan` is `None` meanwhile: what a hook reads of the LAN host answers as if none
@@ -118,11 +125,16 @@ impl Game<'_> {
                 Some(&*game),
             );
             let Some(mut prepared) = host.hub.prepare_click(conn, p, &game.world) else {
-                return (Vec::new(), None);
+                return (Vec::new(), None, None);
             };
             let before = prepared.container().map(<[_]>::to_vec);
             // The game is whole here: `game` can be read or written while the hub clicks.
-            let outcome = host.hub.run_click(&mut prepared, p, &rules);
+            let (outcome, observed) =
+                host.hub
+                    .run_click_observed(&mut prepared, p, &rules, &game.world, |id| {
+                        game.known_resident_entity_uuid_at(game.dim.key(), id)
+                            .map(horizon_client::lan::playerdata::ints_uuid)
+                    });
             let takes = match (&before, prepared.container()) {
                 (Some(before), Some(after)) => slot_takes(before, after),
                 _ => Vec::new(),
@@ -135,15 +147,18 @@ impl Game<'_> {
                 uuid.zip(menu)
             };
             let thrown = host.hub.finish_click(prepared, p, &mut game.world, outcome);
-            (thrown, heard.map(|heard| (heard, takes)))
+            if let Some(observed) = &observed {
+                observed.mark_reidentified_chunks(&mut game.world);
+            }
+            (thrown, heard.map(|heard| (heard, takes)), observed)
         })
-        .map(|(thrown, heard)| {
+        .map(|(thrown, heard, observed)| {
             if let Some(((player, (menu, pos)), takes)) = heard {
                 for (slot, taken, left) in takes {
                     self.native_menu_slot_take(player, &menu, pos, slot, &taken, left.as_ref());
                 }
             }
-            thrown
+            (thrown, observed)
         })
         .unwrap_or_default()
     }
@@ -202,5 +217,205 @@ mod tests {
         let (before, after) = ([Some(empty.clone())], [Some(filled.clone())]);
         assert!(slot_takes(&before, &after).is_empty());
         assert!(slot_takes(&after, &before).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod provenance_tests {
+    use crate::game::native_player_death::tests::new_guest;
+    use horizon_client::{
+        containers::BlockEntity,
+        items::ItemStack,
+        lan::{
+            playerdata,
+            provenance::{ProvenanceHost, maybe_disk_codec},
+        },
+        save,
+    };
+    use horizon_core::provenance::{
+        Actor, AlertKind, Cause, Flush, Held, Loaded, Location, Pass, Place, Sink, Transaction,
+    };
+    use std::{path::Path, sync::Arc};
+
+    const PLAYER: u128 = 123;
+    const CHUNK: Place = Place::Chunk {
+        dim: 0,
+        cx: 0,
+        cz: 0,
+    };
+    const PLAYER_FILE: Place = Place::Player(PLAYER);
+    const CHEST: Location = Location::Block {
+        dim: 0,
+        pos: [0, 64, 0],
+        slot: 0,
+    };
+    const PLAYER_SLOT: Location = Location::PlayerSlot {
+        player: PLAYER,
+        slot: 0,
+    };
+    const ACTOR: Actor = Actor::Player {
+        uuid: PLAYER,
+        creative: false,
+        op: 0,
+    };
+
+    fn ledger(root: &Path) -> (Arc<dyn Sink>, ProvenanceHost) {
+        let Loaded::Active(sink) = horizon_antidupe::load_from_server_toml(
+            "[antidupe]\nenabled = true\ntrack = 'all'\nlog = ''",
+            root,
+        ) else {
+            panic!("ledger failed to open")
+        };
+        (sink.clone(), ProvenanceHost::new(sink))
+    }
+
+    fn maximum(stack: &ItemStack) -> u32 {
+        match stack.item.as_ref() {
+            "minecraft:diamond" => 64,
+            _ => 1,
+        }
+    }
+
+    fn held(host: &mut ProvenanceHost, at: Location, stack: &mut ItemStack) -> Vec<Held> {
+        let mut view = host.hygiene_and_collect(&maximum);
+        view.stack(at, stack);
+        view.finish()
+    }
+
+    fn move_item(host: &ProvenanceHost, before: &[Held], after: &[Held]) {
+        host.transaction(&Transaction {
+            tick: 2,
+            actor: ACTOR,
+            cause: Cause::Click { menu: 1, mode: 1 },
+            closed: true,
+            before,
+            after,
+            destroyed: &[],
+        });
+    }
+
+    #[test]
+    fn provenance_a_stale_player_file_conflicts_with_the_saved_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sink, mut host) = ledger(dir.path());
+        let mut guest = new_guest(1, PLAYER);
+        let mut sword = ItemStack::new("minecraft:netherite_sword", 1);
+        let before = held(&mut host, PLAYER_SLOT, &mut sword);
+        host.census(1, Pass::Load, PLAYER_FILE, &before);
+        guest.inventory[0] = Some(sword.clone());
+        assert!(playerdata::save_disk(&guest, dir.path(), true));
+        let file = playerdata::path(dir.path(), PLAYER);
+        let stale = std::fs::read(&file).unwrap();
+        let after = held(&mut host, CHEST, &mut sword);
+        move_item(&host, &before, &after);
+        host.census(3, Pass::Save, CHUNK, &after);
+        guest.inventory[0] = None;
+        assert!(playerdata::save_disk(&guest, dir.path(), true));
+        host.census(3, Pass::Save, PLAYER_FILE, &[]);
+        host.census(3, Pass::Unload, PLAYER_FILE, &[]);
+        sink.flush(Flush::Save);
+
+        std::fs::write(file, stale).unwrap();
+        assert!(playerdata::load_disk(
+            &mut guest,
+            dir.path(),
+            &Default::default(),
+            true
+        ));
+        let restored = guest.inventory[0].as_mut().unwrap();
+        assert!(restored.stack_id.same_id(sword.stack_id));
+        let stale = held(&mut host, PLAYER_SLOT, restored);
+        host.census(4, Pass::Load, PLAYER_FILE, &stale);
+        let mut alerts = Vec::new();
+        sink.alerts(&mut alerts);
+        assert!(
+            alerts.iter().any(|alert| {
+                matches!(
+                    alert.kind,
+                    AlertKind::Resurrection | AlertKind::LocationCollision
+                )
+            }),
+            "{alerts:?}"
+        );
+    }
+
+    #[test]
+    fn provenance_a_stale_chunk_item_resurrects_after_a_durable_save_without_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sink, mut host) = ledger(dir.path());
+        let mut sword = ItemStack::new("minecraft:netherite_sword", 1);
+        let before = held(&mut host, CHEST, &mut sword);
+        host.census(1, Pass::Load, CHUNK, &before);
+        let chest = BlockEntity::Chest(vec![Some(sword.clone())]);
+        let path = dir.path().join("chest.dat");
+        save::write_dat(
+            &path,
+            maybe_disk_codec(true, || {
+                save::block_entity_encode::encode((0, 64, 0), &chest, "minecraft:chest")
+            }),
+        )
+        .unwrap();
+        let after = held(&mut host, PLAYER_SLOT, &mut sword);
+        move_item(&host, &before, &after);
+        host.census(3, Pass::Save, CHUNK, &[]);
+        host.census(3, Pass::Unload, CHUNK, &[]);
+        sink.flush(Flush::Save);
+
+        let tag = save::read_dat(&path).unwrap();
+        let (_, mut chest) = maybe_disk_codec(true, || save::decode_block_entity(&tag)).unwrap();
+        let stale = held(&mut host, CHEST, chest.slots_mut()[0].as_mut().unwrap());
+        host.census(4, Pass::Load, CHUNK, &stale);
+        let mut alerts = Vec::new();
+        sink.alerts(&mut alerts);
+        assert!(
+            alerts
+                .iter()
+                .any(|alert| matches!(alert.kind, AlertKind::Resurrection)),
+            "{alerts:?}"
+        );
+    }
+
+    #[test]
+    fn provenance_count_checks_cover_caps_and_closed_survival_totals() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sink, mut host) = ledger(dir.path());
+        let inflated = held(
+            &mut host,
+            CHEST,
+            &mut ItemStack::new("minecraft:totem_of_undying", 2),
+        );
+        host.census(1, Pass::Load, CHUNK, &inflated);
+        let mut diamonds = ItemStack::new("minecraft:diamond", 10);
+        let before = held(&mut host, PLAYER_SLOT, &mut diamonds);
+        host.census(1, Pass::Load, PLAYER_FILE, &before);
+        diamonds.count = 12;
+        let after = held(&mut host, PLAYER_SLOT, &mut diamonds);
+        move_item(&host, &before, &after);
+
+        let mut alerts = Vec::new();
+        sink.alerts(&mut alerts);
+        let items: Vec<_> = alerts
+            .iter()
+            .filter_map(|a| matches!(a.kind, AlertKind::CountInflation).then_some(a.item.as_ref()))
+            .collect();
+        assert_eq!(items, ["minecraft:totem_of_undying", "minecraft:diamond"]);
+    }
+
+    #[test]
+    fn provenance_adopts_legacy_slots_idempotently_in_a_previously_saved_holder() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sink, mut host) = ledger(dir.path());
+        host.census(1, Pass::Save, CHUNK, &[]);
+        let mut item = ItemStack::new("minecraft:netherite_sword", 1);
+        let adopted = held(&mut host, CHEST, &mut item);
+        host.census(2, Pass::Load, CHUNK, &adopted);
+        assert!(item.stack_id.is_tracked());
+        let stable = held(&mut host, CHEST, &mut item);
+        host.census(3, Pass::Load, CHUNK, &stable);
+        host.census(4, Pass::Save, CHUNK, &stable);
+        host.census(5, Pass::Save, CHUNK, &stable);
+        let mut alerts = Vec::new();
+        sink.alerts(&mut alerts);
+        assert!(alerts.is_empty(), "{alerts:?}");
     }
 }

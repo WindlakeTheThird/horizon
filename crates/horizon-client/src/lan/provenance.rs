@@ -1,0 +1,382 @@
+//! The dedicated host's adapter from live item holders to the portable ledger.
+use super::{guest::Guest, hub::Hub};
+use crate::{fast_hash::FxHashSet, items::ItemStack};
+use horizon_core::provenance::{
+    Actor, Cause, Census, Flush, Held, Location, Origin, Pass, Place, Policy, Sink, StackId,
+    Transaction,
+};
+use std::sync::Arc;
+
+pub fn maybe_disk_codec<R>(active: bool, f: impl FnOnce() -> R) -> R {
+    if active {
+        horizon_core::provenance::with_disk_codec(f)
+    } else {
+        f()
+    }
+}
+
+pub struct ProvenanceHost {
+    sink: Arc<dyn Sink>,
+    policy: Policy,
+    next_id: u64,
+    end_id: u64,
+}
+
+impl ProvenanceHost {
+    pub fn new(sink: Arc<dyn Sink>) -> Self {
+        Self {
+            policy: sink.policy(),
+            sink,
+            next_id: 0,
+            end_id: 0,
+        }
+    }
+
+    fn mint(&mut self) -> StackId {
+        if self.next_id == self.end_id {
+            let range = self.sink.reserve(256);
+            self.next_id = range.start;
+            self.end_id = range.end;
+            if range.is_empty() {
+                return StackId::NONE;
+            }
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        StackId::from_raw(id)
+    }
+
+    pub fn snapshot<'a>(&self, max_stack: &'a dyn Fn(&ItemStack) -> u32) -> View<'a> {
+        View::new(self.policy, None, max_stack)
+    }
+
+    pub fn hygiene_and_collect<'a>(
+        &'a mut self,
+        max_stack: &'a dyn Fn(&ItemStack) -> u32,
+    ) -> View<'a> {
+        View::new(self.policy, Some(self), max_stack)
+    }
+
+    pub fn transaction(&self, transaction: &Transaction<'_>) {
+        let _ = self.sink.transaction(transaction);
+    }
+
+    pub fn census(&self, tick: u64, pass: Pass, place: Place, held: &[Held]) {
+        self.sink.census(&Census {
+            tick,
+            pass,
+            place,
+            held,
+        });
+    }
+}
+
+impl Drop for ProvenanceHost {
+    fn drop(&mut self) {
+        self.sink.flush(Flush::Shutdown);
+    }
+}
+
+impl Hub {
+    pub fn set_provenance(&mut self, sink: Option<Arc<dyn Sink>>) {
+        self.provenance = sink.map(|sink| Box::new(ProvenanceHost::new(sink)));
+    }
+
+    pub fn provenance(&self) -> Option<&dyn Sink> {
+        self.provenance.as_ref().map(|host| host.sink.as_ref())
+    }
+
+    pub fn provenance_on(&self) -> bool {
+        self.provenance.is_some()
+    }
+
+    pub fn provenance_host_mut(&mut self) -> Option<&mut ProvenanceHost> {
+        self.provenance.as_deref_mut()
+    }
+
+    pub fn provenance_parts(
+        &mut self,
+    ) -> (
+        &mut super::guest_list::GuestList,
+        Option<&mut ProvenanceHost>,
+    ) {
+        (&mut self.guests, self.provenance.as_deref_mut())
+    }
+
+    pub(super) fn send_operator_alert(
+        &self,
+        content: horizon_core::nbt::Tag,
+        hears: impl Fn(&Guest) -> bool,
+    ) {
+        use horizon_protocol::packets::play::{Clientbound, SystemChat};
+        let packet = Clientbound::SystemChat(SystemChat {
+            content,
+            overlay: false,
+        });
+        for guest in self.guests.iter().filter(|g| g.placed && hears(g)) {
+            guest.send(&packet);
+        }
+    }
+
+    pub fn drain_provenance_alerts(&self) {
+        use horizon_core::nbt::Tag;
+        let Some(sink) = self.provenance() else {
+            return;
+        };
+        let mut alerts = Vec::new();
+        sink.alerts(&mut alerts);
+        let level = sink.alert_level();
+        for alert in alerts {
+            let line = format!(
+                "Horizon antidupe: {:?} {:?} {} (tick {}, actor {:?}, post-crash {}): {}",
+                alert.kind,
+                alert.id,
+                alert.item,
+                alert.tick,
+                alert.actor,
+                alert.post_crash,
+                alert.detail,
+            );
+            log::warn!("{line}");
+            self.send_operator_alert(
+                Tag::compound([("text", Tag::String(line.as_str().into()))]),
+                |guest| self.ops.contains_key(&guest.uuid) && guest.permission >= level,
+            );
+        }
+    }
+
+    pub fn provenance_player_before(
+        &mut self,
+        index: usize,
+        max_stack: &dyn Fn(&ItemStack) -> u32,
+    ) -> Option<Vec<Held>> {
+        let host = self.provenance.as_ref()?;
+        let mut view = host.snapshot(max_stack);
+        self.guests
+            .update(index, |guest| view.player(guest, true, true));
+        Some(view.finish())
+    }
+
+    pub fn provenance_player_after(
+        &mut self,
+        index: usize,
+        max_stack: &dyn Fn(&ItemStack) -> u32,
+        cause: Cause,
+        by: Option<Actor>,
+        before: &[Held],
+        visit: impl FnOnce(&mut View<'_>),
+    ) {
+        let Some(host) = self.provenance.as_mut() else {
+            return;
+        };
+        let mut view = host.hygiene_and_collect(max_stack);
+        let actor = self.guests.update(index, |guest| {
+            view.player(guest, true, true);
+            player_actor(guest)
+        });
+        visit(&mut view);
+        let after = view.finish();
+        host.transaction(&Transaction {
+            tick: self.ticks,
+            actor: by.unwrap_or(actor),
+            cause,
+            closed: false,
+            before,
+            after: &after,
+            destroyed: &[],
+        });
+    }
+}
+
+pub fn player_actor(guest: &Guest) -> Actor {
+    Actor::Player {
+        uuid: guest.uuid,
+        creative: guest.game_mode == 1,
+        op: guest.permission,
+    }
+}
+
+// The player's saved slot numbers leave room for transient menu storage.
+pub const CURSOR_SLOT: u16 = 256;
+
+/// Persisted location keys must survive registry reordering across restarts.
+pub fn dimension_id(name: &str) -> u32 {
+    name.bytes().fold(2_166_136_261, |hash, byte| {
+        (hash ^ u32::from(byte)).wrapping_mul(16_777_619)
+    })
+}
+
+pub struct View<'a> {
+    policy: Policy,
+    pool: Option<&'a mut ProvenanceHost>,
+    max_stack: &'a dyn Fn(&ItemStack) -> u32,
+    seen: FxHashSet<u64>,
+    changed: bool,
+    held: Vec<Held>,
+}
+
+impl<'a> View<'a> {
+    fn new(
+        policy: Policy,
+        pool: Option<&'a mut ProvenanceHost>,
+        max_stack: &'a dyn Fn(&ItemStack) -> u32,
+    ) -> Self {
+        Self {
+            policy,
+            pool,
+            max_stack,
+            seen: FxHashSet::default(),
+            changed: false,
+            held: Vec::new(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.held.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.held.is_empty()
+    }
+
+    pub fn changed_ids(&self) -> bool {
+        self.changed
+    }
+
+    pub fn finish(self) -> Vec<Held> {
+        self.held
+    }
+
+    pub fn stack(&mut self, at: Location, stack: &mut ItemStack) {
+        if stack.count == 0 {
+            return;
+        }
+        let max = (self.max_stack)(stack);
+        let track = self.policy.track_stackables || max == 1;
+        let mut origin = Origin::Kept;
+        if track && let Some(pool) = self.pool.as_deref_mut() {
+            let previous = stack.stack_id;
+            if !previous.is_tracked() || !self.seen.insert(previous.raw()) {
+                let id = pool.mint();
+                if id.is_tracked() {
+                    stack.stack_id = id;
+                    self.seen.insert(id.raw());
+                    self.changed = true;
+                    origin = if previous.is_tracked() {
+                        Origin::CopyOf(previous)
+                    } else {
+                        Origin::Fresh
+                    };
+                }
+            }
+        }
+        let id = if track { stack.stack_id } else { StackId::NONE };
+        self.held.push(Held {
+            at,
+            id,
+            item: stack.item.clone(),
+            count: stack.count,
+            max,
+            origin,
+        });
+        if let Some(data) = stack.extra.as_deref_mut() {
+            for (index, child) in &mut data.container {
+                let at = if id.is_tracked() {
+                    Location::Nested {
+                        within: id,
+                        index: u16::from(*index),
+                    }
+                } else {
+                    at
+                };
+                self.stack(at, child);
+            }
+            for (index, child) in data.bundle_contents.iter_mut().enumerate() {
+                let at = if id.is_tracked() {
+                    Location::Nested {
+                        within: id,
+                        index: 256 + index as u16,
+                    }
+                } else {
+                    at
+                };
+                self.stack(at, child);
+            }
+        }
+    }
+
+    pub fn slot(&mut self, at: Location, stack: &mut Option<ItemStack>) {
+        if let Some(stack) = stack {
+            self.stack(at, stack);
+        }
+    }
+
+    pub fn player(&mut self, guest: &mut Guest, ender: bool, cursor: bool) {
+        let player = guest.uuid;
+        for (slot, stack) in guest.inventory.iter_mut().enumerate() {
+            self.slot(
+                Location::PlayerSlot {
+                    player,
+                    slot: slot as u16,
+                },
+                stack,
+            );
+        }
+        for (index, stack) in guest.armor.iter_mut().enumerate() {
+            self.slot(
+                Location::PlayerSlot {
+                    player,
+                    slot: 103 - index as u16,
+                },
+                stack,
+            );
+        }
+        self.slot(
+            Location::PlayerSlot { player, slot: 150 },
+            &mut guest.offhand,
+        );
+        for index in [
+            horizon_items::equipment::BODY,
+            horizon_items::equipment::SADDLE,
+        ] {
+            if let Some(slot) = crate::save::saved_slot(index) {
+                self.slot(
+                    Location::PlayerSlot {
+                        player,
+                        slot: u16::from(slot),
+                    },
+                    &mut guest.equipment[index],
+                );
+            }
+        }
+        if cursor {
+            self.slot(
+                Location::PlayerSlot {
+                    player,
+                    slot: CURSOR_SLOT,
+                },
+                &mut guest.carried,
+            );
+            for (slot, stack) in guest.craft_grid.iter_mut().enumerate() {
+                self.slot(
+                    Location::PlayerSlot {
+                        player,
+                        slot: CURSOR_SLOT + 1 + slot as u16,
+                    },
+                    stack,
+                );
+            }
+        }
+        if ender {
+            for (slot, stack) in guest.ender_items.iter_mut().enumerate() {
+                self.slot(
+                    Location::EnderChest {
+                        player,
+                        slot: slot as u16,
+                    },
+                    stack,
+                );
+            }
+        }
+    }
+}

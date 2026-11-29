@@ -479,8 +479,7 @@ impl Game<'_> {
         let line = Text::translate("chat.type.admin", &[who, message])
             .with_color(text::GRAY)
             .italic();
-        self.admin_feedback
-            .push((line, to_operators, to_console));
+        self.admin_feedback.push((line, to_operators, to_console));
     }
     /// What a guest's `/save-all` reports once their turn ends, read while the
     /// source that ran it is current: `CommandSourceStack.sendSuccess` and
@@ -1412,27 +1411,29 @@ impl Game<'_> {
                     .map(|g| horizon_client::lan::playerdata::uuid_ints(g.uuid)),
                 None => Some(self.level.ensure_player_uuid()),
             };
-            self.for_player(t, |g| {
-                let mut remaining = count;
-                while remaining > 0 {
-                    let size = remaining.min(max_stack);
-                    remaining -= size;
-                    g.give_acting_stack(
-                        ItemStack {
-                            stack_id: horizon_core::provenance::StackId::NONE,
-                            item: id.as_str().into(),
-                            count: size as u32,
-                            damage,
-                            extra: extra.clone(),
-                        },
-                        uuid,
-                    );
-                }
-                // containerMenu.broadcastChanges: InventoryChangeTrigger
-                // (and its announcement) comes before the command's message.
-                if g.player.is_some() {
-                    g.check_inventory_trigger();
-                }
+            self.observe_give(conn, |game| {
+                game.for_player(t, |g| {
+                    let mut remaining = count;
+                    while remaining > 0 {
+                        let size = remaining.min(max_stack);
+                        remaining -= size;
+                        g.give_acting_stack(
+                            ItemStack {
+                                stack_id: horizon_core::provenance::StackId::NONE,
+                                item: id.as_str().into(),
+                                count: size as u32,
+                                damage,
+                                extra: extra.clone(),
+                            },
+                            uuid,
+                        );
+                    }
+                    // containerMenu.broadcastChanges: InventoryChangeTrigger
+                    // (and its announcement) comes before the command's message.
+                    if g.player.is_some() {
+                        g.check_inventory_trigger();
+                    }
+                })
             });
         }
         // The prototype stack: one item.
@@ -2330,7 +2331,14 @@ impl Game<'_> {
         fn summon_custom_name(nbt: &str) -> Option<Text> {
             use horizon_core::nbt::Tag;
             const CONTENTS: [&str; 9] = [
-                "type", "text", "translate", "keybind", "score", "selector", "nbt", "sprite",
+                "type",
+                "text",
+                "translate",
+                "keybind",
+                "score",
+                "selector",
+                "nbt",
+                "sprite",
                 "player",
             ];
             let (tag, _) = horizon_core::nbt::parse_snbt(nbt).ok()?;
@@ -3806,7 +3814,8 @@ impl Game<'_> {
     /// Whether the game's files or a world pack define the tag of `registry`.
     fn tag_exists(&self, registry: &str, tag: &str) -> bool {
         let (ns, path) = tag.split_once(':').unwrap_or(("minecraft", tag));
-        self.tag_file(registry, ns, path).is_some_and(|f| f.is_file())
+        self.tag_file(registry, ns, path)
+            .is_some_and(|f| f.is_file())
             || self
                 .fns
                 .store
@@ -3960,7 +3969,9 @@ impl Game<'_> {
                 }
                 Text::translate("chat.type.announcement", &[name, message])
             }
-            "me" if self.lan.is_some() && self.command_source.is_some_and(|s| s.entity.is_none()) => {
+            "me" if self.lan.is_some()
+                && self.command_source.is_some_and(|s| s.entity.is_none()) =>
+            {
                 // EmoteCommands from a source that is no player (the console, a command block):
                 // every player gets it, an unsigned announcement like `say`'s, and the log keeps it.
                 let line = Text::translate("chat.type.emote", &[name.clone(), message.clone()]);

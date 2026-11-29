@@ -1,6 +1,166 @@
 use super::*;
+use horizon_core::provenance::{Actor, Cause, Held, Location};
+
+pub(in crate::game) struct PlayerObservation {
+    conn: u32,
+    before: Vec<Held>,
+    first_entity: u32,
+    pickup: Option<(u32, u128)>,
+    blocks: Vec<(i32, i32, i32)>,
+}
 
 impl Game<'_> {
+    pub(in crate::game) fn provenance_entity_uuid(&mut self, id: u32) -> u128 {
+        horizon_client::lan::playerdata::ints_uuid(self.uuid_for(id))
+    }
+
+    pub(in crate::game) fn provenance_player_before(
+        &mut self,
+        conn: u32,
+        pickup: Option<u32>,
+    ) -> Option<PlayerObservation> {
+        let max_stack = |stack: &ItemStack| stack.max_stack_size(world_items!(self));
+        let hub = &mut self.lan.as_mut()?.hub;
+        let index = hub.guests.connection_index(conn)?;
+        let mut before = hub.provenance_player_before(index, &max_stack)?;
+        let pickup = pickup.map(|id| (id, self.provenance_entity_uuid(id)));
+        if let Some((id, uuid)) = pickup
+            && let Some(stack) = self.dropped.iter_mut().find(|item| item.id == id)
+            && let Some(host) = self
+                .lan
+                .as_mut()
+                .and_then(|lan| lan.hub.provenance_host_mut())
+        {
+            let max_stack = |stack: &ItemStack| stack.max_stack_size(world_items!(self));
+            let mut view = host.snapshot(&max_stack);
+            view.stack(Location::Entity { uuid, slot: 0 }, &mut stack.stack);
+            before.extend(view.finish());
+        }
+        Some(PlayerObservation {
+            conn,
+            before,
+            first_entity: self.next_entity,
+            pickup,
+            blocks: Vec::new(),
+        })
+    }
+
+    pub(super) fn provenance_open_menu_before(
+        &mut self,
+        observation: &mut PlayerObservation,
+        window: i32,
+    ) {
+        use horizon_client::lan::{menu::SlotBacking, provenance::dimension_id};
+
+        let max = |stack: &ItemStack| stack.max_stack_size(world_items!(self));
+        let dim = dimension_id(self.dim.id());
+        let Some(host) = self.lan.as_mut() else {
+            return;
+        };
+        let (guests, observer) = host.hub.provenance_parts();
+        let Some(observer) = observer else { return };
+        let mut view = observer.snapshot(&max);
+        if let Some(guest) = guests
+            .connection_index(observation.conn)
+            .map(|i| &guests[i])
+            && let Some(menu) = guest.menu.as_ref().filter(|menu| menu.window == window)
+            && let Some(mut slots) = menu.slots.read(&self.world, guest)
+        {
+            for (index, slot) in slots.iter_mut().enumerate() {
+                if let Some(SlotBacking::Block((x, y, z), index)) =
+                    menu.slots.provenance_backing(&self.world, guest, index)
+                    && y != horizon_client::lan::menu::VEHICLE_KEY_Y
+                {
+                    view.slot(
+                        Location::Block {
+                            dim,
+                            pos: [x, y, z],
+                            slot: index as u16,
+                        },
+                        slot,
+                    );
+                    let pos = (x, y, z);
+                    if !observation.blocks.contains(&pos) {
+                        observation.blocks.push(pos);
+                    }
+                }
+            }
+        }
+        observation.before.extend(view.finish());
+    }
+
+    pub(in crate::game) fn provenance_player_after(
+        &mut self,
+        before: PlayerObservation,
+        cause: Cause,
+        actor: Option<Actor>,
+    ) {
+        let mut entities: Vec<_> = self
+            .dropped
+            .iter()
+            .filter(|item| item.age != 5999 && item.id > before.first_entity)
+            .map(|item| item.id)
+            .collect();
+        let mut locations: horizon_client::fast_hash::FxHashMap<_, _> = entities
+            .drain(..)
+            .map(|id| (id, self.provenance_entity_uuid(id)))
+            .collect();
+        locations.extend(before.pickup);
+        let entities = self
+            .dropped
+            .iter_mut()
+            .filter_map(|item| Some((*locations.get(&item.id)?, &mut item.stack)));
+        let max_stack = |stack: &ItemStack| stack.max_stack_size(world_items!(self));
+        let dim = horizon_client::lan::provenance::dimension_id(self.dim.id());
+        if let Some(host) = self.lan.as_mut()
+            && let Some(index) = host.hub.guests.connection_index(before.conn)
+        {
+            host.hub.provenance_player_after(
+                index,
+                &max_stack,
+                cause,
+                actor,
+                &before.before,
+                |view| {
+                    for (uuid, stack) in entities {
+                        view.stack(Location::Entity { uuid, slot: 0 }, stack);
+                    }
+                    for (x, y, z) in before.blocks {
+                        if let Some(block) = self.world.block_entities.get_mut(&(x, y, z)) {
+                            for (slot, stack) in block.slots_mut().iter_mut().enumerate() {
+                                view.slot(
+                                    Location::Block {
+                                        dim,
+                                        pos: [x, y, z],
+                                        slot: slot as u16,
+                                    },
+                                    stack,
+                                );
+                            }
+                        }
+                        if view.changed_ids() {
+                            self.world.modified.insert((x >> 4, z >> 4));
+                        }
+                    }
+                },
+            );
+        }
+    }
+
+    pub(in crate::game) fn provenance_player_action<R>(
+        &mut self,
+        conn: u32,
+        cause: Cause,
+        action: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let before = self.provenance_player_before(conn, None);
+        let result = action(self);
+        if let Some(before) = before {
+            self.provenance_player_after(before, cause, None);
+        }
+        result
+    }
+
     pub(super) fn guest_tick_death(&mut self, gi: usize) {
         let removed = self.lan.as_mut().and_then(|host| {
             host.hub.guests.update(gi, |guest| {
@@ -57,6 +217,15 @@ impl Game<'_> {
     }
 
     pub(in crate::game) fn drop_guest_items(&mut self, gi: usize, stacks: Vec<ItemStack>) {
+        self.drop_guest_items_reporting(gi, stacks, |_, _| {});
+    }
+
+    pub(super) fn drop_guest_items_reporting(
+        &mut self,
+        gi: usize,
+        stacks: Vec<ItemStack>,
+        mut spawned: impl FnMut(&mut Self, Option<u32>),
+    ) {
         let Some(host) = self.lan.as_ref() else {
             return;
         };
@@ -70,7 +239,8 @@ impl Game<'_> {
         let mut r = horizon_client::random_source::entity(); // the guest's Entity.random
         for stack in stacks {
             let v = horizon_client::entities::drop_motion(&mut r, yaw, pitch, false);
-            self.spawn_item(stack, eye, v, 40);
+            let id = self.spawn_item(stack, eye, v, 40);
+            spawned(self, id);
         }
     }
 

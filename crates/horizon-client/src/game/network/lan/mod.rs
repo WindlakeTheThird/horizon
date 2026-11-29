@@ -27,6 +27,7 @@ use horizon_client::{
         EffectInstance, ModifiedEffectParticles, ShownEffect, effect_particle,
         visible_effect_particles,
     },
+    items::ItemStack,
     lan::{
         self, Lan, NetConfig,
         chunks::ChunkEncoder,
@@ -1388,6 +1389,7 @@ impl Game<'_> {
         let Some(mut host) = self.lan.take() else {
             return;
         };
+        host.hub.drain_provenance_alerts();
         host.hub.disconnect_all();
         // Give the network threads a moment to flush the disconnect packets.
         std::thread::sleep(std::time::Duration::from_millis(100));
@@ -1465,6 +1467,15 @@ impl Game<'_> {
         // A proxy released this record to another server, which now owns saving it.
         if guest.placed && !guest.released {
             let _ = self.finish_player_autosaves(true);
+            use horizon_core::provenance::{Pass, Place};
+            let max_stack = |stack: &ItemStack| stack.max_stack_size(world_items!(self));
+            let census = self.lan.as_mut().and_then(|host| {
+                let tick = host.hub.ticks;
+                let provenance = host.hub.provenance_host_mut()?;
+                let mut view = provenance.hygiene_and_collect(&max_stack);
+                view.player(guest, true, false);
+                Some((tick, view.finish()))
+            });
             let saved = if self
                 .lan
                 .as_ref()
@@ -1473,9 +1484,20 @@ impl Game<'_> {
             {
                 playerdata::save_owner(guest, &mut self.level, &self.world_root)
             } else {
-                self.player_autosaves.save_after(guest, &self.world_root).1
+                self.player_autosaves
+                    .save_after_disk(guest, &self.world_root, census.is_some())
+                    .1
             };
             if let Some(host) = self.lan.as_mut() {
+                if let Some((tick, held)) = census
+                    && let Some(provenance) = host.hub.provenance_host_mut()
+                {
+                    let place = Place::Player(guest.uuid);
+                    if saved {
+                        provenance.census(tick, Pass::Save, place, &held);
+                    }
+                    provenance.census(tick, Pass::Unload, place, &held);
+                }
                 host.hub.record_player_logout_save(guest.uuid, saved);
             }
             let directory = playerdata::directory(&self.world_root);
@@ -3006,6 +3028,7 @@ impl Game<'_> {
     ) {
         // The player's stacks are built against this world's item prototypes.
         let prototypes = self.items().component_defaults.clone();
+        let max_stack = |stack: &ItemStack| stack.max_stack_size(world_items!(self));
         let Some(host) = self.lan.as_mut() else {
             return;
         };
@@ -3015,13 +3038,22 @@ impl Game<'_> {
         let in_place = host.hub.config.dimension.clone();
         let levels = host.hub.config.levels;
         let owner = host.owner.as_mut();
-        let Some((known, uuid, name)) = host.hub.update_guest(conn, |g| {
+        let tick = host.hub.ticks;
+        let (guests, provenance) = host.hub.provenance_parts();
+        let Some((known, uuid, name)) = guests.update_connection(conn, |g| {
             // PlayerList.loadPlayerData: the owner gets the world's player file,
             // everyone else their own.
             let known = match owner.filter(|o| o.uuid == g.uuid) {
                 Some(o) => playerdata::load_owner(g, &root, o.saved.take().as_deref(), &prototypes),
-                None => playerdata::load(g, &root, &prototypes),
+                None => playerdata::load_disk(g, &root, &prototypes, provenance.is_some()),
             };
+            if let Some(provenance) = provenance {
+                use horizon_core::provenance::{Pass, Place};
+                let mut view = provenance.hygiene_and_collect(&max_stack);
+                view.player(g, true, false);
+                let held = view.finish();
+                provenance.census(tick, Pass::Load, Place::Player(g.uuid), &held);
+            }
             // `PlayerList.placeNewPlayer`: a saved level the world no longer has is the Overworld.
             if !levels.has(&g.dimension) {
                 g.dimension = "minecraft:overworld".to_owned();
@@ -3165,7 +3197,16 @@ impl Game<'_> {
             .lan
             .as_ref()
             .and_then(|host| host.hub.guest(conn))
-            .map(|g| (g.uuid, g.name.clone(), super::Dim::from_id(&g.dimension), g.position, g.yaw, g.pitch))
+            .map(|g| {
+                (
+                    g.uuid,
+                    g.name.clone(),
+                    super::Dim::from_id(&g.dimension),
+                    g.position,
+                    g.yaw,
+                    g.pitch,
+                )
+            })
         else {
             return;
         };
@@ -4492,8 +4533,8 @@ mod tests {
         let owner = [1, 2, 3, 4];
         let expected = Value::OptUuid(Some(0x00000001000000020000000300000004));
         for kind in ["minecraft:parrot", "minecraft:cat", "minecraft:wolf"] {
-            let mut mob = mob_of(kind)
-                .unwrap_or_else(|| panic!("prepared mob data missing for {kind}"));
+            let mut mob =
+                mob_of(kind).unwrap_or_else(|| panic!("prepared mob data missing for {kind}"));
             mob.extra.tame = true;
             mob.extra.owner = Some(owner);
             let metadata = |mob: &Mob| {
@@ -6618,7 +6659,11 @@ mod spawn_location_hook_tests {
                 assert_eq!(g.yaw, 90.0);
                 assert_eq!(g.dimension, "minecraft:overworld");
                 let other = game.lan.as_ref().unwrap().hub.guest(12).unwrap();
-                assert_eq!(other.position, [3.0, 64.0, 5.0], "another guest is not moved");
+                assert_eq!(
+                    other.position,
+                    [3.0, 64.0, 5.0],
+                    "another guest is not moved"
+                );
             });
         });
     }

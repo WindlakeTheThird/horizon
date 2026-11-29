@@ -605,19 +605,7 @@ impl Hub {
                     ("color", Tag::String(JavaString::from("red"))),
                     ("extra", Tag::List(vec![text(&line, "gray")])),
                 ]);
-                let packet = horizon_protocol::packets::play::Clientbound::SystemChat(
-                    horizon_protocol::packets::play::SystemChat {
-                        content,
-                        overlay: false,
-                    },
-                );
-                for op in self
-                    .guests
-                    .iter()
-                    .filter(|o| o.placed && o.permission >= level)
-                {
-                    op.send(&packet);
-                }
+                self.send_operator_alert(content, |op| op.permission >= level);
             }
         }
         if ban {

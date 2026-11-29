@@ -42,6 +42,78 @@ pub(super) fn integrated_save_ready(stopped: bool, pending_mod_export: bool) -> 
 const SNAPSHOTS_PER_FRAME: usize = 16;
 const SNAPSHOT_BUDGET: Duration = Duration::from_millis(2);
 
+use horizon_core::provenance::{Held, Location, Pass, Place};
+type ChunkProvenance = Vec<(Place, Vec<Held>)>;
+
+impl Game<'_> {
+    pub(in crate::game) fn collect_chunk_provenance(
+        &mut self,
+        chunks: impl IntoIterator<Item = (i32, i32)>,
+    ) -> Option<ChunkProvenance> {
+        let host = self.lan.as_mut()?.hub.provenance_host_mut()?;
+        let dim = horizon_client::lan::provenance::dimension_id(self.dim.id());
+        let max_stack =
+            |stack: &horizon_client::items::ItemStack| stack.max_stack_size(world_items!(self));
+        let mut census = Vec::new();
+        for (cx, cz) in chunks {
+            let mut view = host.hygiene_and_collect(&max_stack);
+            let blocks = &mut self.world.block_entities;
+            let positions: Vec<_> = blocks.in_chunk((cx, cz)).copied().collect();
+            for (x, y, z) in positions {
+                let pos = (x, y, z);
+                if blocks
+                    .get(&pos)
+                    .is_none_or(|entity| entity.slots().is_empty())
+                {
+                    continue;
+                }
+                let asleep = blocks.is_asleep(&pos);
+                if let Some(entity) = blocks.get_mut(&pos) {
+                    for (slot, stack) in entity.slots_mut().iter_mut().enumerate() {
+                        view.slot(
+                            Location::Block {
+                                dim,
+                                pos: [x, y, z],
+                                slot: slot as u16,
+                            },
+                            stack,
+                        );
+                    }
+                }
+                if asleep {
+                    blocks.sleep(pos);
+                }
+            }
+            if view.changed_ids() {
+                self.world.modified.insert((cx, cz));
+            }
+            census.push((Place::Chunk { dim, cx, cz }, view.finish()));
+        }
+        Some(census)
+    }
+
+    pub(in crate::game) fn publish_provenance_census(
+        &self,
+        pass: Pass,
+        census: &[(Place, Vec<Held>)],
+    ) {
+        let Some(host) = self.lan.as_ref() else {
+            return;
+        };
+        let Some(sink) = host.hub.provenance() else {
+            return;
+        };
+        for (place, held) in census {
+            sink.census(&horizon_core::provenance::Census {
+                tick: host.hub.ticks,
+                pass,
+                place: *place,
+                held,
+            });
+        }
+    }
+}
+
 impl Game<'_> {
     /// Save the level's chunk tickets: `/forceload`'s in vanilla's `chunk_tickets.dat`, the
     /// mods' in Horizon's own `mod_chunk_tickets.dat`.
@@ -337,7 +409,8 @@ impl Game<'_> {
             _ => None,
         };
         let mut replacement = None;
-        if !renderer.suspended && mod_api::__private::listened(mod_api::HookId::ClosingSaveScreenDraw)
+        if !renderer.suspended
+            && mod_api::__private::listened(mod_api::HookId::ClosingSaveScreenDraw)
         {
             let operation = if !save.close {
                 ClosingSaveOperation::ExplicitSave
@@ -370,7 +443,10 @@ impl Game<'_> {
                 progress.unwrap_or(0.0),
             );
         }
-        self.renderer.as_mut().unwrap().render(&loading_frame(&hud))?;
+        self.renderer
+            .as_mut()
+            .unwrap()
+            .render(&loading_frame(&hud))?;
         Ok(())
     }
 
@@ -471,6 +547,7 @@ impl Game<'_> {
             }
         }
         let keys: Vec<_> = self.world.modified.iter().copied().collect();
+        let census = self.collect_chunk_provenance(keys.iter().copied());
         self.save.save_attachments(&self.world.attachments)?;
         for key in &keys {
             self.world.modified.remove(key);
@@ -485,8 +562,11 @@ impl Game<'_> {
         }
         self.save_entities(false)?;
         self.save_raids();
-        if durable {
+        if durable || census.is_some() {
             self.save.flush()?;
+        }
+        if let Some(census) = census {
+            self.publish_provenance_census(Pass::Save, &census);
         }
         if mod_api::__private::listened(mod_api::HookId::LevelSave) {
             self.native_level_save(self.dim.id());

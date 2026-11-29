@@ -238,6 +238,9 @@ pub trait Sink: Send + Sync {
     fn transaction(&self, t: &Transaction<'_>) -> Verdict;
     fn census(&self, c: &Census<'_>);
     fn alerts(&self, out: &mut Vec<Alert>);
+    fn alert_level(&self) -> u8 {
+        0
+    }
     fn flush(&self, why: Flush);
 }
 

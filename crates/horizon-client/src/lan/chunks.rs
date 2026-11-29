@@ -2488,6 +2488,48 @@ mod tests {
     }
 
     #[test]
+    fn provenance_chunk_packet_keeps_disk_ids_private() {
+        use crate::items::ItemStack;
+        use horizon_core::provenance::StackId;
+        let states = ["minecraft:air", "minecraft:chest", "minecraft:oak_shelf"]
+            .map(|name| (Arc::<str>::from(name), false));
+        let builtin = Builtin::parse(
+            r#"{"minecraft:block_entity_type":{"entries":{"minecraft:chest":{"protocol_id":1},"minecraft:shelf":{"protocol_id":2}}}}"#,
+        ).unwrap();
+        let mut encoder = ChunkEncoder::new(states, &builtin, &[], &[]);
+        let mut chunk = Chunk::empty(0, 0);
+        chunk.set(0, 64, 0, 1);
+        chunk.set(1, 64, 0, 2);
+        let untracked = ItemStack::new("minecraft:netherite_sword", 1);
+        let mut tracked = untracked.clone();
+        tracked.stack_id = StackId::new(5, 32);
+        let encode = |encoder: &mut ChunkEncoder, item: ItemStack| {
+            let chest = BlockEntity::Chest(vec![Some(item.clone())]);
+            let shelf = BlockEntity::Shelf(Box::new(crate::chunk::block_entity::Shelf {
+                items: [Some(item), None, None],
+                ..Default::default()
+            }));
+            let entities = HashMap::from([((0, 64, 0), chest), ((1, 64, 0), shelf)]);
+            let sent = encoder.encode(&chunk, &entities).chunk.block_entities;
+            assert!(
+                !sent.is_empty(),
+                "shelf stack must be transmitted by the chunk packet"
+            );
+            sent.into_iter()
+                .map(|entity| entity.tag)
+                .collect::<Vec<_>>()
+        };
+        let plain = encode(&mut encoder, untracked);
+        let tracked = encode(&mut encoder, tracked);
+        assert_eq!(tracked, plain);
+        assert!(
+            tracked
+                .iter()
+                .all(|tag| !format!("{tag:?}").contains("horizon:stack_id"))
+        );
+    }
+
+    #[test]
     fn uniform_and_mixed_biomes_keep_the_network_palette() {
         let names = ["minecraft:plains".to_owned(), "minecraft:desert".to_owned()];
         let encoder = ChunkEncoder::new(

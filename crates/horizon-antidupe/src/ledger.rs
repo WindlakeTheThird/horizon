@@ -365,14 +365,7 @@ impl Inner {
                             | Actor::Player { creative: true, .. }
                     )
                 );
-                let survival_copy = stack.max == 1
-                    && matches!(
-                        actor,
-                        Some(Actor::Player {
-                            creative: false,
-                            ..
-                        })
-                    );
+                let survival_copy = stack.max == 1 && !allowed;
                 if survival_copy {
                     self.alert(
                         tick,
@@ -380,7 +373,7 @@ impl Inner {
                         parent.raw(),
                         stack.item.clone(),
                         actor,
-                        format!("survival copy at {loc:?}"),
+                        format!("unstackable copy at {loc:?}"),
                     );
                 }
                 // The caller attaches the reserved child ID. A copy still carrying its parent's
@@ -468,6 +461,12 @@ impl Inner {
         let tick = context.tick;
         let actor = context.actor;
         let stale = context.loading
+            && matches!(stack.origin, Origin::Kept)
+            && self
+                .state
+                .active
+                .get(&id)
+                .is_none_or(|entry| entry.place != place || entry.missing_since_tick.is_some())
             && self
                 .state
                 .sealed_places
@@ -910,6 +909,10 @@ impl Sink for Ledger {
 
     fn alerts(&self, out: &mut Vec<Alert>) {
         out.append(&mut self.inner.lock().unwrap().alerts);
+    }
+
+    fn alert_level(&self) -> u8 {
+        self.config.alert_level
     }
 
     fn flush(&self, why: Flush) {

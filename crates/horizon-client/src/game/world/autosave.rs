@@ -90,7 +90,11 @@ impl Game<'_> {
         {
             // The vehicle tree goes into a player's file when they leave
             // (`take_parent_vehicle`); here it stays in the chunk saves.
-            host.hub.guests.update_all(|g| {
+            use horizon_core::provenance::{Pass, Place};
+            let tick = host.hub.ticks;
+            let max_stack = |stack: &ItemStack| stack.max_stack_size(world_items!(self));
+            let (guests, mut provenance) = host.hub.provenance_parts();
+            guests.update_all(|g| {
                 if g.placed {
                     // Read-only fixture input, correlated with the real save receipt.
                     // Keep this identical on the untouched/fixed selector builds.
@@ -103,7 +107,16 @@ impl Game<'_> {
                                 "progress":g.advancements.to_json(&self.adv.tree, horizon_world::DATA_VERSION)})
                         );
                     }
-                    self.player_autosaves.enqueue(g, &self.world_root);
+                    if let Some(provenance) = provenance.as_deref_mut() {
+                        let mut view = provenance.hygiene_and_collect(&max_stack);
+                        view.player(g, true, false);
+                        let held = view.finish();
+                        if self.player_autosaves.enqueue_disk(g, &self.world_root, true) {
+                            provenance.census(tick, Pass::Save, Place::Player(g.uuid), &held);
+                        }
+                    } else {
+                        self.player_autosaves.enqueue(g, &self.world_root);
+                    }
                 }
             });
         }
@@ -147,6 +160,9 @@ impl Game<'_> {
         self.save_game_metadata()?;
         let _ = self.finish_player_autosaves(wait);
         self.native_world_saved(wait);
+        if let Some(sink) = self.lan.as_ref().and_then(|host| host.hub.provenance()) {
+            sink.flush(horizon_core::provenance::Flush::Save);
+        }
         if dedicated {
             dedicated::events::record_server("saved", serde_json::json!({}));
         }

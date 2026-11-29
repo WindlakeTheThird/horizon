@@ -19,13 +19,13 @@ mod anger_tests;
 #[cfg(test)]
 #[path = "persist/completion_tests.rs"]
 mod completion_tests;
-#[path = "persist/passenger_graph.rs"]
-mod passenger_graph;
 #[path = "persist/hurt_by_refs.rs"]
 mod hurt_by_refs;
 #[cfg(test)]
 #[path = "persist/lookup_order_tests.rs"]
 mod lookup_order_tests;
+#[path = "persist/passenger_graph.rs"]
+mod passenger_graph;
 
 use super::{FallingBlock, Game};
 use horizon_client::{
@@ -1025,7 +1025,9 @@ impl Game<'_> {
         transferred: Option<super::entity_initialization::TransferredEntityState>,
     ) {
         self.next_entity += 1;
-        if let Some(mut a) = entity_nbt::armor_stand_from_nbt(&tag, self.next_entity) {
+        if let Some(mut a) = loaded_pass::decode_disk_entity(|| {
+            entity_nbt::armor_stand_from_nbt(&tag, self.next_entity)
+        }) {
             a.equipment
                 .iter_mut()
                 .flatten()
@@ -1110,7 +1112,9 @@ impl Game<'_> {
         transferred: Option<super::entity_initialization::TransferredEntityState>,
     ) {
         self.next_entity += 1;
-        if let Some(mut f) = entity_nbt::item_frame_from_nbt(&tag, self.next_entity) {
+        if let Some(mut f) = loaded_pass::decode_disk_entity(|| {
+            entity_nbt::item_frame_from_nbt(&tag, self.next_entity)
+        }) {
             let mut item = f.item.take();
             if let Some(stack) = item.as_mut() {
                 self.clean_stack(stack);
@@ -1718,6 +1722,9 @@ impl Game<'_> {
             c.remove(&"Team".into());
         }
         Self::normalize_loaded_tags(&mut tag);
+        if self.save.provenance_on() {
+            horizon_client::save::strip_provenance(&mut tag);
+        }
         self.persist.raw.insert(id, tag);
     }
     /// The UUID entity `id` was loaded with, and the attachments `tag` saved under it.
@@ -1777,6 +1784,150 @@ impl Game<'_> {
     pub(in crate::game) fn state_to_nbt(&self, state: BlockStateId) -> Tag {
         entity_nbt::state_to_nbt(self.pack.assets.registry, state)
     }
+    fn collect_entity_provenance(
+        &mut self,
+        keys: &HashSet<ChunkKey>,
+    ) -> Option<
+        Vec<(
+            horizon_core::provenance::Place,
+            Vec<horizon_core::provenance::Held>,
+        )>,
+    > {
+        use horizon_client::{items::ItemStack, lan::provenance::dimension_id};
+        use horizon_core::provenance::{Location, Place};
+
+        if !self.lan.as_ref()?.hub.provenance_on() {
+            return None;
+        }
+        let dim = dimension_id(self.dim.id());
+        let mut owners = HashMap::new();
+        let mut add = |id, at| {
+            let key = chunk_of(at);
+            if keys.contains(&key) {
+                owners.insert(id, key);
+            }
+        };
+        for item in &self.dropped {
+            if item.pickup_delay != 32767 || item.age != 5999 {
+                add(item.id, item.position);
+            }
+        }
+        for frame in &self.item_frames {
+            let (lo, hi) = frame.bounds();
+            add(
+                frame.id,
+                Vec3::new(
+                    (lo[0] + hi[0]) * 0.5,
+                    (lo[1] + hi[1]) * 0.5,
+                    (lo[2] + hi[2]) * 0.5,
+                ),
+            );
+        }
+        for stand in &self.armor_stands {
+            add(stand.id, stand.position);
+        }
+        for boat in &self.boats {
+            add(boat.id, boat.position);
+        }
+        for cart in &self.carts {
+            add(cart.id, cart.position);
+        }
+        for mob in &self.mobs {
+            if !mob.removed {
+                add(mob.id, mob.position);
+            }
+        }
+        let locations: HashMap<_, _> = owners
+            .into_iter()
+            .map(|(id, key)| (id, (key, self.provenance_entity_uuid(id))))
+            .collect();
+        let mut holders: HashMap<_, Vec<(Location, &mut ItemStack)>> = HashMap::new();
+        let mut add = |id, slot, stack| {
+            if let Some(&(key, uuid)) = locations.get(&id) {
+                holders
+                    .entry(key)
+                    .or_default()
+                    .push((Location::Entity { uuid, slot }, stack));
+            }
+        };
+        for item in self.dropped.iter_mut() {
+            add(item.id, 0, &mut item.stack);
+        }
+        for frame in self.item_frames.iter_mut() {
+            if let Some(item) = frame.item.as_mut() {
+                add(frame.id, 0, item);
+            }
+        }
+        for stand in self.armor_stands.iter_mut() {
+            for (slot, item) in stand.equipment.iter_mut().enumerate() {
+                if let Some(item) = item {
+                    add(stand.id, slot as u16, item);
+                }
+            }
+        }
+        let mut boats: HashMap<_, Vec<_>> = HashMap::new();
+        for (index, boat) in self.boats.iter().enumerate() {
+            if let Some(&(key, uuid)) = locations.get(&boat.id) {
+                boats.entry(key).or_default().push((index, uuid));
+            }
+        }
+        let mut carts: HashMap<_, Vec<_>> = HashMap::new();
+        for (index, cart) in self.carts.iter().enumerate() {
+            if let Some(&(key, uuid)) = locations.get(&cart.id) {
+                carts.entry(key).or_default().push((index, uuid));
+            }
+        }
+        for mob in self.mobs.iter_mut() {
+            let extra = &mut mob.extra;
+            for (slot, item) in extra.equipment.iter_mut().enumerate() {
+                if let Some(item) = item {
+                    add(mob.id, slot as u16, item);
+                }
+            }
+            for (slot, item) in extra.items.iter_mut().enumerate() {
+                if let Some(item) = item {
+                    add(mob.id, 256 + slot as u16, item);
+                }
+            }
+            for (slot, item) in extra.inventory.iter_mut().enumerate() {
+                add(mob.id, 512 + slot as u16, item);
+            }
+        }
+        let max =
+            |stack: &horizon_client::items::ItemStack| stack.max_stack_size(world_items!(self));
+        let host = self.lan.as_mut()?.hub.provenance_host_mut()?;
+        Some(
+            keys.iter()
+                .map(|&(cx, cz)| {
+                    let mut view = host.hygiene_and_collect(&max);
+                    for (at, stack) in holders.remove(&(cx, cz)).into_iter().flatten() {
+                        view.stack(at, stack);
+                    }
+                    let mut container = |uuid, items: &mut [Option<ItemStack>]| {
+                        for (slot, stack) in items.iter_mut().enumerate() {
+                            view.slot(
+                                Location::Entity {
+                                    uuid,
+                                    slot: slot as u16,
+                                },
+                                stack,
+                            );
+                        }
+                    };
+                    for (index, uuid) in boats.remove(&(cx, cz)).into_iter().flatten() {
+                        self.boats
+                            .update(index, |boat| container(uuid, &mut boat.items));
+                    }
+                    for (index, uuid) in carts.remove(&(cx, cz)).into_iter().flatten() {
+                        self.carts
+                            .update(index, |cart| container(uuid, &mut cart.items));
+                    }
+                    (Place::EntityChunk { dim, cx, cz }, view.finish())
+                })
+                .collect(),
+        )
+    }
+
     /// The entity NBT of every simulated entity in `keys`, plus the unknown
     /// entities kept for them. With `remove`, the entities leave the world
     /// (their chunks unload).
@@ -1785,6 +1936,34 @@ impl Game<'_> {
         keys: &HashSet<(i32, i32)>,
         remove: bool,
     ) -> Vec<((i32, i32), Vec<Tag>)> {
+        let active = self
+            .lan
+            .as_ref()
+            .is_some_and(|host| host.hub.provenance_on());
+        let out = horizon_client::lan::provenance::maybe_disk_codec(active, || {
+            self.encode_entity_chunks(keys, remove)
+        });
+        if remove {
+            // Remove the live trees after their disk snapshots are complete.
+            let tree_ids: Vec<u32> = out
+                .values()
+                .flatten()
+                .filter_map(entity_nbt::uuid)
+                .filter_map(|u| self.vehicle_by_uuid(u))
+                .filter(|id| Some(*id) != self.riding)
+                .flat_map(|id| self.passenger_tree(id))
+                .collect();
+            self.unload_removed_entities(keys);
+            self.discard_passenger_entities(&tree_ids);
+        }
+        out.into_iter().collect()
+    }
+
+    fn encode_entity_chunks(
+        &mut self,
+        keys: &HashSet<ChunkKey>,
+        remove: bool,
+    ) -> HashMap<ChunkKey, Vec<Tag>> {
         use horizon_client::join_seq::{JoinSeq, Joined};
         // Each root with its id and join number, ordered once all are in.
         let mut roots: HashMap<(i32, i32), Vec<(u32, JoinSeq, Tag)>> = HashMap::new();
@@ -2023,20 +2202,7 @@ impl Game<'_> {
                 }
             }
         }
-        if remove {
-            // The trees of the vehicles leaving, found before any of them is removed.
-            let tree_ids: Vec<u32> = out
-                .values()
-                .flatten()
-                .filter_map(entity_nbt::uuid)
-                .filter_map(|u| self.vehicle_by_uuid(u))
-                .filter(|id| Some(*id) != self.riding)
-                .flat_map(|id| self.passenger_tree(id))
-                .collect();
-            self.unload_removed_entities(keys);
-            self.discard_passenger_entities(&tree_ids);
-        }
-        out.into_iter().collect()
+        out
     }
     /// Write the entities of every resident chunk (an autosave or quit).
     /// Without `wait` (the autosave) they are written on the region writer
@@ -2045,13 +2211,18 @@ impl Game<'_> {
     pub(super) fn save_entities(&mut self, wait: bool) -> Result<()> {
         self.spawn_loaded_entities();
         let keys: HashSet<(i32, i32)> = self.world.chunks.keys().copied().collect();
+        let census = self.collect_entity_provenance(&keys);
         let chunks = self.entity_chunks(&keys, false);
         self.prune_entity_memory();
-        if wait {
-            self.save.save_entities(chunks)
+        if wait || census.is_some() {
+            self.save.save_entities(chunks)?;
         } else {
-            self.save.save_entities_later(chunks)
+            self.save.save_entities_later(chunks)?;
         }
+        if let Some(census) = census {
+            self.publish_provenance_census(horizon_core::provenance::Pass::Save, &census);
+        }
+        Ok(())
     }
     /// Complete a removed vehicle's scoreboard callback at logical removal,
     /// even when physical removal waits for the native-removal sweep.
@@ -2186,13 +2357,26 @@ impl Game<'_> {
         }
         self.spawn_loaded_entities();
         let keys: HashSet<(i32, i32)> = unloaded.iter().map(|c| (c.x, c.z)).collect();
+        let census = self.collect_entity_provenance(&keys);
         let chunks = self.entity_chunks(&keys, true);
         let counts: Vec<_> = chunks
             .iter()
             .map(|(key, entities)| (*key, entities.len()))
             .collect();
-        if let Err(e) = self.save.save_entities_later(chunks) {
+        let saved = if census.is_some() {
+            self.save.save_entities(chunks)
+        } else {
+            self.save.save_entities_later(chunks)
+        };
+        if let Err(e) = &saved {
             log::warn!("Horizon: failed to save entities: {e}");
+        }
+        if let Some(census) = census {
+            use horizon_core::provenance::Pass;
+            if saved.is_ok() {
+                self.publish_provenance_census(Pass::Save, &census);
+            }
+            self.publish_provenance_census(Pass::Unload, &census);
         }
         for (chunk, count) in counts {
             self.native_entities_unload(self.dim.id(), [chunk.0, chunk.1], count);

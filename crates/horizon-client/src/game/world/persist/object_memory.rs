@@ -1,5 +1,5 @@
 //! Object-owned passenger memory and typed transfer loading.
-use super::*;
+use super::{loaded_pass::decode_disk_entity, *};
 
 impl Game<'_> {
     pub(super) fn mob_at(&self, object: MobObject) -> &Mob {
@@ -84,7 +84,9 @@ impl Game<'_> {
         let fresh = horizon_client::save::insecure_uuid(&mut own);
         let bob = own.next_float() * std::f32::consts::PI * 2.0;
         own.next_float();
-        if let Some(mut e) = entity_nbt::item_entity_from_nbt(&tag, self.next_entity, bob) {
+        if let Some(mut e) =
+            decode_disk_entity(|| entity_nbt::item_entity_from_nbt(&tag, self.next_entity, bob))
+        {
             self.clean_stack(&mut e.stack);
             e.random = own;
             if let Some(state) = transferred {
@@ -431,10 +433,12 @@ impl Game<'_> {
             (b.on_ground, b.fall_distance) = entity_nbt::ground_from_nbt(&tag);
             if chest {
                 b = b.with_chest();
-                b.items = horizon_client::save::decode_items(
-                    tag.get("Items"),
-                    crate::game::boats::CHEST_SLOTS,
-                );
+                b.items = decode_disk_entity(|| {
+                    horizon_client::save::decode_items(
+                        tag.get("Items"),
+                        crate::game::boats::CHEST_SLOTS,
+                    )
+                });
                 b.items
                     .iter_mut()
                     .flatten()
@@ -477,7 +481,9 @@ impl Game<'_> {
         let mut tag = tag;
         let riders = passenger_graph::take_passengers(&mut tag);
         let id = self.next_entity + 1;
-        if let Some(mut c) = crate::game::minecarts::Minecart::from_nbt(&tag, id, kind) {
+        if let Some(mut c) =
+            decode_disk_entity(|| crate::game::minecarts::Minecart::from_nbt(&tag, id, kind))
+        {
             c.items
                 .iter_mut()
                 .flatten()
@@ -540,13 +546,15 @@ impl Game<'_> {
         // The mob's own random makes its UUID, kept unless the tag has one.
         let (own, fresh) = horizon_client::mobs::living_random();
         let uuid = Some(uuid.unwrap_or(fresh));
-        let mut m = entity_nbt::mob_from_nbt_with_random(
-            &tag,
-            self.res.mob_types(),
-            self.next_entity,
-            Some(self.pack.assets.registry),
-            own,
-        )?;
+        let mut m = decode_disk_entity(|| {
+            entity_nbt::mob_from_nbt_with_random(
+                &tag,
+                self.res.mob_types(),
+                self.next_entity,
+                Some(self.pack.assets.registry),
+                own,
+            )
+        })?;
         m.clean_saved_stacks(&tag, &self.items().component_defaults);
         self.resolve_loaded_profession(&mut m);
         if horizon_client::mobs::camel::is_camel(m.species()) {
@@ -679,7 +687,9 @@ impl Game<'_> {
             (VehicleTreeKind::Mob, self.mob_object_nbt(object))
         } else if self.boat_object(root).is_some() {
             let uuid = self.uuid_for(root);
-            let mut tag = self.boat_object(root)?.to_nbt(uuid, self.persist.raw.get(&root));
+            let mut tag = self
+                .boat_object(root)?
+                .to_nbt(uuid, self.persist.raw.get(&root));
             if let Some(index) = self.boats.iter().position(|boat| boat.id == root) {
                 self.write_boat_leash(&mut tag, index);
             }
@@ -687,7 +697,9 @@ impl Game<'_> {
             (VehicleTreeKind::Boat, tag)
         } else if self.cart_object(root).is_some() {
             let uuid = self.uuid_for(root);
-            let mut tag = self.cart_object(root)?.to_nbt(uuid, self.persist.raw.get(&root));
+            let mut tag = self
+                .cart_object(root)?
+                .to_nbt(uuid, self.persist.raw.get(&root));
             self.save_portal_cooldown(root, &mut tag);
             (VehicleTreeKind::Cart, tag)
         } else {

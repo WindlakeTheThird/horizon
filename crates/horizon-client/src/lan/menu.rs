@@ -168,7 +168,7 @@ impl Menu {
     }
 
     /// The container slot of a mod menu type's crafting result, and what it shows.
-    fn craft_result(&self) -> Option<(usize, Option<ItemStack>)> {
+    pub(super) fn craft_result(&self) -> Option<(usize, Option<ItemStack>)> {
         let c = self.mod_type?.crafting?;
         Some((c.result, self.craft.as_ref().and_then(|c| c.result.clone())))
     }
@@ -296,6 +296,37 @@ impl Slots {
             Slots::Ender => Some(SlotBacking::Ender(n)),
             Slots::Native => Some(SlotBacking::Native(n)),
         }
+    }
+
+    /// Persistent backing for provenance, excluding the preview crafting result.
+    pub fn provenance_backing(
+        self,
+        world: &World,
+        guest: &Guest,
+        slot: usize,
+    ) -> Option<SlotBacking> {
+        if guest
+            .menu
+            .as_ref()
+            .and_then(Menu::craft_result)
+            .is_some_and(|(result, _)| result == slot)
+        {
+            return None;
+        }
+        if let Some((range, links)) = self.links_of(guest)
+            && range.contains(&slot)
+        {
+            let mut within = slot - range.start;
+            for &pos in links {
+                let len = shown(world, pos).map_or(0, <[_]>::len);
+                if within < len {
+                    return Some(SlotBacking::Block(pos, within));
+                }
+                within -= len;
+            }
+            return None;
+        }
+        self.backing(world, slot)
     }
 
     /// The guest's open mod menu's linked slots and their containers, when
