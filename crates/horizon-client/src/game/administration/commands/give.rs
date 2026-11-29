@@ -32,7 +32,7 @@ impl Game<'_> {
 
     fn observe_acting_give<R>(&mut self, conn: u32, give: impl FnOnce(&mut Self) -> R) -> R {
         use horizon_client::lan::provenance::View;
-        use horizon_core::provenance::{Actor, Cause, Location, Transaction};
+        use horizon_core::provenance::{Actor, Cause, Location, MintSource, Transaction};
 
         let Some(host) = self.lan.as_mut() else {
             return give(self);
@@ -68,6 +68,7 @@ impl Game<'_> {
                 let after = after.finish();
                 observer.transaction(
                     &Transaction::new(tick, Actor::Command { by: Some(player) }, Cause::Command)
+                        .mint(MintSource::Command)
                         .before(&before)
                         .after(&after),
                 );

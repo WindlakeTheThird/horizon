@@ -357,6 +357,7 @@ pub(super) fn prepare_item_random(velocity: Option<[f64; 3]>) -> ItemRandom {
 /// An item entity to add: where, its motion (None: `new ItemEntity`'s own
 /// random motion) and its pickup delay.
 pub(super) struct Spawn {
+    mint_at: Option<[i32; 3]>,
     pub(super) random: Option<ItemRandom>,
     pub(super) stack: ItemStack,
     pub(super) pos: [f64; 3],
@@ -469,6 +470,7 @@ fn retell_runs(
             .into_iter()
             .enumerate()
             .map(|(i, stack)| Spawn {
+                mint_at: Some(used.pos),
                 random: run.get(i).and_then(|s| s.random),
                 stack,
                 pos: run.get(i).or(run.last()).map_or(top, |s| s.pos),
@@ -604,6 +606,7 @@ impl GameLevel<'_> {
         // off: the level random advances either way.
         if self.rules.block_drops {
             self.spill.spawns.push(Spawn {
+                mint_at: Some(pos),
                 random: None,
                 stack,
                 pos: at,
@@ -626,6 +629,7 @@ impl GameLevel<'_> {
     pub(super) fn pop_above(&mut self, pos: BlockPos, item: std::sync::Arc<str>) {
         let at = removal::jukebox_pop_position(&mut self.world.random, pos);
         self.spill.spawns.push(Spawn {
+            mint_at: None,
             random: None,
             stack: ItemStack::new(&item, 1),
             pos: at,
@@ -706,6 +710,7 @@ impl GameLevel<'_> {
                 kept.push(item.stack);
             } else {
                 self.spill.spawns.push(Spawn {
+                    mint_at: Some(at),
                     random: item.random_with_state(),
                     stack: item.stack,
                     pos: item.position,
@@ -1023,6 +1028,7 @@ impl GameLevel<'_> {
                         }
                         let at = removal::jukebox_pop_position(&mut self.world.random, pos);
                         self.spill.spawns.push(Spawn {
+                            mint_at: None,
                             random: None,
                             stack: record,
                             pos: at,
@@ -1048,6 +1054,7 @@ impl GameLevel<'_> {
                         && let Some(book) = l.book.clone()
                     {
                         self.spill.spawns.push(Spawn {
+                            mint_at: None,
                             random: None,
                             stack: book,
                             pos: removal::lectern_book_position(pos, step),
@@ -1143,17 +1150,32 @@ impl GameLevel<'_> {
             PreRemove::Contents { slots, .. } if &*name == "minecraft:decorated_pot" => {
                 // Containers.dropContents reads getTheItem, which unpacks the loot table.
                 let mut tag = tag;
+                let mint = self.provenance_mint;
+                let items = self.items;
                 super::decorated_pot::unpack_loot(
                     &mut tag,
                     self.loot.as_deref(),
                     &mut self.world.random,
                     self.rand_sequences,
                     self.seed,
+                    |stack| {
+                        if let Some(mint) = mint {
+                            mint.loot_stack(
+                                items,
+                                stack,
+                                horizon_core::provenance::Actor::Server,
+                                [pos.x, pos.y, pos.z],
+                                0,
+                            );
+                        }
+                    },
                 );
                 let mut items = vec![None; slots];
-                items[0] = tag
-                    .get("item")
-                    .and_then(horizon_client::save::item_from_nbt);
+                items[0] =
+                    horizon_client::lan::provenance::maybe_disk_codec(mint.is_some(), || {
+                        tag.get("item")
+                            .and_then(horizon_client::save::item_from_nbt)
+                    });
                 items
             }
             PreRemove::Contents { slots, .. } => {
@@ -1187,6 +1209,7 @@ impl GameLevel<'_> {
         for piece in removal::drop_item_stack(&mut self.world.random, pos, count) {
             let Some(stack) = &stack else { break };
             self.spill.spawns.push(Spawn {
+                mint_at: None,
                 random: None,
                 stack: ItemStack {
                     count: piece.count,
@@ -1325,14 +1348,32 @@ impl Game<'_> {
     /// Apply the shared block-drop event's item entities and experience unchanged.
     pub(super) fn spawn_block_drops(&mut self, pos: [i32; 3], dropped: BlockDrops) {
         for item in dropped.items {
-            self.add_item_drop(item);
+            self.add_item_drop(item, Some(pos));
         }
         if dropped.experience > 0 {
             self.spawn_orbs(pos.map(|v| f64::from(v) + 0.5), dropped.experience);
         }
     }
     /// Adds a drop's item entity, with the state a drop hook set.
-    pub(super) fn add_item_drop(&mut self, drop: BlockItemDrop) {
+    pub(super) fn add_item_drop(&mut self, mut drop: BlockItemDrop, origin: Option<[i32; 3]>) {
+        if self.provenance_on() {
+            let actor = self.block_drop_actor();
+            let pos = origin.unwrap_or_else(|| drop.position.map(|v| v.floor() as i32));
+            self.provenance_minted(
+                [&mut drop.stack],
+                horizon_core::provenance::MintSource::BlockBreak,
+                actor,
+                pos,
+            );
+        }
+        self.spawn_prepared_drop(drop);
+    }
+
+    fn block_drop_actor(&self) -> horizon_core::provenance::Actor {
+        self.provenance_player_actor(self.lan_break_pos.and(self.lan_acting_uuid))
+    }
+
+    pub(super) fn spawn_prepared_drop(&mut self, drop: BlockItemDrop) {
         let random = drop.random_with_state();
         let velocity = Some(drop.velocity);
         self.add_item_entity_prepared(
@@ -1393,7 +1434,16 @@ impl Game<'_> {
             }));
             (!held.is_empty()).then_some(held)
         });
-        for s in spill.spawns {
+        let actor = self.provenance_on().then(|| self.block_drop_actor());
+        for mut s in spill.spawns {
+            if let (Some(actor), Some(pos)) = (actor, s.mint_at) {
+                self.provenance_minted(
+                    [&mut s.stack],
+                    horizon_core::provenance::MintSource::BlockBreak,
+                    actor,
+                    pos,
+                );
+            }
             self.add_item_entity_prepared(s.stack, s.pos, s.motion, s.delay, s.random);
         }
         if let Some(before) = before {
@@ -1849,6 +1899,7 @@ mod tests {
     #[test]
     fn a_used_run_is_retold_in_place() {
         let spawn = |item: &str, x: f64| Spawn {
+            mint_at: None,
             random: None,
             stack: ItemStack::new(item, 1),
             pos: [x, 0.0, 0.0],

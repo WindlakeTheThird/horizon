@@ -515,9 +515,30 @@ impl Game<'_> {
                     // `Inventory.add` keeps what fits and throws nothing out. It is true
                     // only when all of it went in, or always for a player with infinite
                     // materials (creative).
-                    let added = self.for_player(t, |g| {
-                        g.add_stack_to_inventory(d.clone()).is_none() || g.creative
-                    });
+                    let added = if self.provenance_on() {
+                        let conn = match t {
+                            Target::Guest(conn) => Some(conn),
+                            Target::Player => self.lan_acting,
+                            _ => None,
+                        };
+                        self.observe_give(conn, |game| {
+                            game.for_player(t, |g| {
+                                let left = g.add_stack_to_inventory(d.clone());
+                                let count = d.count - left.as_ref().map_or(0, |stack| stack.count);
+                                if count > 0 {
+                                    let mut stack = d.clone();
+                                    let at = g.source_position().map(|v| v.floor() as i32);
+                                    let event = g.prepare_command_mint(&mut stack, at, Some(count));
+                                    g.report_command_mint(event);
+                                }
+                                left.is_none() || g.creative
+                            })
+                        })
+                    } else {
+                        self.for_player(t, |g| {
+                            g.add_stack_to_inventory(d.clone()).is_none() || g.creative
+                        })
+                    };
                     if added == Some(true) {
                         used.push(d.clone());
                     }
@@ -534,7 +555,14 @@ impl Game<'_> {
                     0.2,
                     r.next_double() * 0.2 - 0.1,
                 ];
-                self.spawn_item(d.clone(), at, v, 10);
+                let mut stack = d.clone();
+                let event = if self.provenance_on() {
+                    self.prepare_command_mint(&mut stack, at.map(|v| v.floor() as i32), None)
+                } else {
+                    None
+                };
+                self.spawn_item(stack, at, v, 10);
+                self.report_command_mint(event);
                 used.push(d.clone());
             }
         } else if literals.iter().any(|l| l == "insert") {
@@ -556,7 +584,11 @@ impl Game<'_> {
                     }
                     match self.slot_get(s) {
                         None => {
-                            self.slot_set(s, Some(left.clone()));
+                            if self.provenance_on() {
+                                self.slot_set_minted_by_command(s, Some(left.clone()), None);
+                            } else {
+                                self.slot_set(s, Some(left.clone()));
+                            }
                             placed = true;
                             left.count = 0;
                             break;
@@ -569,9 +601,16 @@ impl Game<'_> {
                             let max = self.items().get(&cur.item).map_or(64, |i| i.max_stack);
                             let take = left.count.min(max.saturating_sub(cur.count));
                             if take > 0 {
+                                let event = if self.provenance_on() {
+                                    self.prepare_command_mint(&mut cur, p, Some(take))
+                                } else {
+                                    None
+                                };
                                 cur.count += take;
                                 left.count -= take;
-                                self.slot_set(s, Some(cur));
+                                if self.slot_set(s, Some(cur)) {
+                                    self.report_command_mint(event);
+                                }
                                 placed = true;
                             }
                             if left.count == 0 {
@@ -632,7 +671,7 @@ impl Game<'_> {
                     let Some(slot) = slot else { continue };
                     let item = loot_replace_slot_item(&drops, i);
                     if self.slot_accepts(&slot, item.as_ref())
-                        && self.slot_set_by_command(&slot, item.clone())
+                        && self.slot_set_minted_by_command(&slot, item.clone(), None)
                     {
                         used.push(item.unwrap_or(ItemStack {
                             stack_id: horizon_core::provenance::StackId::NONE,

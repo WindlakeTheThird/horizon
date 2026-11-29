@@ -488,6 +488,7 @@ impl Game<'_> {
                         })
                     }),
                 recently_hit,
+                mint: None,
             };
             // LivingEntity.die: the death is heard, and a sculk catalyst
             // nearby takes the experience (before the loot is dropped), as it

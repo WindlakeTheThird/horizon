@@ -1585,6 +1585,9 @@ impl Game<'_> {
                 .get(ADMIN_FEEDBACK_PROPERTY)
                 .is_none_or(|v| v.trim() != "false");
         }
+        if self.provenance_on() {
+            self.refresh_provenance_commands();
+        }
         log(
             "INFO",
             &format!(
@@ -1753,8 +1756,9 @@ impl Game<'_> {
                     break;
                 }
             }
-            if let Some(host) = self.lan.as_ref() {
+            if let Some(host) = self.lan.as_mut() {
                 host.hub.drain_provenance_alerts();
+                host.hub.drain_provenance_reports(|line| log("INFO", line));
             }
             if state.report.as_ref().is_some_and(report::Recording::done) {
                 self.finish_perf_capture(&mut state, StopReason::Normal);

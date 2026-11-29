@@ -826,6 +826,9 @@ impl Game<'_> {
         if handled && let Some(mut observation) = observation {
             observation.closed = !took_result;
             observation.consumed_inputs = took_result;
+            if took_result {
+                observation.mint = horizon_core::provenance::MintSource::Craft;
+            }
             let Some(station) = self
                 .lan
                 .as_ref()

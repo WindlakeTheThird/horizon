@@ -2737,6 +2737,13 @@ impl Game<'_> {
         // What the tick sends a guest goes to its connection at the end.
         let holding = lan::Holding::start();
         self.register_native_commands();
+        if !self.is_dedicated_server()
+            && let Some(host) = self.lan.as_mut()
+        {
+            host.hub.drain_provenance_alerts();
+            host.hub
+                .drain_provenance_reports(|line| log::info!("{line}"));
+        }
         // The host's own commands' (and command blocks') players moving
         // to another level, and their broadcastToAdmins lines.
         if !self.level_teleports.is_empty() {

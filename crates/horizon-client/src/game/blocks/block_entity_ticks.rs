@@ -722,6 +722,14 @@ impl Game<'_> {
         }
         if let Some((Some(item), result)) = smelted {
             self.native_furnace_smelt([pos.0, pos.1, pos.2], &item, &result);
+            if let Some(mint) = super::provenance_mint::MintHost::new(self.lan.as_ref(), self.dim)
+                && let Some(BlockEntity::Furnace(furnace)) = self.world.block_entities.get_mut(&pos)
+                && let Some(stack) = &mut furnace.items[2]
+                && stack.item == result
+                && stack.count > before.3
+            {
+                mint.furnace_result(world_items!(self), stack, [pos.0, pos.1, pos.2], before.3);
+            }
         }
         for stack in drops {
             self.campfire_drop(pos, stack);

@@ -690,3 +690,169 @@ fn provenance_autosaved_death_drop_and_second_player_pickup_are_one_clean_identi
     let alerts = f.alerts();
     assert!(alerts.is_empty(), "{alerts:?}");
 }
+
+#[test]
+fn provenance_disabled_command_packet_is_byte_identical_and_enabled_tools_are_restricted() {
+    use super::*;
+    use horizon_protocol::packets::play::Clientbound;
+    let mut sync = SyncData::empty();
+    sync.commands = Some(crate::lan::commands::CommandTree {
+        root: serde_json::json!({"type":"root","children":{"help":{"type":"literal","executable":true}}}),
+    });
+    let (mut hub, _) = hub_with_sync(sync);
+    let tree = hub.sync.commands.as_ref().unwrap();
+    for level in 0..=4 {
+        let baseline = tree.packet_with_features(
+            level,
+            true,
+            &hub.sync.builtin,
+            &crate::lan::commands::with_session_tools(&hub.mod_commands.0),
+            &hub.sync.features,
+            &hub.rule_registry,
+        );
+        assert_eq!(
+            Clientbound::Commands(hub.commands_packet(level)).encode(),
+            Clientbound::Commands(baseline).encode(),
+        );
+        assert!(
+            !hub.commands_packet(level)
+                .nodes
+                .iter()
+                .any(|n| n.name == "antidupe")
+        );
+    }
+    let root = tempfile::tempdir().unwrap();
+    let horizon_core::provenance::Loaded::Active(sink) = horizon_antidupe::load_from_server_toml(
+        "[antidupe]\nenabled=true\nalert_level=3\nlog=''",
+        root.path(),
+    ) else {
+        panic!("expected active ledger")
+    };
+    hub.set_provenance(Some(sink));
+    assert!(
+        !hub.commands_packet(2)
+            .nodes
+            .iter()
+            .any(|n| n.name == "antidupe")
+    );
+    let packet = hub.commands_packet(3);
+    let tools = packet.nodes.iter().find(|n| n.name == "antidupe").unwrap();
+    let names: Vec<_> = tools
+        .children
+        .iter()
+        .map(|&child| packet.nodes[child as usize].name.as_str())
+        .collect();
+    assert_eq!(names, ["alerts", "status", "trace"]);
+}
+
+#[test]
+fn provenance_history_report_reaches_only_the_requesting_connection() {
+    use super::*;
+    use crate::lan::provenance::ProvenanceRequester;
+    use horizon_core::provenance::{Actor, Flush, Loaded, MintSource, Minted, Query};
+
+    let dir = tempfile::tempdir().unwrap();
+    let Loaded::Active(sink) =
+        horizon_antidupe::load_from_server_toml("[antidupe]\nenabled=true\nlog=''", dir.path())
+    else {
+        panic!("expected active ledger")
+    };
+    let id = StackId::from_raw(sink.reserve(1).start);
+    sink.minted(&Minted {
+        tick: 1,
+        id,
+        item: "minecraft:diamond_sword".into(),
+        count: 1,
+        source: MintSource::Command,
+        actor: Actor::Server,
+        at: Location::PlayerSlot { player: 1, slot: 0 },
+    });
+    sink.flush(Flush::Shutdown);
+    drop(sink);
+
+    let Loaded::Active(sink) =
+        horizon_antidupe::load_from_server_toml("[antidupe]\nenabled=true\nlog=''", dir.path())
+    else {
+        panic!("expected active ledger")
+    };
+    let (mut hub, requester) = hub_with_sync(SyncData::empty());
+    let other = add_broadcast_test_guest(&mut hub, 2);
+    for (index, uuid) in [1, 2].into_iter().enumerate() {
+        hub.ops.insert(uuid, 3);
+        hub.guests.update(index, |guest| guest.permission = 3);
+    }
+    hub.set_provenance(Some(sink));
+    let result = hub
+        .query_provenance(
+            ProvenanceRequester::Guest { conn: 1, uuid: 1 },
+            &Query::Trace(id),
+        )
+        .unwrap();
+    assert!(!result.done);
+    let started = std::time::Instant::now();
+    loop {
+        hub.drain_provenance_reports(|line| panic!("operator trace reached console: {line}"));
+        if let Ok(crate::lan::Out::Packet(bytes)) = requester.try_recv() {
+            let mut reader = horizon_protocol::buf::Reader::new(&bytes);
+            let packet_id = reader.varint().unwrap();
+            let play::Clientbound::SystemChat(chat) =
+                play::Clientbound::decode(packet_id, &bytes[reader.position()..]).unwrap()
+            else {
+                panic!("trace reached requester in wrong packet");
+            };
+            assert!(
+                crate::save::text(chat.content.get("text"))
+                    .is_some_and(|line| line.contains("history 0"))
+            );
+            break;
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "trace timed out"
+        );
+        std::thread::yield_now();
+    }
+    assert!(
+        other.try_recv().is_err(),
+        "trace reached a different operator"
+    );
+}
+
+#[test]
+fn provenance_velocity_rules_admit_untracked_rails_to_the_mint_sink() {
+    use crate::lan::provenance::ProvenanceHost;
+    use horizon_core::provenance::{Actor, Loaded, MintSource, Minted};
+
+    let dir = tempfile::tempdir().unwrap();
+    let Loaded::Active(sink) =
+        horizon_antidupe::load_from_server_toml("[antidupe]\nenabled=true\nlog=''", dir.path())
+    else {
+        panic!("expected active ledger")
+    };
+    let host = ProvenanceHost::new(sink);
+    for (item, allowed) in [
+        ("minecraft:rail", true),
+        ("minecraft:diamond", true),
+        ("minecraft:dirt", false),
+    ] {
+        let mut stack = ItemStack::new(item, 1);
+        let event = Minted {
+            tick: 1,
+            id: StackId::NONE,
+            item: stack.item.clone(),
+            count: 1,
+            source: MintSource::BlockBreak,
+            actor: Actor::Server,
+            at: Location::Block {
+                dim: 0,
+                pos: [0, 64, 0],
+                slot: u16::MAX,
+            },
+        };
+        assert_eq!(
+            host.prepare_mint(&mut stack, 64, event, true).is_some(),
+            allowed
+        );
+        assert!(!stack.stack_id.is_tracked(), "{item}");
+    }
+}

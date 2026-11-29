@@ -443,6 +443,7 @@ impl Game<'_> {
         if let Some(observation) = &mut observation {
             observation.closed = !transformed;
             if transformed {
+                observation.mint = horizon_core::provenance::MintSource::Craft;
                 observation.provenance_consumed_crafting_grid();
             }
         }
@@ -669,7 +670,11 @@ impl Game<'_> {
         }
         if let Some(observation) = &mut observation {
             observation.closed = !transformed;
+            if furnace && p.slot == 2 {
+                observation.mint = horizon_core::provenance::MintSource::Smelt;
+            }
             if transformed {
+                observation.mint = horizon_core::provenance::MintSource::Craft;
                 observation.provenance_consumed_block_inputs();
             }
         }
@@ -1234,6 +1239,9 @@ impl Game<'_> {
             if let Some(mut observation) = observation {
                 observation.closed = !transformed;
                 observation.consumed_inputs = transformed;
+                if transformed {
+                    observation.mint = horizon_core::provenance::MintSource::Craft;
+                }
                 let mut inputs: [_; 9] = std::array::from_fn(|n| menu.slot(n + 1).cloned());
                 self.provenance_menu_input_after(observation, p, &mut inputs);
                 for (n, stack) in inputs.into_iter().enumerate() {

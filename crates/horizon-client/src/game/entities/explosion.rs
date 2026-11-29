@@ -2043,7 +2043,7 @@ impl Game<'_> {
         for item in merged.into_iter().flatten().chain(edited) {
             // A fresh constructor random, as `spawn_item` draws, with the state a hook set.
             let random = None;
-            self.add_item_drop(super::spill::BlockItemDrop { random, ..item });
+            self.add_item_drop(super::spill::BlockItemDrop { random, ..item }, None);
         }
     }
 

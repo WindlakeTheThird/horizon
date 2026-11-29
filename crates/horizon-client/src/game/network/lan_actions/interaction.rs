@@ -1,5 +1,5 @@
 use super::*;
-use horizon_core::provenance::{Actor, Cause, Destroy, Held, Location, Transaction};
+use horizon_core::provenance::{Actor, Cause, Destroy, Held, Location, MintSource, Transaction};
 
 pub(in crate::game) struct Gone {
     player: u128,
@@ -19,6 +19,7 @@ pub(in crate::game) struct PlayerObservation {
     mount: Option<(u32, u128)>,
     pub(in crate::game) closed: bool,
     pub(in crate::game) consumed_inputs: bool,
+    pub(in crate::game) mint: MintSource,
 }
 
 impl PlayerObservation {
@@ -198,6 +199,7 @@ impl Game<'_> {
             mount: None,
             closed: false,
             consumed_inputs: false,
+            mint: MintSource::Unattributed,
         })
     }
 
@@ -382,6 +384,7 @@ impl Game<'_> {
                 } else {
                     &[]
                 },
+                before.mint,
                 |view| {
                     if let Some((id, uuid)) = before.mount
                         && let Some(mob) = self.mobs.iter_mut().find(|mob| mob.id == id)

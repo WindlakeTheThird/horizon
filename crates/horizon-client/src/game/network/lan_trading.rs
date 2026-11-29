@@ -486,6 +486,9 @@ impl Game<'_> {
         if handled && let Some(mut observation) = observation {
             observation.closed = !transformed;
             observation.consumed_inputs = transformed;
+            if transformed {
+                observation.mint = horizon_core::provenance::MintSource::Trade;
+            }
             let Some(gm) = self
                 .lan
                 .as_ref()

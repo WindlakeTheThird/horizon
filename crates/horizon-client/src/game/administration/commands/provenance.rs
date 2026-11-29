@@ -1,0 +1,387 @@
+use super::{Arg, Context, Game, R, Text, err};
+use horizon_client::{
+    command::{Dispatcher, args::ArgType},
+    lan::provenance::ProvenanceRequester,
+};
+use horizon_core::provenance::{Actor, Location, MintSource, Minted, Query, StackId};
+
+pub(in crate::game) fn register(tree: &mut Dispatcher, level: u8) {
+    // The dedicated hub attaches after resource loading builds the parser.
+    // Give this root the same definition at startup and on command reload.
+    if let Some(root) = tree.find("antidupe") {
+        if tree.nodes[root]
+            .children
+            .iter()
+            .any(|&child| tree.nodes[child].command == Some("antidupe.status"))
+        {
+            return;
+        }
+        tree.nodes[0].children.retain(|&child| child != root);
+    }
+    let root = tree.literal(0, "antidupe");
+    tree.requires(root, level.max(1));
+    let status = tree.literal(root, "status");
+    tree.executes(status, "antidupe.status");
+    let trace = tree.literal(root, "trace");
+    let id = tree.argument(trace, "id", ArgType::Word);
+    tree.executes(id, "antidupe.trace");
+    let alerts = tree.literal(root, "alerts");
+    tree.executes(alerts, "antidupe.alerts");
+    let limit = tree.argument(
+        alerts,
+        "limit",
+        ArgType::Integer {
+            min: 1,
+            max: i32::MAX,
+        },
+    );
+    tree.executes(limit, "antidupe.alerts");
+}
+
+fn clear_copied_ids(stack: &mut horizon_client::items::ItemStack) {
+    stack.stack_id = StackId::NONE;
+    if let Some(data) = stack.extra.as_deref_mut() {
+        for (_, child) in &mut data.container {
+            clear_copied_ids(child);
+        }
+        for child in &mut data.bundle_contents {
+            clear_copied_ids(child);
+        }
+    }
+}
+
+impl Game<'_> {
+    pub(in crate::game) fn refresh_provenance_commands(&mut self) {
+        let features = self.level.enabled_features.clone();
+        self.build_native_commands(&features);
+        self.register_native_commands();
+    }
+
+    pub(super) fn prepare_command_mint(
+        &self,
+        stack: &mut horizon_client::items::ItemStack,
+        at: [i32; 3],
+        count: Option<u32>,
+    ) -> Option<Minted> {
+        let mint = crate::game::provenance_mint::MintHost::new(self.lan.as_ref(), self.dim)?;
+        if count.is_none() {
+            clear_copied_ids(stack);
+        }
+        let actor = Actor::Command {
+            by: self.lan_acting_uuid,
+        };
+        mint.prepare(
+            world_items!(self),
+            stack,
+            MintSource::Command,
+            actor,
+            Location::Block {
+                dim: horizon_client::lan::provenance::dimension_id(self.dim.id()),
+                pos: at,
+                slot: u16::MAX,
+            },
+            count,
+        )
+    }
+
+    pub(super) fn report_command_mint(&self, minted: Option<Minted>) {
+        if let Some(minted) = minted
+            && let Some(sink) = self.lan.as_ref().and_then(|host| host.hub.provenance())
+        {
+            sink.minted(&minted);
+        }
+    }
+
+    pub(super) fn cmd_provenance(&mut self, id: &str, ctx: &Context) -> R<i32> {
+        let unavailable = || err("command.unknown.command", &[]);
+        let host = self.lan.as_mut().ok_or_else(unavailable)?;
+        let level = host
+            .hub
+            .provenance()
+            .ok_or_else(unavailable)?
+            .alert_level()
+            .max(1);
+        if self.ui.registries.permission < level {
+            return Err(unavailable());
+        }
+        if self.command_source.is_some_and(|source| source.silent) {
+            return Ok(0);
+        }
+        let requester = if let Some(conn) = self.lan_acting {
+            let guest = host
+                .hub
+                .guest(conn)
+                .filter(|g| host.hub.ops.contains_key(&g.uuid))
+                .ok_or_else(unavailable)?;
+            ProvenanceRequester::Guest {
+                conn,
+                uuid: guest.uuid,
+            }
+        } else if !self.rcon_source
+            && self.command_source.is_some_and(|source| {
+                !source.origin_player && source.block.is_none() && source.cart.is_none()
+            })
+        {
+            ProvenanceRequester::Console
+        } else {
+            return Err(unavailable());
+        };
+        let query = match id {
+            "antidupe.status" => Query::Status,
+            "antidupe.trace" => {
+                let Some(Arg::Str(id)) = ctx.get("id") else {
+                    return Err(unavailable());
+                };
+                let parsed =
+                    if let Some(hex) = id.strip_prefix("0x").or_else(|| id.strip_prefix("0X")) {
+                        u64::from_str_radix(hex, 16)
+                    } else {
+                        id.parse()
+                    };
+                let id = parsed.map_err(|_| err("parsing.int.invalid", &[id]))?;
+                Query::Trace(StackId::from_raw(id))
+            }
+            "antidupe.alerts" => Query::Alerts {
+                limit: match ctx.get("limit") {
+                    Some(Arg::Int(n)) => *n as usize,
+                    _ => 20,
+                },
+            },
+            _ => return Err(unavailable()),
+        };
+        let report = host
+            .hub
+            .query_provenance(requester, &query)
+            .ok_or_else(unavailable)?;
+        for line in report.lines {
+            self.system_message(Text::literal(line));
+        }
+        Ok(1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::game::{lan_actions::GuestCommand, native_guest_turn_tests::with_guests};
+    use horizon_client::{
+        chunk::Chunk,
+        containers::{BlockEntity, Furnace, FurnaceKind},
+        items::ItemStack,
+    };
+    use horizon_core::provenance::{Flush, Loaded, Sink};
+    use horizon_protocol::packets::play::ContainerClick;
+    use std::sync::Arc;
+
+    fn assert_source(sink: &dyn Sink, stack: &ItemStack, source: MintSource) {
+        assert!(stack.stack_id.is_tracked(), "{stack:?}");
+        let report = sink.query(0, &Query::Trace(stack.stack_id));
+        assert!(
+            report.lines[0].contains(&format!("{source:?}")),
+            "{report:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn provenance_forensic_commands_and_gameplay_mints() {
+        with_guests(|game| {
+            game.build_registries();
+            game.set_allow_commands(true);
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+            game.block_ticks
+                .add_empty_chunk(horizon_core::position::BlockPos::new(0, 0, 0).chunk())
+                .unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let submit = |game: &mut Game<'_>, conn, permission, command: &str| {
+                game.run_guest_command_told(GuestCommand {
+                    conn,
+                    permission,
+                    command: command.into(),
+                    integrated: true,
+                    quiet: false,
+                })
+                .unwrap()
+            };
+            assert!(game.ui.dispatcher.0.find("antidupe").is_none());
+            assert!(!game.as_console_in_overworld(|g| g.run_command("antidupe status")));
+
+            let Loaded::Active(sink) = horizon_antidupe::load_from_server_toml(
+                "[antidupe]\nenabled=true\ntrack='all'\nlog=''",
+                dir.path(),
+            ) else {
+                panic!("expected active ledger")
+            };
+            let host = game.lan.as_mut().unwrap();
+            host.hub.set_provenance(Some(sink.clone()));
+            host.hub.ops.insert(12, 3);
+            host.hub
+                .update_guest(12, |guest| guest.permission = 3)
+                .unwrap();
+            game.refresh_provenance_commands();
+            for command in [
+                "antidupe status",
+                "antidupe trace 0xabc",
+                "antidupe trace 18446744073709551615",
+                "antidupe alerts",
+                "antidupe alerts 42",
+            ] {
+                assert!(
+                    game.as_console_in_overworld(|g| g.run_command(command)),
+                    "{command}"
+                );
+                let (ok, _) = submit(game, 12, 3, command);
+                assert!(ok, "{command}");
+                assert!(!submit(game, 13, 0, command).0, "{command}");
+                // Even a caller that bypasses the parsed permission filter is
+                // refused without an operator identity.
+                assert!(!submit(game, 13, 3, command).0, "{command}");
+            }
+            assert!(!submit(game, 12, 3, "antidupe trace 18446744073709551616").0);
+            assert!(
+                submit(game, 12, 3, "antidupe status")
+                    .1
+                    .iter()
+                    .any(|text| text.plain().contains("unsighted minted="))
+            );
+
+            assert!(game.run_command("setblock 4 63 5 stone"));
+            assert!(game.run_command("setblock 4 64 5 rail"));
+            assert!(
+                game.as_guest(12, |g| g.player_break_block([4, 64, 5]).unwrap())
+                    .unwrap()
+            );
+            let rail = game
+                .dropped
+                .iter()
+                .find(|drop| drop.stack.item.as_ref() == "minecraft:rail")
+                .unwrap();
+            assert_source(sink.as_ref(), &rail.stack, MintSource::BlockBreak);
+            let report = sink.query(0, &Query::Trace(rail.stack.stack_id));
+            assert!(report.lines[0].contains("uuid: 12"), "{report:?}");
+
+            let loot_table = "test:antidupe_chest";
+            let files = [
+                (format!("loot_table/{loot_table}"), vec![br#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:emerald"}]}]}"#.to_vec()]),
+                ("loot_table/minecraft:gameplay/fishing".into(), vec![br#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:salmon"}]}]}"#.to_vec()]),
+            ];
+            let loot = horizon_world::loot::LootData::load(
+                &game.options.resources,
+                &horizon_world::loot::PackOverlay {
+                    files: &files,
+                    ..horizon_world::loot::PackOverlay::NONE
+                },
+                game.res.item_defaults(),
+            )
+            .unwrap();
+            game.server_loot.set(Some(Arc::new(loot)));
+            assert!(game.run_command(
+                r#"setblock 6 64 5 chest{LootTable:"test:antidupe_chest",LootTableSeed:29L}"#
+            ));
+            let pos = (6, 64, 5);
+            game.unpack_loot(crate::game::container_loot::LootTarget::Block(pos), None);
+            let chest = game.world.block_entities.get(&pos).unwrap();
+            let emerald = chest
+                .slots()
+                .iter()
+                .flatten()
+                .find(|stack| stack.item.as_ref() == "minecraft:emerald")
+                .unwrap();
+            assert_source(sink.as_ref(), emerald, MintSource::LootChest);
+
+            assert!(game.run_command("summon minecraft:sheep 9 64 5"));
+            assert!(game.run_command("kill @e[type=minecraft:sheep]"));
+            let meat = game
+                .dropped
+                .iter()
+                .find(|drop| drop.stack.item.as_ref() == "minecraft:mutton")
+                .unwrap();
+            assert_source(sink.as_ref(), &meat.stack, MintSource::MobDrop);
+
+            game.as_guest(12, |g| {
+                g.inventory[0] = Some(ItemStack::new("minecraft:fishing_rod", 1));
+                g.selected = 0;
+                g.fishing_fallback_reference();
+            })
+            .unwrap();
+            let salmon = game
+                .dropped
+                .iter()
+                .find(|drop| drop.stack.item.as_ref() == "minecraft:salmon")
+                .unwrap();
+            assert_source(sink.as_ref(), &salmon.stack, MintSource::Fishing);
+
+            let furn_pos = (8, 64, 8);
+            assert!(game.run_command("setblock 8 64 8 furnace"));
+            game.world.block_entities.insert(
+                furn_pos,
+                BlockEntity::Furnace(Furnace {
+                    kind: FurnaceKind::Furnace,
+                    items: [
+                        Some(ItemStack::new("minecraft:raw_iron", 1)),
+                        Some(ItemStack::new("minecraft:coal", 1)),
+                        None,
+                    ],
+                    lit_remaining: 5,
+                    lit_total: 200,
+                    cooking_timer: 199,
+                    cooking_total: 200,
+                    speed: 1.0,
+                    recipes_used: Default::default(),
+                }),
+            );
+            game.tick_furnace(furn_pos).unwrap();
+            let BlockEntity::Furnace(furnace) = &game.world.block_entities[&furn_pos] else {
+                panic!("furnace")
+            };
+            assert_source(
+                sink.as_ref(),
+                furnace.items[2].as_ref().unwrap(),
+                MintSource::Smelt,
+            );
+
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .update_guest(12, |g| {
+                    g.craft_grid[0] = Some(ItemStack::new("minecraft:oak_log", 1));
+                })
+                .unwrap();
+            let click = ContainerClick {
+                container: 0,
+                state: 0,
+                slot: 0,
+                button: 0,
+                input: 0,
+                changed: Vec::new(),
+                carried: None,
+            };
+            assert!(game.lan_inventory_click(12, &click));
+            let crafted = game
+                .lan
+                .as_ref()
+                .unwrap()
+                .hub
+                .guest(12)
+                .unwrap()
+                .carried
+                .as_ref()
+                .unwrap();
+            assert_eq!(crafted.item.as_ref(), "minecraft:oak_planks");
+            assert_source(sink.as_ref(), crafted, MintSource::Craft);
+
+            assert!(game.run_command(r#"loot spawn 4 64 5 loot {pools:[{rolls:1,entries:[{type:"minecraft:item",name:"minecraft:diamond"}]}]}"#));
+            let drop = game
+                .dropped
+                .iter()
+                .find(|drop| drop.stack.item.as_ref() == "minecraft:diamond")
+                .unwrap();
+            assert_source(sink.as_ref(), &drop.stack, MintSource::Command);
+            sink.flush(Flush::Save);
+            assert!(dir.path().join("horizon-antidupe/wal.log").is_file());
+        });
+    }
+}

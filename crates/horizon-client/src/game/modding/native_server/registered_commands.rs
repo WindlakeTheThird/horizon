@@ -74,12 +74,15 @@ impl Game<'_> {
         }
         let mut usages = Vec::new();
         self.native_register_commands(&mut usages);
-        let vanilla = horizon_client::command::vanilla::session_dispatcher(
+        let mut vanilla = horizon_client::command::vanilla::session_dispatcher(
             &self.level.rule_registry,
             features,
         );
         let arguments = command_arguments();
         let hub = self.lan.as_ref().map(|host| &host.hub);
+        if let Some(sink) = hub.and_then(|hub| hub.provenance()) {
+            crate::game::commands::provenance::register(&mut vanilla, sink.alert_level());
+        }
         let (tree, levels, problems) = command_tree(
             &usages,
             |name| hub.is_some_and(|hub| hub.vanilla_command(name)) || vanilla.find(name).is_some(),
@@ -145,10 +148,24 @@ impl Game<'_> {
 
     /// Restore mod nodes after vanilla rebuilds the session's command tree.
     pub(in crate::game) fn restore_native_commands(&mut self) {
+        if let Some(sink) = self.lan.as_ref().and_then(|host| host.hub.provenance()) {
+            crate::game::commands::provenance::register(
+                Arc::make_mut(&mut self.ui.dispatcher.0),
+                sink.alert_level(),
+            );
+        }
         if let Some(commands) = &self.native_commands.registered {
+            let mut extra = None;
+            if self.provenance_on() && commands.tree["children"].get("antidupe").is_some() {
+                let mut filtered = commands.tree.clone();
+                if let Some(children) = filtered["children"].as_object_mut() {
+                    children.remove("antidupe");
+                }
+                extra = Some(filtered);
+            }
             register_dispatcher(
                 Arc::make_mut(&mut self.ui.dispatcher.0),
-                &commands.tree,
+                extra.as_ref().unwrap_or(&commands.tree),
                 "native_mod_command",
                 &commands.arguments,
             );

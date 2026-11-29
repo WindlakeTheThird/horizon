@@ -27,6 +27,7 @@ pub(super) fn unpack_loot(
     random: &mut LegacyRandom,
     sequences: &mut RandomSequences,
     world_seed: i64,
+    mint: impl FnOnce(&mut ItemStack),
 ) {
     let Tag::Compound(map) = tag else {
         return;
@@ -52,8 +53,13 @@ pub(super) fn unpack_loot(
         loot.fill_with(&table, random, 1, None)
     };
     if let Some(stack) = slots.into_iter().next().flatten() {
-        let item = horizon_client::structure_blocks::loot_item_with_components(&stack);
-        map.insert("item".into(), save::item_to_nbt(&item));
+        let mut item = horizon_client::structure_blocks::loot_item_with_components(&stack);
+        mint(&mut item);
+        let saved =
+            horizon_client::lan::provenance::maybe_disk_codec(item.stack_id.is_tracked(), || {
+                save::item_to_nbt(&item)
+            });
+        map.insert("item".into(), saved);
     }
 }
 
@@ -114,12 +120,25 @@ impl Game<'_> {
             ])
         });
         let loot = self.server_loot.get();
+        let mint = super::provenance_mint::MintHost::new(self.lan.as_ref(), self.dim);
+        let items = world_items!(self);
         unpack_loot(
             &mut tag,
             loot.as_deref(),
             &mut self.world.random,
             &mut self.rand_sequences,
             self.level.seed,
+            |stack| {
+                if let Some(mint) = mint {
+                    mint.loot_stack(
+                        items,
+                        stack,
+                        horizon_core::provenance::Actor::Server,
+                        pos,
+                        0,
+                    );
+                }
+            },
         );
         Some(tag)
     }
@@ -154,7 +173,10 @@ impl Game<'_> {
         let Some(mut tag) = self.pot_tag(pos) else {
             return Some(Answer::Pass);
         };
-        let mut pot_item = super::machines::pot_item(&tag, self.items());
+        let provenance = self.provenance_on();
+        let mut pot_item = horizon_client::lan::provenance::maybe_disk_codec(provenance, || {
+            super::machines::pot_item(&tag, self.items())
+        });
         let insertable = held.filter(|stack| match &pot_item {
             None => true,
             Some(p) => p.same_item_same_components(stack) && p.count < self.max_stack(p),
@@ -181,7 +203,12 @@ impl Game<'_> {
         };
         let pitch_bend = inserted.count as f32 / self.max_stack(inserted) as f32;
         if let (Tag::Compound(map), Some(item)) = (&mut tag, &pot_item) {
-            map.insert("item".into(), save::item_to_nbt(item));
+            map.insert(
+                "item".into(),
+                horizon_client::lan::provenance::maybe_disk_codec(provenance, || {
+                    save::item_to_nbt(item)
+                }),
+            );
         }
         spill::put_saved_entity(&mut self.world, pos, tag);
         // The sherds and item go to the guests (BlockEntityData).

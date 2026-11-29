@@ -173,6 +173,16 @@ impl Game<'_> {
         let remainders = self
             .recipes()
             .remainders(&recipe, &grid, 3, &|s| self.crafting_remainder(s));
+        if self.provenance_on() {
+            let count = result.count;
+            self.provenance_minted_count_by(
+                &mut result,
+                count,
+                horizon_core::provenance::MintSource::Craft,
+                horizon_core::provenance::Actor::Server,
+                [key.0, key.1, key.2],
+            );
+        }
         self.crafter_eject(key, facing, result, &recipe);
         for rest in remainders.into_iter().flatten() {
             self.crafter_eject(key, facing, rest, &recipe);

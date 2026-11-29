@@ -2,8 +2,8 @@
 use super::{guest::Guest, hub::Hub};
 use crate::{fast_hash::FxHashSet, items::ItemStack};
 use horizon_core::provenance::{
-    Actor, Cause, Census, Flush, Held, Location, Origin, Pass, Place, Policy, Sink, StackId,
-    Transaction,
+    Actor, Cause, Census, Flush, Held, Location, MintSource, Minted, Origin, Pass, Place, Policy,
+    Query, Report, Sink, StackId, Transaction,
 };
 use std::sync::Arc;
 
@@ -18,32 +18,75 @@ pub fn maybe_disk_codec<R>(active: bool, f: impl FnOnce() -> R) -> R {
 pub struct ProvenanceHost {
     sink: Arc<dyn Sink>,
     policy: Policy,
-    next_id: u64,
-    end_id: u64,
+    ids: std::sync::Mutex<(u64, u64)>,
+    minted_items: FxHashSet<Arc<str>>,
+    next_ticket: u64,
+    pending_reports: std::collections::HashMap<u64, ProvenanceRequester>,
 }
 
 impl ProvenanceHost {
     pub fn new(sink: Arc<dyn Sink>) -> Self {
+        let policy = sink.policy();
+        let minted_items = policy
+            .mint_items
+            .iter()
+            .chain(&*policy.watched)
+            .chain(&*policy.tracked)
+            .cloned()
+            .collect();
         Self {
-            policy: sink.policy(),
+            policy,
             sink,
-            next_id: 0,
-            end_id: 0,
+            ids: std::sync::Mutex::new((0, 0)),
+            minted_items,
+            next_ticket: 0,
+            pending_reports: Default::default(),
         }
     }
 
-    fn mint(&mut self) -> StackId {
-        if self.next_id == self.end_id {
+    fn mint(&self) -> StackId {
+        let mut ids = self.ids.lock().unwrap();
+        if ids.0 == ids.1 {
             let range = self.sink.reserve(256);
-            self.next_id = range.start;
-            self.end_id = range.end;
             if range.is_empty() {
                 return StackId::NONE;
             }
+            *ids = (range.start, range.end);
         }
-        let id = self.next_id;
-        self.next_id += 1;
+        let id = ids.0;
+        ids.0 += 1;
         StackId::from_raw(id)
+    }
+
+    pub fn prepare_mint(
+        &self,
+        stack: &mut ItemStack,
+        max: u32,
+        mut event: Minted,
+        stamp: bool,
+    ) -> Option<Minted> {
+        if event.count == 0 || stack.item.as_ref() == "minecraft:air" {
+            return None;
+        }
+        let tracked =
+            self.policy.track_stackables || max == 1 || self.policy.tracked.contains(&stack.item);
+        if !tracked && !self.minted_items.contains(&stack.item) {
+            return None;
+        }
+        if stamp {
+            if stack.stack_id.is_tracked() {
+                return None;
+            }
+            if tracked {
+                stack.stack_id = self.mint();
+            }
+            event.id = stack.stack_id;
+        }
+        Some(event)
+    }
+
+    pub fn report_mint(&self, event: &Minted) {
+        self.sink.minted(event);
     }
 
     pub fn snapshot<'a>(&self, max_stack: &'a dyn Fn(&ItemStack) -> u32) -> View<'a> {
@@ -84,6 +127,12 @@ impl Drop for ProvenanceHost {
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum ProvenanceRequester {
+    Console,
+    Guest { conn: u32, uuid: u128 },
+}
+
 impl Hub {
     pub fn set_provenance(&mut self, sink: Option<Arc<dyn Sink>>) {
         self.provenance = sink.map(|sink| Box::new(ProvenanceHost::new(sink)));
@@ -112,6 +161,64 @@ impl Hub {
         Option<&mut ProvenanceHost>,
     ) {
         (&mut self.guests, self.provenance.as_deref_mut())
+    }
+
+    pub fn query_provenance(
+        &mut self,
+        requester: ProvenanceRequester,
+        query: &Query,
+    ) -> Option<Report> {
+        let host = self.provenance.as_mut()?;
+        host.next_ticket = host.next_ticket.wrapping_add(1);
+        let ticket = host.next_ticket;
+        let report = host.sink.query(ticket, query);
+        if !report.done {
+            host.pending_reports.insert(ticket, requester);
+        }
+        Some(report)
+    }
+
+    pub fn drain_provenance_reports(&mut self, mut console: impl FnMut(&str)) {
+        let Some(host) = self.provenance.as_mut() else {
+            return;
+        };
+        if host.pending_reports.is_empty() {
+            return;
+        }
+        let mut reports = Vec::new();
+        host.sink.reports(&mut reports);
+        let permission = host.sink.alert_level().max(1);
+        let pending = &mut host.pending_reports;
+        for (ticket, report) in reports {
+            let requester = if report.done {
+                pending.remove(&ticket)
+            } else {
+                pending.get(&ticket).copied()
+            };
+            match requester {
+                Some(ProvenanceRequester::Console) => {
+                    for line in &report.lines {
+                        console(line);
+                    }
+                }
+                Some(ProvenanceRequester::Guest { conn, uuid }) => {
+                    use horizon_protocol::packets::play::{Clientbound, SystemChat};
+                    if let Some(guest) = self.guests.iter().find(|g| {
+                        g.conn == conn && g.placed && g.uuid == uuid && g.permission >= permission
+                    }) && self.ops.contains_key(&uuid)
+                    {
+                        for line in report.lines {
+                            let text = crate::text::Text::literal(line);
+                            guest.send(&Clientbound::SystemChat(SystemChat {
+                                content: super::data::component_nbt(&text.component()),
+                                overlay: false,
+                            }));
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
     }
 
     pub(super) fn send_operator_alert(
@@ -211,6 +318,7 @@ impl Hub {
             before,
             closed,
             &[],
+            MintSource::Unattributed,
             visit,
         );
     }
@@ -225,6 +333,7 @@ impl Hub {
         before: &[Held],
         closed: bool,
         destroyed: &[Held],
+        mint: MintSource,
         mut visit: impl FnMut(&mut View<'_>),
     ) {
         let Some(host) = self.provenance.as_mut() else {
@@ -254,7 +363,8 @@ impl Hub {
                 .closed(closed)
                 .before(before)
                 .after(&after)
-                .destroyed(destroyed),
+                .destroyed(destroyed)
+                .mint(mint),
         );
     }
 }
