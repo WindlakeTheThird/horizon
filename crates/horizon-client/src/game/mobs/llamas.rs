@@ -146,7 +146,7 @@ impl Game<'_> {
             });
             self.mobs[index].extra.set_body_stack(held);
             self.llama_sound(index, "entity.llama.swag", 1.0);
-            self.consume_held();
+            self.consume_held_for_transfer();
             let id = self.mobs[index].id;
             let pos = self.mobs[index].position;
             self.mob_equip_event(id, [pos.x, pos.y, pos.z], true);

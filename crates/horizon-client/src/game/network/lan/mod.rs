@@ -3337,6 +3337,30 @@ impl Game<'_> {
         stack: &horizon_client::items::ItemStack,
     ) {
         use horizon_core::equipment_slot::EquipmentSlot;
+        if stack.stack_id.is_tracked() && self.provenance_player_destruction_on() {
+            let saved_slot = match slot {
+                EquipmentSlot::MainHand => Some(self.selected as u16),
+                EquipmentSlot::OffHand => Some(150),
+                EquipmentSlot::Head => Some(103),
+                EquipmentSlot::Chest => Some(102),
+                EquipmentSlot::Legs => Some(101),
+                EquipmentSlot::Feet => Some(100),
+                EquipmentSlot::Body => {
+                    horizon_client::save::saved_slot(horizon_items::equipment::BODY).map(u16::from)
+                }
+                EquipmentSlot::Saddle => {
+                    horizon_client::save::saved_slot(horizon_items::equipment::SADDLE)
+                        .map(u16::from)
+                }
+            };
+            if let Some(slot) = saved_slot {
+                self.provenance_record_gone(
+                    slot,
+                    stack.clone(),
+                    horizon_core::provenance::Destroy::Broke,
+                );
+            }
+        }
         self.award_stat("broken", &stack.item, 1);
         let event = match slot {
             EquipmentSlot::MainHand => 47,

@@ -93,10 +93,15 @@ pub(crate) enum TerminalState {
     Consumed,
 }
 
+pub(crate) type WatchedCounts = BTreeMap<Arc<str>, u64>;
+pub(crate) type VehicleCounts = BTreeMap<u128, WatchedCounts>;
+
 #[derive(Clone, Debug)]
 pub(crate) struct SealedState {
     pub(crate) ids: HashSet<u64>,
     pub(crate) sealed: bool,
+    pub(crate) watched: Option<WatchedCounts>,
+    pub(crate) vehicles: VehicleCounts,
 }
 
 #[derive(Clone, Debug)]
@@ -200,9 +205,14 @@ impl State {
                     old.sealed = *unloaded;
                 }
             }
-            RecordKind::Seal { place, ids } => {
+            RecordKind::Seal {
+                place,
+                ids,
+                watched,
+                vehicles,
+            } => {
                 self.mark_missing(tick, place, ids);
-                if ids.is_empty() {
+                if ids.is_empty() && watched.is_none() {
                     self.sealed_places.remove(place);
                 } else {
                     self.sealed_places.insert(
@@ -210,6 +220,8 @@ impl State {
                         SealedState {
                             ids: ids.clone(),
                             sealed: false,
+                            watched: watched.clone(),
+                            vehicles: vehicles.clone(),
                         },
                     );
                 }
@@ -282,6 +294,7 @@ impl State {
 
 pub(crate) struct Ledger {
     config: Config,
+    watched: Arc<[Arc<str>]>,
     inner: Mutex<Inner>,
 }
 
@@ -320,7 +333,17 @@ impl Ledger {
             }
             Some(OpenOptions::new().create(true).append(true).open(path)?)
         };
+        let watched = if config.track == Track::Valuables {
+            config
+                .watched
+                .iter()
+                .map(|item| Arc::from(item.as_str()))
+                .collect()
+        } else {
+            Arc::from([])
+        };
         Ok(Self {
+            watched,
             inner: Mutex::new(Inner {
                 state,
                 allocator,
@@ -380,6 +403,9 @@ impl Inner {
             )
         {
             log::error!("write anti-dupe alert: {err}");
+        }
+        if matches!(kind, AlertKind::Resurrection) && matches!(actor, Some(Actor::Mod)) {
+            return;
         }
         self.alert_count = self.alert_count.wrapping_add(1);
         if self.notify {
@@ -533,11 +559,12 @@ impl Inner {
                 || self.state.departed.get(&id) == Some(&place),
                 |saved| !saved.ids.contains(&id),
             );
-        if self.state.terminal.contains_key(&id) || stale {
-            let detail = if stale {
-                format!("{loc:?} reloaded in {place:?} after a save without this ID")
-            } else {
+        let terminal = self.state.terminal.contains_key(&id);
+        if terminal || stale {
+            let detail = if terminal {
                 format!("{loc:?} contains a terminal ID")
+            } else {
+                format!("{loc:?} reloaded in {place:?} after a save without this ID")
             };
             self.alert(
                 tick,
@@ -810,6 +837,7 @@ impl Sink for Ledger {
     fn policy(&self) -> Policy {
         let mut policy = Policy::default();
         policy.track_stackables = self.config.track == Track::All;
+        policy.watched = self.watched.clone();
         policy
     }
 
@@ -953,6 +981,32 @@ impl Sink for Ledger {
             };
             inner.record(t.tick, &mut records, record);
         }
+        if matches!(t.cause, Cause::Tick)
+            && t.before.is_empty()
+            && let Actor::Player { uuid, .. } = t.actor
+        {
+            let place = PlaceKey::Player(uuid);
+            let ids = view.keys().copied().collect();
+            inner.reconcile(t.tick, &place, &ids, &mut records);
+            let missing: Vec<_> = inner
+                .state
+                .homes
+                .get(&place)
+                .into_iter()
+                .flat_map(|home| home.difference(&ids))
+                .filter_map(|&id| {
+                    let mut entry = inner.state.active[&id].clone();
+                    if entry.missing_since_tick.is_some() {
+                        return None;
+                    }
+                    entry.missing_since_tick = Some(t.tick);
+                    Some(RecordKind::Move { id, entry })
+                })
+                .collect();
+            for record in missing {
+                inner.record(t.tick, &mut records, record);
+            }
+        }
         inner.append(t.tick, records);
         if inner.alert_count > alerts_before {
             Verdict::Flag
@@ -968,6 +1022,98 @@ impl Sink for Ledger {
         let mut inner = self.inner.lock().unwrap();
         if inner.stopped {
             return;
+        }
+        let mut vehicles = VehicleCounts::new();
+        let watched = (!self.watched.is_empty()).then(|| {
+            let mut counts = WatchedCounts::new();
+            // Nested contents inherit their root holder for logout-vehicle accounting.
+            let roots: HashMap<_, _> = c
+                .held
+                .iter()
+                .filter(|stack| stack.id.is_tracked())
+                .map(|stack| (stack.id.raw(), stack.at))
+                .collect();
+            for stack in c.held {
+                if stack.max <= 1 || !self.watched.contains(&stack.item) {
+                    continue;
+                }
+                *counts.entry(stack.item.clone()).or_default() += u64::from(stack.count);
+                if matches!(place, PlaceKey::Player(_) | PlaceKey::EntityChunk(..)) {
+                    let mut location = stack.at;
+                    for _ in 0..roots.len() {
+                        let Location::Nested { within, .. } = location else {
+                            break;
+                        };
+                        let Some(&parent) = roots.get(&within.raw()) else {
+                            break;
+                        };
+                        location = parent;
+                    }
+                    if let Location::Entity { uuid, .. } = location {
+                        *vehicles
+                            .entry(uuid)
+                            .or_default()
+                            .entry(stack.item.clone())
+                            .or_default() += u64::from(stack.count);
+                    }
+                }
+            }
+            counts
+        });
+        if matches!(c.pass, Pass::Load)
+            && let Some(counts) = &watched
+            && let Some(old) = inner
+                .state
+                .sealed_places
+                .get(&place)
+                .filter(|old| old.sealed)
+            && let Some(sealed) = &old.watched
+        {
+            let gains: Vec<_> = counts
+                .iter()
+                .filter_map(|(item, &actual)| {
+                    let prior = sealed.get(item).copied().unwrap_or_default();
+                    let mut gain = actual.saturating_sub(prior);
+                    if gain > 0 && matches!(place, PlaceKey::EntityChunk(..)) {
+                        for (uuid, amounts) in &vehicles {
+                            let Some(&amount) = amounts.get(item) else {
+                                continue;
+                            };
+                            let already_here = old
+                                .vehicles
+                                .get(uuid)
+                                .and_then(|counts| counts.get(item))
+                                .copied()
+                                .unwrap_or_default();
+                            let allowance = inner
+                                .state
+                                .sealed_places
+                                .iter()
+                                .filter(|(place, saved)| {
+                                    matches!(place, PlaceKey::Player(_)) && saved.sealed
+                                })
+                                .filter_map(|(_, saved)| {
+                                    saved.vehicles.get(uuid)?.get(item).copied()
+                                })
+                                .max()
+                                .unwrap_or_default();
+                            gain = gain
+                                .saturating_sub(amount.min(allowance).saturating_sub(already_here));
+                        }
+                    }
+                    (gain > 0).then(|| (item.clone(), gain))
+                })
+                .collect();
+            for (item, gain) in gains {
+                inner.alert(
+                    c.tick,
+                    AlertKind::CountInflation,
+                    0,
+                    item,
+                    None,
+                    format!("{place:?} loaded {gain} more than its sealed total"),
+                );
+            }
         }
         let view = inner.observe_view(c.tick, None, c.held);
         let ids: HashSet<u64> = view.keys().copied().collect();
@@ -993,9 +1139,23 @@ impl Sink for Ledger {
         match c.pass {
             Pass::Save
                 if missing
-                    || current.map_or(!ids.is_empty(), |old| old.sealed || old.ids != ids) =>
+                    || current.map_or(!ids.is_empty() || watched.is_some(), |old| {
+                        old.sealed
+                            || old.ids != ids
+                            || old.watched != watched
+                            || old.vehicles != vehicles
+                    }) =>
             {
-                inner.record(c.tick, &mut records, RecordKind::Seal { place, ids });
+                inner.record(
+                    c.tick,
+                    &mut records,
+                    RecordKind::Seal {
+                        place,
+                        ids,
+                        watched,
+                        vehicles,
+                    },
+                );
             }
             Pass::Load | Pass::Unload => {
                 let unloaded = matches!(c.pass, Pass::Unload);

@@ -1181,7 +1181,7 @@ impl Game<'_> {
         );
         self.set_lectern_has_book(key, true, self.remote.is_none().then_some(Who::Player));
         if !self.creative {
-            self.consume_held();
+            self.consume_held_for_transfer();
         }
         let at = [
             f64::from(pos[0]) + 0.5,

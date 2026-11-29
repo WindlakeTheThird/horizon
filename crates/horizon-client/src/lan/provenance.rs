@@ -168,6 +168,29 @@ impl Hub {
         Some(view.finish())
     }
 
+    pub fn provenance_turn(&mut self, index: usize, max_stack: &dyn Fn(&ItemStack) -> u32) {
+        let Some(host) = self.provenance.as_mut() else {
+            return;
+        };
+        let guest = &self.guests[index];
+        if guest
+            .provenance_observation
+            .as_ref()
+            .is_some_and(|token| Arc::strong_count(token) > 1)
+            || guest.provenance_print == player_print(guest)
+        {
+            return;
+        }
+        let mut view = host.hygiene_and_collect(max_stack);
+        let actor = self.guests.update(index, |guest| {
+            view.player(guest, true, true);
+            guest.provenance_print = player_print(guest);
+            player_actor(guest)
+        });
+        let after = view.finish();
+        host.transaction(&Transaction::new(self.ticks, actor, Cause::Tick).after(&after));
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn provenance_player_after(
         &mut self,
@@ -177,6 +200,30 @@ impl Hub {
         by: Option<Actor>,
         before: &[Held],
         closed: bool,
+        visit: impl FnMut(&mut View<'_>),
+    ) {
+        self.provenance_player_after_with_destroyed(
+            index,
+            max_stack,
+            cause,
+            by,
+            before,
+            closed,
+            &[],
+            visit,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn provenance_player_after_with_destroyed(
+        &mut self,
+        index: usize,
+        max_stack: &dyn Fn(&ItemStack) -> u32,
+        cause: Cause,
+        by: Option<Actor>,
+        before: &[Held],
+        closed: bool,
+        destroyed: &[Held],
         mut visit: impl FnMut(&mut View<'_>),
     ) {
         let Some(host) = self.provenance.as_mut() else {
@@ -188,12 +235,15 @@ impl Hub {
                 .update(index, |guest| candidate.player(guest, true, true));
             visit(&mut candidate);
             if same_view(before, &candidate.finish()) {
+                self.guests
+                    .update(index, |guest| guest.provenance_print = player_print(guest));
                 return;
             }
         }
         let mut view = host.hygiene_and_collect(max_stack);
         let actor = self.guests.update(index, |guest| {
             view.player(guest, true, true);
+            guest.provenance_print = player_print(guest);
             player_actor(guest)
         });
         visit(&mut view);
@@ -202,9 +252,66 @@ impl Hub {
             &Transaction::new(self.ticks, by.unwrap_or(actor), cause)
                 .closed(closed)
                 .before(before)
-                .after(&after),
+                .after(&after)
+                .destroyed(destroyed),
         );
     }
+}
+
+fn player_stacks(guest: &Guest) -> impl Iterator<Item = &Option<ItemStack>> {
+    guest
+        .inventory
+        .iter()
+        .chain(&guest.armor)
+        .chain([&guest.offhand, &guest.carried])
+        .chain(&guest.craft_grid)
+        .chain(&guest.ender_items)
+        .chain([
+            &guest.equipment[horizon_items::equipment::BODY],
+            &guest.equipment[horizon_items::equipment::SADDLE],
+        ])
+}
+
+fn player_print(guest: &Guest) -> u64 {
+    fn add(stack: &ItemStack, mut bits: u64) -> u64 {
+        bits = (bits ^ stack.stack_id.raw()).wrapping_mul(0x9e37_79b1_85eb_ca87)
+            ^ u64::from(stack.count);
+        // An unobserved replacement may have the same count as the previous item.
+        if !stack.stack_id.is_tracked() {
+            for byte in stack.item.bytes() {
+                bits = (bits ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
+            }
+        }
+        if let Some(data) = stack.extra.as_deref() {
+            for (slot, child) in &data.container {
+                bits = add(child, bits.rotate_left(11) ^ u64::from(*slot));
+            }
+            for child in &data.bundle_contents {
+                bits = add(child, bits.rotate_left(11));
+            }
+        }
+        bits
+    }
+    let mut bits = 0u64;
+    for (slot, stack) in player_stacks(guest).enumerate() {
+        if let Some(stack) = stack {
+            bits = add(stack, bits.rotate_left(11) ^ (slot as u64 + 1));
+        }
+    }
+    bits
+}
+
+pub fn player_has_stack(guest: &Guest, id: StackId) -> bool {
+    fn contains(stack: &ItemStack, id: StackId) -> bool {
+        stack.stack_id.same_id(id)
+            || stack.extra.as_deref().is_some_and(|data| {
+                data.container.iter().any(|(_, stack)| contains(stack, id))
+                    || data.bundle_contents.iter().any(|stack| contains(stack, id))
+            })
+    }
+    player_stacks(guest)
+        .flatten()
+        .any(|stack| contains(stack, id))
 }
 
 pub fn same_view(before: &[Held], after: &[Held]) -> bool {
@@ -243,6 +350,7 @@ pub struct View<'a> {
     seen: FxHashSet<u64>,
     changed: bool,
     rekey_duplicates: bool,
+    rekey_copies: bool,
     held: Vec<Held>,
 }
 
@@ -259,8 +367,13 @@ impl<'a> View<'a> {
             seen: FxHashSet::default(),
             changed: false,
             rekey_duplicates: true,
+            rekey_copies: false,
             held: Vec::new(),
         }
+    }
+
+    pub fn rekey_copies(&mut self) {
+        self.rekey_copies = true;
     }
 
     pub fn len(&self) -> usize {
@@ -284,11 +397,13 @@ impl<'a> View<'a> {
             return;
         }
         let max = (self.max_stack)(stack);
-        let track = self.policy.track_stackables || max == 1;
+        let track =
+            self.policy.track_stackables || max == 1 || self.policy.tracked.contains(&stack.item);
         let mut origin = Origin::Kept;
         if track && let Some(pool) = self.pool.as_deref_mut() {
             let previous = stack.stack_id;
-            if !previous.is_tracked()
+            if self.rekey_copies
+                || !previous.is_tracked()
                 || (self.rekey_duplicates && !self.seen.insert(previous.raw()))
             {
                 let id = pool.mint();

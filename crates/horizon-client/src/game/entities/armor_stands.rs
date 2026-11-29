@@ -670,7 +670,7 @@ impl Game<'_> {
         self.world.modified.insert((pos[0] >> 4, pos[2] >> 4));
         self.armor_stands.push(stand);
         if !self.creative {
-            self.consume_held();
+            self.consume_held_for_transfer();
         }
         // ItemStack.useOn counts the use.
         self.award_stat("used", &stack.item, 1);
@@ -755,7 +755,7 @@ impl Game<'_> {
             let name = stand.custom_name.as_ref().map(|name| name.plain());
             if alive {
                 // `Player.interactOn` gives a creative player the count back.
-                self.consume_held();
+                self.consume_held_for_transfer();
                 if let (Some(player), Some(player_name), Some(name)) =
                     (self.lan_acting_uuid, self.lan_acting_name.clone(), name)
                 {

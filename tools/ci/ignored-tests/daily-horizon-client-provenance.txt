@@ -1,2 +1,5 @@
 horizon-client game::levels::tests::provenance_parked_dimension_close_seals_block_and_entity_holders lib daily resources
 horizon-client game::machines::tests::provenance_hopper_partial_and_whole_transfers_round_trip lib daily resources
+horizon-client game::block_items::styled_name_model_tests::provenance_placed_shulker_survives_disk_and_break_and_clone_rekeys_contents lib daily resources
+horizon-client game::lan_actions::interaction::provenance_tests::provenance_guest_disappearance_is_soft_and_attributed_uses_are_terminal lib daily resources
+horizon-client game::lan_actions::interaction::provenance_tests::provenance_ground_tick_consumes_burn_damage_void_and_despawn lib daily resources

@@ -14,6 +14,7 @@ pub enum Mode {
 pub enum Track {
     #[default]
     Unstackable,
+    Valuables,
     All,
 }
 
@@ -23,6 +24,7 @@ pub struct Config {
     pub enabled: bool,
     pub mode: Mode,
     pub track: Track,
+    pub watched: Vec<String>,
     pub instance: u16,
     pub alerts: bool,
     pub alert_level: u8,
@@ -36,6 +38,24 @@ impl Default for Config {
             enabled: false,
             mode: Mode::Alert,
             track: Track::Unstackable,
+            watched: [
+                "minecraft:diamond",
+                "minecraft:diamond_ore",
+                "minecraft:deepslate_diamond_ore",
+                "minecraft:diamond_block",
+                "minecraft:ancient_debris",
+                "minecraft:netherite_scrap",
+                "minecraft:netherite_ingot",
+                "minecraft:netherite_block",
+                "minecraft:emerald_block",
+                "minecraft:beacon",
+                "minecraft:nether_star",
+                "minecraft:enchanted_golden_apple",
+                "minecraft:shulker_shell",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
             instance: 0,
             alerts: true,
             alert_level: 2,

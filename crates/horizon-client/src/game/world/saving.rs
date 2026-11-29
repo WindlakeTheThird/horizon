@@ -45,6 +45,26 @@ const SNAPSHOT_BUDGET: Duration = Duration::from_millis(2);
 use horizon_core::provenance::{Held, Location, Pass, Place};
 type ChunkProvenance = Vec<(Place, Vec<Held>)>;
 
+pub(in crate::game) fn placed_shulker(
+    dim: u32,
+    pos: [i32; 3],
+    id: horizon_core::provenance::StackId,
+    item: std::sync::Arc<str>,
+) -> Held {
+    Held {
+        at: Location::Block {
+            dim,
+            pos,
+            slot: horizon_core::provenance::BLOCK_SELF_SLOT,
+        },
+        id,
+        item,
+        count: 1,
+        max: 1,
+        origin: horizon_core::provenance::Origin::Kept,
+    }
+}
+
 impl Game<'_> {
     pub(in crate::game) fn collect_chunk_provenance(
         &mut self,
@@ -56,6 +76,23 @@ impl Game<'_> {
             |stack: &horizon_client::items::ItemStack| stack.max_stack_size(world_items!(self));
         let mut census = Vec::new();
         for (cx, cz) in chunks {
+            let mut self_ids = Vec::new();
+            if let Some(extras) = self
+                .world
+                .chunks
+                .get_chunk(cx, cz)
+                .and_then(|chunk| chunk.saved.as_ref())
+            {
+                for &((x, y, z), id) in &extras.block_stack_ids {
+                    let state = self.world.block(x, y, z);
+                    self_ids.push(placed_shulker(
+                        dim,
+                        [x, y, z],
+                        id,
+                        self.res.facts().get(state).item.clone(),
+                    ));
+                }
+            }
             let mut view = host.census_view(&max_stack);
             let blocks = &mut self.world.block_entities;
             let positions: Vec<_> = blocks.in_chunk((cx, cz)).copied().collect();
@@ -87,7 +124,8 @@ impl Game<'_> {
             if view.changed_ids() {
                 self.world.modified.insert((cx, cz));
             }
-            census.push((Place::Chunk { dim, cx, cz }, view.finish()));
+            self_ids.extend(view.finish());
+            census.push((Place::Chunk { dim, cx, cz }, self_ids));
         }
         Some(census)
     }

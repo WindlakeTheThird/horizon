@@ -825,6 +825,7 @@ impl Game<'_> {
         });
         if handled && let Some(mut observation) = observation {
             observation.closed = !took_result;
+            observation.consumed_inputs = took_result;
             let Some(station) = self
                 .lan
                 .as_ref()

@@ -64,7 +64,7 @@ impl Game<'_> {
         if placed {
             self.native_campfire_start(pos, &held.item);
             // ItemStack.consumeAndReturn: creative keeps the item.
-            self.consume_held();
+            self.consume_held_for_transfer();
             self.award_custom_stat("interact_with_campfire", 1);
             self.post_block_game_event(
                 "minecraft:block_change",

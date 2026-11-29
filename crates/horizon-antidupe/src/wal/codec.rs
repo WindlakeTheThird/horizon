@@ -1,6 +1,9 @@
 //! Stable binary payloads inside the CRC-framed storage files.
 use super::{RecordKind, VERSION, invalid};
-use crate::ledger::{ActiveEntry, LocationKey, PendingCollision, PlaceKey, SealedState, State};
+use crate::ledger::{
+    ActiveEntry, LocationKey, PendingCollision, PlaceKey, SealedState, State, VehicleCounts,
+    WatchedCounts,
+};
 use horizon_core::provenance::{Actor, MintSource};
 use std::{
     collections::{HashMap, HashSet},
@@ -182,6 +185,25 @@ impl Encode {
         Ok(())
     }
 
+    fn watched(&mut self, counts: &WatchedCounts, vehicles: &VehicleCounts) -> io::Result<()> {
+        self.counts(counts)?;
+        self.len(vehicles.len())?;
+        for (&uuid, counts) in vehicles {
+            self.u128(uuid);
+            self.counts(counts)?;
+        }
+        Ok(())
+    }
+
+    fn counts(&mut self, counts: &WatchedCounts) -> io::Result<()> {
+        self.len(counts.len())?;
+        for (item, &count) in counts {
+            self.string(item)?;
+            self.u64(count);
+        }
+        Ok(())
+    }
+
     fn sight(&mut self, sight: &PendingCollision) -> io::Result<()> {
         self.string(&sight.candidate.item)?;
         self.entry(&sight.candidate)?;
@@ -190,6 +212,20 @@ impl Encode {
 }
 
 impl<'a> Decode<'a> {
+    fn watched(&mut self) -> io::Result<(WatchedCounts, VehicleCounts)> {
+        let counts = self.counts()?;
+        let vehicles = (0..self.count(20)?)
+            .map(|_| Ok((self.u128()?, self.counts()?)))
+            .collect::<io::Result<_>>()?;
+        Ok((counts, vehicles))
+    }
+
+    fn counts(&mut self) -> io::Result<WatchedCounts> {
+        (0..self.count(12)?)
+            .map(|_| Ok((self.string()?, self.u64()?)))
+            .collect()
+    }
+
     fn take(&mut self, len: usize) -> io::Result<&'a [u8]> {
         let (result, rest) = self
             .0
@@ -395,10 +431,18 @@ fn encode_record(out: &mut Encode, record: &RecordKind) -> io::Result<()> {
             out.ids(ids)?;
             out.u8((*unloaded).into());
         }
-        RecordKind::Seal { place, ids } => {
-            out.u8(6);
+        RecordKind::Seal {
+            place,
+            ids,
+            watched,
+            vehicles,
+        } => {
+            out.u8(if watched.is_some() { 11 } else { 6 });
             out.place(place)?;
             out.ids(ids)?;
+            if let Some(counts) = watched {
+                out.watched(counts, vehicles)?;
+            }
         }
         RecordKind::Retire { id } => {
             out.u8(7);
@@ -469,10 +513,22 @@ fn decode_record(reader: &mut Decode<'_>) -> io::Result<RecordKind> {
             ids: reader.ids()?,
             unloaded: reader.bool()?,
         },
-        6 => RecordKind::Seal {
-            place: reader.place()?,
-            ids: reader.ids()?,
-        },
+        6 | 11 => {
+            let place = reader.place()?;
+            let ids = reader.ids()?;
+            let (watched, vehicles) = if tag == 11 {
+                let (counts, vehicles) = reader.watched()?;
+                (Some(counts), vehicles)
+            } else {
+                (None, VehicleCounts::new())
+            };
+            RecordKind::Seal {
+                place,
+                ids,
+                watched,
+                vehicles,
+            }
+        }
         7 => RecordKind::Retire { id: reader.u64()? },
         8 => RecordKind::Pending {
             id: reader.u64()?,
@@ -559,6 +615,18 @@ pub(super) fn snapshot(state: &State) -> io::Result<Vec<u8>> {
         out.u64(id);
         out.place(place)?;
     }
+    let watched = state
+        .sealed_places
+        .iter()
+        .filter_map(|(place, saved)| Some((place, saved.watched.as_ref()?, &saved.vehicles)))
+        .collect::<Vec<_>>();
+    if !watched.is_empty() {
+        out.len(watched.len())?;
+        for (place, counts, vehicles) in watched {
+            out.place(place)?;
+            out.watched(counts, vehicles)?;
+        }
+    }
     Ok(out.0)
 }
 
@@ -597,10 +665,10 @@ pub(super) fn read_snapshot(bytes: &[u8], instance: u16) -> io::Result<(State, u
         let saved = SealedState {
             sealed: reader.bool()?,
             ids: reader.ids()?,
+            watched: None,
+            vehicles: VehicleCounts::new(),
         };
-        if !saved.ids.is_empty() {
-            state.sealed_places.insert(place, saved);
-        }
+        state.sealed_places.insert(place, saved);
     }
     let count = reader.count(12)?;
     for _ in 0..count {
@@ -629,6 +697,21 @@ pub(super) fn read_snapshot(bytes: &[u8], instance: u16) -> io::Result<(State, u
             state.departed.insert(reader.u64()?, reader.place()?);
         }
     }
+    if !reader.0.is_empty() {
+        for _ in 0..reader.count(9)? {
+            let place = reader.place()?;
+            let (counts, vehicles) = reader.watched()?;
+            let saved = state
+                .sealed_places
+                .get_mut(&place)
+                .ok_or_else(|| invalid("watched totals refer to an unknown place"))?;
+            saved.watched = Some(counts);
+            saved.vehicles = vehicles;
+        }
+    }
+    state
+        .sealed_places
+        .retain(|_, saved| !saved.ids.is_empty() || saved.watched.is_some());
     reader.done()?;
     Ok((state, generation))
 }

@@ -242,7 +242,7 @@ impl Game<'_> {
             ..stack.clone()
         };
         if !self.creative {
-            self.consume_held();
+            self.consume_held_for_transfer();
         }
         // `JukeboxBlockEntity.setTheItem`: the slot takes the disc, the block
         // tells its listeners, and the song plays (`play`); a disc already in

@@ -176,7 +176,7 @@ impl Game<'_> {
                 .clone()
                 .map(|s| ItemStack { count: 1, ..s });
             self.mobs[index].extra.set_body_stack(held);
-            self.consume_held();
+            self.consume_held_for_transfer();
             self.sulfur_sound(index, "entity.sulfur_cube.absorb");
             // Entity.gameEvent(ENTITY_INTERACT): the cube is the source.
             let (id, at) = (self.mobs[index].id, self.mobs[index].position);

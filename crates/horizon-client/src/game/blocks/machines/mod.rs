@@ -2097,6 +2097,12 @@ impl Game<'_> {
                 .filter(|s| s.count > 0),
                 None => self.dispense_default_in_level(key, facing, stack),
             }
+        } else if self
+            .lan
+            .as_ref()
+            .is_some_and(|host| host.hub.provenance_on())
+        {
+            self.dispense_item_from(key, facing, stack, Some(slot as u16))?
         } else {
             self.dispense_item(key, facing, stack)?
         };

@@ -1,18 +1,144 @@
 use super::*;
-use horizon_core::provenance::{Actor, Cause, Held, Location};
+use horizon_core::provenance::{Actor, Cause, Destroy, Held, Location, Transaction};
+
+pub(in crate::game) struct Gone {
+    player: u128,
+    reason: Destroy,
+    held: Held,
+}
 
 pub(in crate::game) struct PlayerObservation {
     conn: u32,
     player: u128,
     before: Vec<Held>,
+    menu_inputs: Vec<Held>,
+    token: std::sync::Arc<()>,
     first_entity: u32,
     pickup: Option<(u32, u128)>,
     blocks: Vec<(i32, i32, i32)>,
     mount: Option<(u32, u128)>,
     pub(in crate::game) closed: bool,
+    pub(in crate::game) consumed_inputs: bool,
+}
+
+impl PlayerObservation {
+    pub(in crate::game) fn provenance_consumed_crafting_grid(&mut self) {
+        let cursor = horizon_client::lan::provenance::CURSOR_SLOT;
+        self.menu_inputs.extend(
+            self.before
+                .iter()
+                .filter(|held| {
+                    matches!(held.at, Location::PlayerSlot { player, slot }
+                if player == self.player && (cursor + 1..=cursor + 4).contains(&slot))
+                })
+                .cloned(),
+        );
+        self.consumed_inputs = true;
+    }
+
+    pub(in crate::game) fn provenance_consumed_block_inputs(&mut self) {
+        self.menu_inputs.extend(
+            self.before
+                .iter()
+                .filter(|held| matches!(held.at, Location::Block { .. }))
+                .cloned(),
+        );
+        self.consumed_inputs = true;
+    }
 }
 
 impl Game<'_> {
+    pub(in crate::game) fn provenance_player_destruction_on(&self) -> bool {
+        self.lan_acting_uuid.is_some()
+            && self
+                .lan
+                .as_ref()
+                .is_some_and(|host| host.hub.provenance_on())
+    }
+
+    pub(in crate::game) fn provenance_hand_slot(&self) -> u16 {
+        match self.hand {
+            Hand::Main => self.selected as u16,
+            Hand::Off => 150,
+        }
+    }
+
+    pub(in crate::game) fn provenance_record_gone(
+        &mut self,
+        slot: u16,
+        mut stack: ItemStack,
+        reason: Destroy,
+    ) {
+        let Some(player) = self.lan_acting_uuid else {
+            return;
+        };
+        let Some(host) = self.lan.as_ref().and_then(|lan| lan.hub.provenance_host()) else {
+            return;
+        };
+        let max = |stack: &ItemStack| stack.max_stack_size(world_items!(self));
+        let mut view = host.snapshot(&max);
+        view.stack(Location::PlayerSlot { player, slot }, &mut stack);
+        self.provenance_gone.extend(
+            view.finish()
+                .into_iter()
+                .filter(|held| held.id.is_tracked())
+                .map(|held| Gone {
+                    player,
+                    reason,
+                    held,
+                }),
+        );
+    }
+
+    pub(super) fn observe_finished_guest(&mut self, index: usize) {
+        let max = |stack: &ItemStack| stack.max_stack_size(world_items!(self));
+        if let Some(host) = self.lan.as_mut() {
+            host.hub.provenance_turn(index, &max);
+        }
+        self.flush_provenance_gone(index);
+    }
+
+    fn flush_provenance_gone(&mut self, index: usize) {
+        if self.provenance_gone.is_empty() {
+            return;
+        }
+        use horizon_client::lan::provenance::{player_actor, player_has_stack};
+        let Some(lan) = self.lan.as_ref() else { return };
+        let Some(observer) = lan.hub.provenance_host() else {
+            return;
+        };
+        let guest = &lan.hub.guests[index];
+        if guest
+            .provenance_observation
+            .as_ref()
+            .is_some_and(|token| std::sync::Arc::strong_count(token) > 1)
+        {
+            return;
+        }
+        let actor = player_actor(guest);
+        for reason in [Destroy::Used, Destroy::Broke, Destroy::Command] {
+            let mut destroyed = Vec::new();
+            self.provenance_gone.retain(|gone| {
+                if gone.player != guest.uuid
+                    || std::mem::discriminant(&reason) != std::mem::discriminant(&gone.reason)
+                {
+                    return true;
+                }
+                if !player_has_stack(guest, gone.held.id) {
+                    destroyed.push(gone.held.clone());
+                }
+                false
+            });
+            if !destroyed.is_empty() {
+                observer.transaction(
+                    &Transaction::new(lan.hub.ticks, actor, Cause::Destroy(reason))
+                        .before(&destroyed)
+                        .destroyed(&destroyed),
+                );
+            }
+        }
+    }
+
     pub(in crate::game) fn provenance_entity_uuid(&mut self, id: u32) -> u128 {
         horizon_client::lan::playerdata::ints_uuid(self.uuid_for(id))
     }
@@ -26,7 +152,15 @@ impl Game<'_> {
         let hub = &mut self.lan.as_mut()?.hub;
         let index = hub.guests.connection_index(conn)?;
         let mut before = hub.provenance_player_before(index, &max_stack)?;
-        let player = hub.guests[index].uuid;
+        let (player, token) = hub.guests.update(index, |guest| {
+            (
+                guest.uuid,
+                guest
+                    .provenance_observation
+                    .get_or_insert_with(Default::default)
+                    .clone(),
+            )
+        });
         let pickup = pickup.map(|id| (id, self.provenance_entity_uuid(id)));
         if let Some((id, uuid)) = pickup
             && let Some(stack) = self.dropped.iter_mut().find(|item| item.id == id)
@@ -44,11 +178,14 @@ impl Game<'_> {
             conn,
             player,
             before,
+            menu_inputs: Vec::new(),
+            token,
             first_entity: self.next_entity,
             pickup,
             blocks: Vec::new(),
             mount: None,
             closed: false,
+            consumed_inputs: false,
         })
     }
 
@@ -101,7 +238,10 @@ impl Game<'_> {
         let max = |stack: &ItemStack| stack.max_stack_size(world_items!(self));
         let mut view = observer.snapshot(&max);
         provenance_menu_inputs(&mut view, observation.player, slots);
-        observation.before.extend(view.finish());
+        observation.menu_inputs = view.finish();
+        observation
+            .before
+            .extend(observation.menu_inputs.iter().cloned());
     }
 
     pub(in crate::game) fn provenance_menu_input_after(
@@ -201,6 +341,7 @@ impl Game<'_> {
         actor: Option<Actor>,
         mut extra: impl FnMut(&mut horizon_client::lan::provenance::View<'_>),
     ) {
+        drop(before.token);
         let mut entities: Vec<_> = self
             .dropped
             .iter()
@@ -217,13 +358,18 @@ impl Game<'_> {
         if let Some(host) = self.lan.as_mut()
             && let Some(index) = host.hub.guests.connection_index(before.conn)
         {
-            host.hub.provenance_player_after(
+            host.hub.provenance_player_after_with_destroyed(
                 index,
                 &max_stack,
                 cause,
                 actor,
                 &before.before,
                 before.closed,
+                if before.consumed_inputs {
+                    &before.menu_inputs
+                } else {
+                    &[]
+                },
                 |view| {
                     if let Some((id, uuid)) = before.mount
                         && let Some(mob) = self.mobs.iter_mut().find(|mob| mob.id == id)
@@ -255,6 +401,7 @@ impl Game<'_> {
                     }
                 },
             );
+            self.flush_provenance_gone(index);
         }
     }
 
@@ -1063,6 +1210,356 @@ mod provenance_tests {
     };
     use horizon_core::provenance::{AlertKind, Loaded, Pass, Place, Transaction};
     use std::sync::Arc;
+
+    #[test]
+    #[ignore = "daily"]
+    fn provenance_guest_disappearance_is_soft_and_attributed_uses_are_terminal() {
+        use horizon_core::provenance::Origin;
+        let dir = tempfile::tempdir().unwrap();
+        let Loaded::Active(sink) =
+            horizon_antidupe::load_from_server_toml("[antidupe]\nenabled=true\nlog=''", dir.path())
+        else {
+            panic!("expected ledger");
+        };
+        crate::game::native_guest_turn_tests::with_guests(|game| {
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .set_provenance(Some(sink.clone()));
+            game.build_registries();
+            game.set_allow_commands(true);
+            let get = |game: &Game<'_>| {
+                game.lan.as_ref().unwrap().hub.guest(12).unwrap().inventory[0]
+                    .clone()
+                    .unwrap()
+            };
+            game.as_guest(12, |game| {
+                game.inventory[0] = Some(ItemStack::new("minecraft:diamond_sword", 1))
+            })
+            .unwrap();
+            let sword = get(game);
+            assert!(sword.stack_id.is_tracked());
+            game.as_guest(12, |game| game.inventory[0] = None).unwrap();
+            game.as_guest(12, |game| game.inventory[1] = Some(sword.clone()))
+                .unwrap();
+            let mut alerts = Vec::new();
+            sink.alerts(&mut alerts);
+            assert!(alerts.is_empty(), "{alerts:?}");
+
+            for item in [
+                "minecraft:potion",
+                "minecraft:diamond_pickaxe",
+                "minecraft:diamond_axe",
+                "minecraft:diamond_helmet",
+            ] {
+                let armor = item == "minecraft:diamond_helmet";
+                let current = |game: &Game<'_>| {
+                    let guest = game.lan.as_ref().unwrap().hub.guest(12).unwrap();
+                    if armor {
+                        guest.armor[0].clone()
+                    } else {
+                        guest.inventory[0].clone()
+                    }
+                };
+                game.as_guest(12, |game| {
+                    game.selected = 0;
+                    if armor {
+                        game.armor[0] = Some(ItemStack::new(item, 1));
+                    } else {
+                        game.inventory[0] = Some(ItemStack::new(item, 1));
+                    }
+                })
+                .unwrap();
+                let used = current(game).unwrap();
+                assert!(used.stack_id.is_tracked(), "{item}");
+                match item {
+                    "minecraft:diamond_axe" => assert!(game.as_console(|game| {
+                        game.run_command("clear guest12 minecraft:diamond_axe")
+                    })),
+                    _ => {
+                        game.as_guest(12, |game| match item {
+                            "minecraft:diamond_pickaxe" => game.damage_held(u32::MAX),
+                            "minecraft:diamond_helmet" => game.hurt_armor(
+                                &horizon_client::health::HurtSource {
+                                    damage_type: "minecraft:generic",
+                                    causing: 0,
+                                    direct: 0,
+                                    position: None,
+                                },
+                                100_000.0,
+                            ),
+                            _ => game.consume_held(),
+                        })
+                        .unwrap();
+                    }
+                }
+                assert!(current(game).is_none(), "{item}");
+                let at = Location::PlayerSlot {
+                    player: 12,
+                    slot: if armor { 103 } else { 0 },
+                };
+                let stale = Held {
+                    at,
+                    id: used.stack_id,
+                    item: used.item,
+                    count: 1,
+                    max: 1,
+                    origin: Origin::Kept,
+                };
+                sink.census(&horizon_core::provenance::Census {
+                    tick: 10,
+                    pass: Pass::Load,
+                    place: Place::Player(12),
+                    held: &[stale],
+                });
+                sink.alerts(&mut alerts);
+                assert_eq!(alerts.len(), 1, "{item}: {alerts:?}");
+                assert!(
+                    matches!(alerts[0].kind, AlertKind::Resurrection),
+                    "{alerts:?}"
+                );
+                assert!(alerts[0].detail.contains("terminal"), "{alerts:?}");
+                alerts.clear();
+            }
+
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .update_guest(12, |guest| {
+                    for slot in 0..2 {
+                        let mut sword = ItemStack::new("minecraft:diamond_sword", 1);
+                        sword.damage = 1000;
+                        guest.craft_grid[slot] = Some(sword);
+                    }
+                })
+                .unwrap();
+            game.as_guest(12, |_| {}).unwrap();
+            let grid = game
+                .lan
+                .as_ref()
+                .unwrap()
+                .hub
+                .guest(12)
+                .unwrap()
+                .craft_grid
+                .clone();
+            let click = play::ContainerClick {
+                container: 0,
+                slot: 0,
+                state: 0,
+                button: 0,
+                input: 0,
+                changed: Vec::new(),
+                carried: None,
+            };
+            assert!(game.lan_inventory_click(12, &click));
+            let guest = game.lan.as_ref().unwrap().hub.guest(12).unwrap();
+            assert!(guest.craft_grid.iter().all(Option::is_none));
+            assert_eq!(
+                &*guest.carried.as_ref().unwrap().item,
+                "minecraft:diamond_sword"
+            );
+            let old_grid: Vec<_> = grid
+                .into_iter()
+                .enumerate()
+                .filter_map(|(slot, stack)| {
+                    let stack = stack?;
+                    Some(Held {
+                        item: stack.item,
+                        id: stack.stack_id,
+                        count: 1,
+                        max: 1,
+                        origin: Origin::Kept,
+                        at: Location::PlayerSlot {
+                            player: 12,
+                            slot: horizon_client::lan::provenance::CURSOR_SLOT + 1 + slot as u16,
+                        },
+                    })
+                })
+                .collect();
+            sink.alerts(&mut alerts);
+            assert!(alerts.is_empty(), "{alerts:?}");
+            sink.census(&horizon_core::provenance::Census {
+                tick: 11,
+                pass: Pass::Load,
+                place: Place::Player(12),
+                held: &old_grid,
+            });
+            sink.alerts(&mut alerts);
+            assert_eq!(alerts.len(), 2);
+            assert!(
+                alerts
+                    .iter()
+                    .all(|alert| matches!(alert.kind, AlertKind::Resurrection)
+                        && alert.detail.contains("terminal")),
+                "{alerts:?}"
+            );
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn provenance_ground_tick_consumes_burn_damage_void_and_despawn() {
+        use horizon_client::motion::PlayerMotion;
+        use horizon_core::position::BlockPos;
+        use horizon_core::provenance::{Census, Origin, StackId};
+        let dir = tempfile::tempdir().unwrap();
+        let Loaded::Active(sink) =
+            horizon_antidupe::load_from_server_toml("[antidupe]\nenabled=true\nlog=''", dir.path())
+        else {
+            panic!("expected ledger");
+        };
+        crate::game::native_guest_turn_tests::with_guests(|game| {
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .set_provenance(Some(sink.clone()));
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
+            game.block_ticks
+                .add_empty_chunk(BlockPos::new(0, 0, 0).chunk())
+                .unwrap();
+            game.player = Some(PlayerMotion::new(game.motion, Vec3::new(8.5, 70.0, 8.5)).unwrap());
+            game.update_chunk_tickets();
+            game.ticked_entities_through = u32::MAX;
+            let cactus = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:cactus")
+                .unwrap();
+            game.world.set(10, 70, 8, cactus).unwrap();
+            let place = Place::EntityChunk {
+                dim: 1,
+                cx: 0,
+                cz: 0,
+            };
+            let mut stale = Vec::new();
+            let first_id = sink.reserve(7).start;
+            let child_id = StackId::from_raw(first_id + 5);
+            let blast_child_id = StackId::from_raw(first_id + 6);
+            for (index, at) in [
+                [12.5, 70.0, 8.5],
+                [10.5, 70.0, 8.5],
+                [12.5, -200.0, 8.5],
+                [13.5, 70.0, 8.5],
+                [5.5, 80.0, 8.5],
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut stack = ItemStack::new(
+                    if index == 0 || index == 4 {
+                        "minecraft:shulker_box"
+                    } else {
+                        "minecraft:diamond_sword"
+                    },
+                    1,
+                );
+                stack.stack_id = StackId::from_raw(first_id + index as u64);
+                if index == 0 || index == 4 {
+                    let mut child = ItemStack::new("minecraft:diamond_sword", 1);
+                    child.stack_id = if index == 0 { child_id } else { blast_child_id };
+                    stack.data_mut().container.push((7, child));
+                }
+                game.spawn_item(stack.clone(), at, [0.0; 3], 40);
+                let spawned = game.dropped.len() - 1;
+                let uuid = game.provenance_entity_uuid(game.dropped[spawned].id);
+                stale.push(Held {
+                    at: Location::Entity { uuid, slot: 0 },
+                    id: stack.stack_id,
+                    item: stack.item,
+                    count: 1,
+                    max: 1,
+                    origin: Origin::Kept,
+                });
+                match index {
+                    0 => {
+                        game.dropped[spawned].health = 1;
+                        game.dropped[spawned].fire_ticks = 20;
+                    }
+                    1 => game.dropped[spawned].health = 1,
+                    3 => game.dropped[spawned].age = 5999,
+                    _ => {}
+                }
+            }
+            let mut before = stale.clone();
+            before.push(Held {
+                at: Location::Nested {
+                    within: stale[0].id,
+                    index: 7,
+                },
+                id: child_id,
+                item: "minecraft:diamond_sword".into(),
+                count: 1,
+                max: 1,
+                origin: Origin::Kept,
+            });
+            before.push(Held {
+                at: Location::Nested {
+                    within: stale[4].id,
+                    index: 7,
+                },
+                id: blast_child_id,
+                item: "minecraft:diamond_sword".into(),
+                count: 1,
+                max: 1,
+                origin: Origin::Kept,
+            });
+            sink.census(&Census {
+                tick: 0,
+                pass: Pass::Load,
+                place,
+                held: &before,
+            });
+            game.tick_items();
+            assert_eq!(
+                game.dropped.len(),
+                2,
+                "the spilled sword and TNT target survive the tick"
+            );
+            assert!(
+                game.dropped
+                    .iter()
+                    .any(|item| item.stack.stack_id.same_id(child_id))
+            );
+            game.explode(
+                None,
+                [5.5, 80.0, 8.5],
+                2.0,
+                crate::game::explosion::ExplosionSource::default().with_entity(0, "minecraft:tnt"),
+            )
+            .unwrap();
+            assert_eq!(game.dropped.len(), 2, "both spilled swords survive");
+            assert!(
+                game.dropped
+                    .iter()
+                    .any(|item| item.stack.stack_id.same_id(blast_child_id))
+            );
+            let mut alerts = Vec::new();
+            sink.alerts(&mut alerts);
+            assert!(alerts.is_empty(), "{alerts:?}");
+            sink.census(&Census {
+                tick: 1,
+                pass: Pass::Load,
+                place,
+                held: &stale,
+            });
+            sink.alerts(&mut alerts);
+            assert_eq!(alerts.len(), 5, "{alerts:?}");
+            assert!(
+                alerts
+                    .iter()
+                    .all(|alert| matches!(alert.kind, AlertKind::Resurrection)
+                        && alert.detail.contains("terminal")),
+                "{alerts:?}"
+            );
+        });
+    }
 
     #[test]
     fn provenance_mount_cargo_and_equipment_share_the_closed_click_view() {

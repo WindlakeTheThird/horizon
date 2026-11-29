@@ -2,7 +2,7 @@
 //! the writer thread owns WAL appends, syncs and checkpoint replacement.
 mod codec;
 
-use crate::ledger::{ActiveEntry, PendingCollision, PlaceKey, State};
+use crate::ledger::{ActiveEntry, PendingCollision, PlaceKey, State, VehicleCounts, WatchedCounts};
 use horizon_core::provenance::{Actor, MintSource, StackId};
 use std::{
     collections::HashSet,
@@ -63,6 +63,8 @@ pub(crate) enum RecordKind {
     Seal {
         place: PlaceKey,
         ids: HashSet<u64>,
+        watched: Option<WatchedCounts>,
+        vehicles: VehicleCounts,
     },
     Pending {
         id: u64,

@@ -80,7 +80,7 @@ impl Game<'_> {
                 count: 1,
                 ..book.clone()
             });
-            self.consume_held();
+            self.consume_held_for_transfer();
             self.chiseled_bookshelf_update_state(pos, slot);
             self.audio.play(sound, Some(centre), 1.0, 1.0);
             return Some(Answer::Success);

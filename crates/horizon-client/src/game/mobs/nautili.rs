@@ -137,7 +137,7 @@ impl Game<'_> {
                 m.set_saddle(held.map(|s| ItemStack { count: 1, ..s }));
                 let sound = nautilus::saddle_sound(m);
                 self.nautilus_sound(index, sound);
-                self.consume_held();
+                self.consume_held_for_transfer();
                 let id = self.mobs[index].id;
                 let pos = self.mobs[index].position;
                 self.mob_equip_event(id, [pos.x, pos.y, pos.z], true);
@@ -148,7 +148,7 @@ impl Game<'_> {
                 m.extra
                     .set_body_stack(held.map(|s| ItemStack { count: 1, ..s }));
                 self.nautilus_sound(index, "item.armor.equip_nautilus");
-                self.consume_held();
+                self.consume_held_for_transfer();
                 let id = self.mobs[index].id;
                 let pos = self.mobs[index].position;
                 self.mob_equip_event(id, [pos.x, pos.y, pos.z], true);

@@ -1825,6 +1825,18 @@ fn encode_root(
                     None => saved,
                 }
             });
+            if horizon_core::provenance::in_disk_codec()
+                && text(saved.get("id")).as_deref() == Some("minecraft:shulker_box")
+                && let Some((_, id)) = extras
+                    .and_then(|extras| extras.block_stack_ids.iter().find(|(pos, _)| pos == p))
+                && id.is_tracked()
+                && let Tag::Compound(map) = &mut saved
+            {
+                map.insert(
+                    horizon_core::provenance::STACK_ID_NBT_KEY.into(),
+                    Tag::Long(id.raw() as i64),
+                );
+            }
             if let Some(limit) = source.and_then(|tag| tag.get("horizon:stack_limit"))
                 && let Tag::Compound(map) = &mut saved
             {
@@ -2171,6 +2183,17 @@ fn decode_after_sections(
             };
             match decoded {
                 Some(be) => {
+                    if horizon_core::provenance::in_disk_codec()
+                        && text(e.get("id")).as_deref() == Some("minecraft:shulker_box")
+                        && let Some(Tag::Long(raw)) =
+                            e.get(horizon_core::provenance::STACK_ID_NBT_KEY)
+                        && *raw != 0
+                    {
+                        extras.block_stack_ids.push((
+                            be.0,
+                            horizon_core::provenance::StackId::from_raw(*raw as u64),
+                        ));
+                    }
                     if let Ok(Some(data)) = attachment_compound(e.get(ATTACHMENTS_KEY)) {
                         extras.block_entity_attachments.push((
                             be.0,

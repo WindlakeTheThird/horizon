@@ -1715,7 +1715,7 @@ impl Game<'_> {
             Some(below),
         );
         if !self.creative {
-            self.consume_held();
+            self.consume_held_for_transfer();
         }
         // ItemStack.useOn counts the use.
         self.award_stat("used", &stack.item, 1);

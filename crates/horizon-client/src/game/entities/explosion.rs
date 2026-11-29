@@ -1061,6 +1061,8 @@ impl Game<'_> {
         // `DamageSource.getEntity`, which for a blast is its indirect source.
         let blast_by = self.explosion_kill_credit();
         let mut destroyed_contents = Vec::new();
+        let provenance = self.lan.as_ref().is_some_and(|lan| lan.hub.provenance_on());
+        let mut gone = Vec::new();
         macro_rules! blocked_damage {
             ($id:expr, $kind:expr) => {{
                 let source = horizon_client::health::HurtSource {
@@ -1235,6 +1237,14 @@ impl Game<'_> {
                             let at = item.position;
                             self.item_damage_event(at, self.explosion_kill_credit());
                             if destroyed {
+                                let item = &self.dropped[i];
+                                if provenance && !(item.age == 5999 && item.pickup_delay == 32767) {
+                                    gone.push((
+                                        horizon_core::provenance::Destroy::Explosion,
+                                        item.id,
+                                        item.stack.clone(),
+                                    ));
+                                }
                                 // Health was already reduced above. Run the shared
                                 // onDestroyed path without applying damage twice.
                                 destroyed_contents.extend(
@@ -1331,7 +1341,7 @@ impl Game<'_> {
         }
         // The original target walk is finished: released contents cannot be
         // hurt or pushed by the explosion that destroyed their container.
-        self.spawn_destroyed_contents(destroyed_contents);
+        self.spawn_destroyed_contents_observed(destroyed_contents, gone);
         self.native_leaves_flush();
         // Frames, paintings, cushions and armour stands last: vanilla lists
         // the entities in reach before hurting any, so the items they drop
@@ -1839,9 +1849,7 @@ impl Game<'_> {
             );
         }
         if let Some(entity) = self.world.block_entities.get(&key).cloned() {
-            let custom = self.world.block_names.get(&key).cloned();
-            self.pending
-                .record(pos, &entity, &name, custom, self.world.block_lock(key));
+            self.pending.record_from(&self.world, pos, &entity, &name);
         } else if let Some(tag) = super::spill::saved_entity(&self.world, pos) {
             self.pending.record_saved(pos, &tag);
         }

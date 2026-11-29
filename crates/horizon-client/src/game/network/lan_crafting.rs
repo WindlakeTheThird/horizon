@@ -442,6 +442,9 @@ impl Game<'_> {
         host.hub.inventory_clicked(conn, p, &self.world, &changed);
         if let Some(observation) = &mut observation {
             observation.closed = !transformed;
+            if transformed {
+                observation.provenance_consumed_crafting_grid();
+            }
         }
         self.provenance_click_after(observation, p);
         true
@@ -666,6 +669,9 @@ impl Game<'_> {
         }
         if let Some(observation) = &mut observation {
             observation.closed = !transformed;
+            if transformed {
+                observation.provenance_consumed_block_inputs();
+            }
         }
         self.provenance_click_after(observation, p);
         true
@@ -1227,6 +1233,7 @@ impl Game<'_> {
             }
             if let Some(mut observation) = observation {
                 observation.closed = !transformed;
+                observation.consumed_inputs = transformed;
                 let mut inputs: [_; 9] = std::array::from_fn(|n| menu.slot(n + 1).cloned());
                 self.provenance_menu_input_after(observation, p, &mut inputs);
                 for (n, stack) in inputs.into_iter().enumerate() {

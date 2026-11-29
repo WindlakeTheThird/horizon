@@ -286,12 +286,83 @@ impl Game<'_> {
         let mut stack = ItemStack::new(&self.res.facts().get(state).item, 1);
         let patch = block_entity_item::collected_components(&saved);
         (stack.damage, stack.extra) = item_data::decode_components(Some(&Tag::Compound(patch)));
+        if self
+            .lan
+            .as_ref()
+            .is_some_and(|host| host.hub.provenance_on())
+        {
+            stack.stack_id = self.world.block_stack_id(key);
+            if let Some(BlockEntity::Chest(items)) = self.world.block_entities.get(&key) {
+                stack.data_mut().container = items
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(slot, stack)| Some((slot as u8, stack.clone()?)))
+                    .collect();
+            }
+        }
         self.spawn_item_own(stack, pos.map(|v| f64::from(v) + 0.5), 10);
     }
 
     /// `BlockItem.updateBlockStateFromTag`: the properties of the item's
     /// `block_state` component (a hive's honey level, a statue's pose) set on
     /// the block just placed at `pos`. Returns the state it has now.
+    pub(super) fn provenance_place_shulker(
+        &mut self,
+        pos: [i32; 3],
+        from: horizon_core::provenance::Location,
+        mut stack: ItemStack,
+        actor: horizon_core::provenance::Actor,
+    ) {
+        use horizon_core::provenance::{Cause, Location, Transaction};
+        let key = (pos[0], pos[1], pos[2]);
+        let state = self.world.block(pos[0], pos[1], pos[2]);
+        let facts = self.res.facts().get(state);
+        if !super::storage::is_shulker_box(&facts.name) || stack.item != facts.item {
+            return;
+        }
+        let Some(lan) = self.lan.as_mut() else { return };
+        let tick = lan.hub.ticks;
+        let Some(observer) = lan.hub.provenance_host_mut() else {
+            return;
+        };
+        let Some(entity) = self.world.block_entities.get_mut(&key) else {
+            return;
+        };
+        let dim = horizon_client::lan::provenance::dimension_id(self.dim.id());
+        let max = |stack: &ItemStack| stack.max_stack_size(world_items!(self));
+        let mut before = observer.snapshot(&max);
+        before.stack(from, &mut stack);
+        let before = before.finish();
+        block_entity_item::preserve_placed_contents(&stack, entity.slots_mut());
+        let mut view = observer.hygiene_and_collect(&max);
+        for (slot, stack) in entity.slots_mut().iter_mut().enumerate() {
+            view.slot(
+                Location::Block {
+                    dim,
+                    pos,
+                    slot: slot as u16,
+                },
+                stack,
+            );
+        }
+        let mut after = view.finish();
+        if stack.stack_id.is_tracked() {
+            self.world.set_block_stack_id(key, stack.stack_id);
+            after.push(super::saving::placed_shulker(
+                dim,
+                pos,
+                stack.stack_id,
+                stack.item,
+            ));
+        }
+        self.world.modified.insert((pos[0] >> 4, pos[2] >> 4));
+        observer.transaction(
+            &Transaction::new(tick, actor, Cause::Place)
+                .before(&before)
+                .after(&after),
+        );
+    }
+
     pub(super) fn apply_item_block_state(
         &mut self,
         pos: [i32; 3],
@@ -375,6 +446,8 @@ impl Game<'_> {
             .lan
             .as_ref()
             .is_some_and(|host| host.hub.provenance_on())
+            && !self.creative
+            && stack.count == 1
             && super::storage::is_shulker_box(name)
         {
             block_entity_item::preserve_placed_contents(stack, entity.slots_mut());
@@ -831,6 +904,7 @@ mod styled_name_model_tests {
     use super::*;
     use crate::game::native_entity_refs::tests::with_game;
     use horizon_core::position::BlockPos;
+    use std::sync::Arc;
 
     fn parse(input: &str) -> Tag {
         let (tag, used) = horizon_core::nbt::parse_snbt(input).unwrap();
@@ -884,6 +958,192 @@ mod styled_name_model_tests {
                 ));
             }
         }
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn provenance_placed_shulker_survives_disk_and_break_and_clone_rekeys_contents() {
+        use horizon_core::provenance::{
+            Actor, AlertKind, Loaded, Location, Pass, STACK_ID_NBT_KEY,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let Loaded::Active(sink) =
+            horizon_antidupe::load_from_server_toml("[antidupe]\nenabled=true\nlog=''", dir.path())
+        else {
+            panic!("expected ledger");
+        };
+        crate::game::native_guest_turn_tests::with_guests(|game| {
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .set_provenance(Some(sink.clone()));
+            game.build_registries();
+            game.set_allow_commands(true);
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
+            game.block_ticks
+                .add_empty_chunk(BlockPos::new(0, 0, 0).chunk())
+                .unwrap();
+            let pos = [4, 64, 5];
+            let key = (4, 64, 5);
+            assert!(game.run_command("setblock 4 64 5 minecraft:shulker_box"));
+            let mut shell = ItemStack::new("minecraft:shulker_box", 1);
+            shell
+                .data_mut()
+                .container
+                .push((3, ItemStack::new("minecraft:diamond_sword", 1)));
+            game.as_guest(12, |game| {
+                game.selected = 0;
+                game.inventory[0] = Some(shell);
+            })
+            .unwrap();
+            let shell = game.lan.as_ref().unwrap().hub.guest(12).unwrap().inventory[0]
+                .clone()
+                .unwrap();
+            let self_id = shell.stack_id;
+            let child_id = shell.data().unwrap().container[0].1.stack_id;
+            assert!(game.run_command("setblock 6 64 5 minecraft:shulker_box"));
+            game.as_guest(12, |game| {
+                game.creative = true;
+                game.apply_placed_item([6, 64, 5], &shell, false);
+                game.consume_held();
+                assert!(game.held().unwrap().stack_id.same_id(self_id));
+                game.creative = false;
+            })
+            .unwrap();
+            assert!(!game.world.block_stack_id((6, 64, 5)).is_tracked());
+            assert!(
+                !game.world.block_entities.get(&(6, 64, 5)).unwrap().slots()[3]
+                    .as_ref()
+                    .unwrap()
+                    .stack_id
+                    .is_tracked()
+            );
+            assert!(self_id.is_tracked() && child_id.is_tracked());
+            game.as_guest(12, |game| {
+                game.apply_placed_item(pos, &shell, false);
+                game.consume_held_for_transfer();
+                game.provenance_place_shulker(
+                    pos,
+                    Location::PlayerSlot {
+                        player: 12,
+                        slot: 0,
+                    },
+                    shell.clone(),
+                    Actor::Player {
+                        uuid: 12,
+                        creative: false,
+                        op: 0,
+                    },
+                );
+            })
+            .unwrap();
+            assert!(game.world.block_stack_id(key).same_id(self_id));
+            assert!(
+                game.block_entity_nbt(pos)
+                    .unwrap()
+                    .get(STACK_ID_NBT_KEY)
+                    .is_none()
+            );
+            assert!(chunk_saved(game, key).get(STACK_ID_NBT_KEY).is_none());
+            assert!(game.run_command("clone 4 64 5 4 64 5 7 64 5"));
+            assert!(!game.world.block_stack_id((7, 64, 5)).is_tracked());
+            assert!(
+                !game.world.block_entities.get(&(7, 64, 5)).unwrap().slots()[3]
+                    .as_ref()
+                    .unwrap()
+                    .stack_id
+                    .same_id(child_id)
+            );
+            let census = game.collect_chunk_provenance([(0, 0)]).unwrap();
+            game.publish_provenance_census(Pass::Save, &census);
+            let resident = game.world.chunks.get(&(0, 0)).unwrap();
+            let chunks = game.with_entities([resident]);
+            let registry = game.pack.assets.registry;
+            let biomes = game.res.biomes();
+            game.save.set_provenance(true);
+            game.save.save(&chunks, registry, biomes).unwrap();
+            let mut loaded = game.save.load(0, 0, registry, biomes).unwrap();
+            let extras = loaded.saved.as_ref().unwrap();
+            assert!(
+                extras
+                    .block_stack_ids
+                    .iter()
+                    .any(|(pos, id)| *pos == key && id.same_id(self_id))
+            );
+            assert!(
+                extras
+                    .block_entity_sources
+                    .iter()
+                    .all(|(_, tag)| tag.get(STACK_ID_NBT_KEY).is_none())
+            );
+            game.world.install_chunk_block_entities(&mut loaded);
+            game.world.chunks.insert((0, 0), Arc::new(loaded));
+            let census = game.collect_chunk_provenance([(0, 0)]).unwrap();
+            game.publish_provenance_census(Pass::Load, &census);
+            game.destroy_block_dropping(pos).unwrap();
+            assert!(!game.world.block_stack_id(key).is_tracked());
+            let drop = game
+                .dropped
+                .iter()
+                .find(|item| item.stack.stack_id.same_id(self_id))
+                .expect("dropped placed box");
+            assert!(
+                drop.stack.data().unwrap().container[0]
+                    .1
+                    .stack_id
+                    .same_id(child_id)
+            );
+            let picked = drop.id;
+            let at = [drop.position.x, drop.position.y, drop.position.z];
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .update_guest(12, |guest| guest.position = at)
+                .unwrap();
+            game.dropped
+                .iter_mut()
+                .find(|item| item.id == picked)
+                .unwrap()
+                .pickup_delay = 0;
+            game.guest_pickups(game.guest_index(12).unwrap());
+            let picked = game
+                .lan
+                .as_ref()
+                .unwrap()
+                .hub
+                .guest(12)
+                .unwrap()
+                .inventory
+                .iter()
+                .flatten()
+                .find(|stack| stack.stack_id.same_id(self_id))
+                .expect("picked up placed box");
+            assert!(
+                picked.data().unwrap().container[0]
+                    .1
+                    .stack_id
+                    .same_id(child_id)
+            );
+            let updated = game.collect_chunk_provenance([(0, 0)]).unwrap();
+            game.publish_provenance_census(Pass::Save, &updated);
+            let mut alerts = Vec::new();
+            sink.alerts(&mut alerts);
+            assert!(alerts.is_empty(), "{alerts:?}");
+            game.publish_provenance_census(Pass::Load, &census);
+            sink.alerts(&mut alerts);
+            assert!(
+                alerts.iter().any(|alert| alert.id.same_id(self_id)
+                    && matches!(
+                        alert.kind,
+                        AlertKind::Resurrection | AlertKind::LocationCollision
+                    )),
+                "{alerts:?}"
+            );
+        });
     }
 
     #[test]

@@ -406,7 +406,7 @@ impl Game<'_> {
         self.persist.raw.insert(frame.id, raw);
         self.item_frames.push(frame);
         if !self.creative {
-            self.consume_held();
+            self.consume_held_for_transfer();
         }
         self.award_stat("used", &stack.item, 1);
         true
@@ -500,7 +500,7 @@ impl Game<'_> {
         let ctx = self.who_context(Some(horizon_client::mobs::Who::Player), None);
         self.post_game_event("minecraft:block_change", at, ctx);
         if action == "put" && !self.creative {
-            self.consume_held();
+            self.consume_held_for_transfer();
         }
         if let (Some(player), Some(name)) = (self.lan_acting_uuid, self.lan_acting_name.clone()) {
             let frame = self.item_frames.iter().find(|f| f.id == entity_id);

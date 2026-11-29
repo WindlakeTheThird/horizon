@@ -510,6 +510,8 @@ fn snapshot_and_wal_replay_restore_live_state_high_water_and_seals() {
     let seal = RecordKind::Seal {
         place: PlaceKey::Player(1),
         ids: [id, id + 1].into(),
+        watched: None,
+        vehicles: Default::default(),
     };
     state.apply(1, &seal);
     writer.checkpoint(&state, false).unwrap();
@@ -870,4 +872,323 @@ fn torn_multi_record_batch_replays_none_of_its_records() {
     assert!(post_crash);
     assert!(state.active.is_empty());
     assert_eq!(state.high_water_seq, 0);
+}
+
+#[test]
+fn a_turn_that_loses_a_stack_keeps_the_id_live_for_a_later_transfer() {
+    let scratch = Scratch::new();
+    let ledger = scratch.ledger();
+    let id = ledger.reserve(1).start;
+    let held = [totem(id, slot(1, 0))];
+    view(&*ledger, 1, Pass::Load, 1, &held);
+    assert_eq!(
+        ledger.transaction(&Transaction::new(2, SURVIVAL, Cause::Tick)),
+        Verdict::Allow
+    );
+    let entity = [at(&held[0], Location::Entity { uuid: 7, slot: 0 })];
+    // With a missing home this commits a move immediately. A second sight
+    // while the entity is sealed proves that the earlier move was accepted.
+    let place = Place::EntityChunk {
+        dim: 0,
+        cx: 0,
+        cz: 0,
+    };
+    ledger.census(&Census {
+        tick: 3,
+        pass: Pass::Save,
+        place,
+        held: &entity,
+    });
+    ledger.census(&Census {
+        tick: 4,
+        pass: Pass::Unload,
+        place,
+        held: &entity,
+    });
+    assert!(drain(&*ledger).is_empty());
+    view(&*ledger, 5, Pass::Load, 1, &held);
+    assert!(
+        assert_alert(&*ledger, id, AlertKind::Resurrection)
+            .detail
+            .contains("after a save")
+    );
+}
+
+#[test]
+fn destroying_a_container_keeps_spilled_children_alive_and_flags_a_stale_shell() {
+    use horizon_core::provenance::Destroy;
+    let scratch = Scratch::new();
+    let ledger = scratch.ledger();
+    let id = ledger.reserve(2).start;
+    let ground = Location::Entity { uuid: 10, slot: 0 };
+    let shell = Held {
+        item: "minecraft:shulker_box".into(),
+        ..totem(id, ground)
+    };
+    let child = totem(
+        id + 1,
+        Location::Nested {
+            within: shell.id,
+            index: 2,
+        },
+    );
+    let before = [shell.clone(), child.clone()];
+    let after = [at(&child, Location::Entity { uuid: 11, slot: 0 })];
+    let place = Place::EntityChunk {
+        dim: 1,
+        cx: 0,
+        cz: 0,
+    };
+    ledger.census(&Census {
+        tick: 1,
+        pass: Pass::Load,
+        place,
+        held: &before,
+    });
+    assert_eq!(
+        ledger.transaction(
+            &Transaction::new(2, Actor::Server, Cause::Destroy(Destroy::Burn))
+                .before(&before)
+                .after(&after)
+                .destroyed(&before)
+        ),
+        Verdict::Allow
+    );
+    ledger.census(&Census {
+        tick: 3,
+        pass: Pass::Save,
+        place,
+        held: &after,
+    });
+    assert!(drain(&*ledger).is_empty());
+    ledger.census(&Census {
+        tick: 4,
+        pass: Pass::Load,
+        place,
+        held: &[shell],
+    });
+    assert!(
+        assert_alert(&*ledger, id, AlertKind::Resurrection)
+            .detail
+            .contains("terminal")
+    );
+}
+
+fn diamond(count: u32, at: Location) -> Held {
+    Held {
+        at,
+        id: StackId::NONE,
+        item: "minecraft:diamond".into(),
+        count,
+        max: 64,
+        origin: Origin::Kept,
+    }
+}
+
+#[test]
+fn valuables_seal_count_only_changes_and_persist_across_checkpoints() {
+    let scratch = Scratch::new();
+    let config = Config {
+        enabled: true,
+        track: Track::Valuables,
+        log: String::new(),
+        ..Config::default()
+    };
+    let open = || crate::ledger::Ledger::open(config.clone(), &scratch.world()).unwrap();
+    let place = Place::Chunk {
+        dim: 3,
+        cx: 0,
+        cz: 0,
+    };
+    let slot = |slot| Location::Block {
+        dim: 3,
+        pos: [0, 65, 0],
+        slot,
+    };
+    let census = |sink: &dyn Sink, tick, pass, held: &[Held]| {
+        sink.census(&Census {
+            tick,
+            pass,
+            place,
+            held,
+        })
+    };
+    {
+        let ledger = open();
+        assert!(!ledger.policy().track_stackables);
+        assert!(
+            ledger
+                .policy()
+                .watched
+                .iter()
+                .any(|item| &**item == "minecraft:diamond")
+        );
+        census(&ledger, 1, Pass::Save, &[diamond(10, slot(0))]);
+        ledger.flush(Flush::Save);
+        let split = [diamond(3, slot(0)), diamond(5, slot(1))];
+        let on_player = [diamond(2, Location::PlayerSlot { player: 1, slot: 0 })];
+        let after = [split[0].clone(), split[1].clone(), on_player[0].clone()];
+        assert_eq!(
+            ledger.transaction(&transaction(2, &[diamond(10, slot(0))], &after)),
+            Verdict::Allow
+        );
+        // Only the watched counts change, with an unchanged (empty) ID set.
+        census(&ledger, 2, Pass::Save, &split);
+        ledger.flush(Flush::Periodic);
+        assert!(drain(&ledger).is_empty());
+    }
+    {
+        let ledger = open();
+        census(&ledger, 3, Pass::Load, &[diamond(8, slot(0))]);
+        assert!(drain(&ledger).is_empty());
+        census(&ledger, 4, Pass::Unload, &[diamond(8, slot(0))]);
+        census(&ledger, 5, Pass::Load, &[diamond(9, slot(0))]);
+        assert_alert(&ledger, 0, AlertKind::CountInflation);
+        ledger.flush(Flush::Shutdown);
+    }
+    let ledger = open();
+    census(&ledger, 6, Pass::Load, &[diamond(9, slot(0))]);
+    let alert = assert_alert(&ledger, 0, AlertKind::CountInflation);
+    assert!(!alert.post_crash);
+}
+
+#[test]
+fn valuables_allow_only_the_watched_cargo_returning_from_a_saved_player_vehicle() {
+    let scratch = Scratch::new();
+    let ledger = crate::ledger::Ledger::open(
+        Config {
+            enabled: true,
+            track: Track::Valuables,
+            log: String::new(),
+            ..Config::default()
+        },
+        &scratch.world(),
+    )
+    .unwrap();
+    let place = Place::EntityChunk {
+        dim: 3,
+        cx: 1,
+        cz: 2,
+    };
+    let cargo = Location::Entity { uuid: 51, slot: 0 };
+    ledger.census(&Census {
+        tick: 1,
+        pass: Pass::Save,
+        place,
+        held: &[],
+    });
+    ledger.census(&Census {
+        tick: 2,
+        pass: Pass::Unload,
+        place,
+        held: &[],
+    });
+    view(&ledger, 2, Pass::Save, 1, &[diamond(6, cargo)]);
+    view(&ledger, 2, Pass::Unload, 1, &[diamond(6, cargo)]);
+    ledger.census(&Census {
+        tick: 3,
+        pass: Pass::Load,
+        place,
+        held: &[diamond(6, cargo)],
+    });
+    assert!(drain(&ledger).is_empty());
+    ledger.census(&Census {
+        tick: 4,
+        pass: Pass::Unload,
+        place,
+        held: &[],
+    });
+    ledger.census(&Census {
+        tick: 5,
+        pass: Pass::Load,
+        place,
+        held: &[diamond(7, cargo)],
+    });
+    assert_alert(&ledger, 0, AlertKind::CountInflation);
+}
+
+#[test]
+fn watched_only_seal_replays_after_a_phase_one_wal_batch() {
+    let scratch = Scratch::new();
+    let dir = scratch.storage();
+    let period = Duration::from_secs(1);
+    let (mut state, allocator, mut writer, _) = wal::open(&dir, 0, period).unwrap();
+    let place = PlaceKey::Chunk(1, 0, 0);
+    let legacy = RecordKind::Seal {
+        place: place.clone(),
+        ids: HashSet::new(),
+        watched: None,
+        vehicles: Default::default(),
+    };
+    state.apply(1, &legacy);
+    let watched = [("minecraft:diamond".into(), 6u64)].into();
+    let updated = RecordKind::Seal {
+        place: place.clone(),
+        ids: HashSet::new(),
+        watched: Some(watched),
+        vehicles: Default::default(),
+    };
+    writer.append(1, vec![legacy]).unwrap();
+    writer.append(2, vec![updated]).unwrap();
+    drop(writer);
+    drop(allocator);
+    let (replayed, _, _, _) = wal::open(&dir, 0, period).unwrap();
+    let saved = &replayed.sealed_places[&place];
+    assert!(saved.sealed && saved.ids.is_empty());
+    assert_eq!(saved.watched.as_ref().unwrap()["minecraft:diamond"], 6);
+}
+
+#[test]
+fn a_bucket_transformation_with_the_same_id_keeps_its_lineage() {
+    use horizon_core::provenance::Destroy;
+    let scratch = Scratch::new();
+    let ledger = scratch.ledger();
+    let id = ledger.reserve(1).start;
+    let full = Held {
+        item: "minecraft:water_bucket".into(),
+        ..totem(id, slot(1, 0))
+    };
+    let empty = Held {
+        item: "minecraft:bucket".into(),
+        max: 16,
+        ..full.clone()
+    };
+    let before = [full];
+    let after = [empty];
+    view(&*ledger, 1, Pass::Load, 1, &before);
+    assert_eq!(
+        ledger.transaction(
+            &Transaction::new(2, SURVIVAL, Cause::Destroy(Destroy::Used))
+                .before(&before)
+                .after(&after)
+                .destroyed(&before),
+        ),
+        Verdict::Allow
+    );
+    view(&*ledger, 3, Pass::Load, 1, &after);
+    assert!(drain(&*ledger).is_empty());
+}
+
+#[test]
+fn a_mod_resurrection_is_logged_without_an_operator_alert() {
+    use horizon_core::provenance::Destroy;
+    let scratch = Scratch::new();
+    let config = Config {
+        enabled: true,
+        ..Config::default()
+    };
+    let ledger = crate::ledger::Ledger::open(config.clone(), &scratch.world()).unwrap();
+    let snapshot = [totem(ledger.reserve(1).start, slot(1, 0))];
+    view(&ledger, 1, Pass::Load, 1, &snapshot);
+    let consumed =
+        Transaction::new(2, SURVIVAL, Cause::Destroy(Destroy::Used)).destroyed(&snapshot);
+    assert_eq!(ledger.transaction(&consumed), Verdict::Allow);
+    let restore = Transaction::new(3, Actor::Mod, Cause::ModWrite).after(&snapshot);
+    assert_eq!(ledger.transaction(&restore), Verdict::Allow);
+    assert!(drain(&ledger).is_empty());
+    let log = fs::read_to_string(scratch.0.join(&config.log)).unwrap();
+    assert!(
+        log.contains("kind=Resurrection") && log.contains("actor=Some(Mod)"),
+        "{log}"
+    );
 }

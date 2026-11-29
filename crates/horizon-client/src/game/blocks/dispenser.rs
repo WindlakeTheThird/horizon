@@ -604,6 +604,16 @@ impl Game<'_> {
         facing: Direction,
         stack: ItemStack,
     ) -> Result<Option<ItemStack>> {
+        self.dispense_item_from(pos, facing, stack, None)
+    }
+
+    pub(super) fn dispense_item_from(
+        &mut self,
+        pos: Pos,
+        facing: Direction,
+        stack: ItemStack,
+        slot: Option<u16>,
+    ) -> Result<Option<ItemStack>> {
         let mut answer = None;
         if self.serving.is_some() || self.options.dedicated.is_some() {
             // A mod's global `dispenser_acts` first, then the block the dispenser faces
@@ -708,7 +718,7 @@ impl Game<'_> {
                         )
                     }) =>
             {
-                self.dispense_shulker_box(pos, facing, stack)?
+                self.dispense_shulker_box(pos, facing, stack, slot)?
             }
             _ if self.dispenses_as_filled_bucket(&item) => {
                 self.dispense_filled_bucket(pos, facing, stack)?
@@ -1845,6 +1855,7 @@ impl Game<'_> {
         pos: Pos,
         facing: Direction,
         stack: ItemStack,
+        slot: Option<u16>,
     ) -> Result<Dispensed> {
         let front = offset(pos, facing);
         let below_empty = self
@@ -1905,6 +1916,25 @@ impl Game<'_> {
         self.apply_placed_item([target.0, target.1, target.2], &stack, false);
         self.block_item_placed(&stack, None, placed, &ctx);
         self.process_level_events()?;
+        if stack.count == 1
+            && let Some(slot) = slot
+            && self
+                .lan
+                .as_ref()
+                .is_some_and(|host| host.hub.provenance_on())
+        {
+            use horizon_core::provenance::{Actor, Location};
+            self.provenance_place_shulker(
+                [target.0, target.1, target.2],
+                Location::Block {
+                    dim: horizon_client::lan::provenance::dimension_id(self.dim.id()),
+                    pos: [pos.0, pos.1, pos.2],
+                    slot,
+                },
+                stack.clone(),
+                Actor::Server,
+            );
+        }
         Ok((shrink(stack), CLICK))
     }
 
@@ -2192,13 +2222,8 @@ impl Game<'_> {
                     .play("minecraft:entity.sulfur_cube.eject", sound_at, 1.0, 1.0);
             }
             Species::Sheep if !m.extra.sheared && !m.is_baby() => {
-                let color =
-                    horizon_client::mobs::render::DYE_NAMES[m.extra.color as usize & 15];
-                self.play_bound_sound(
-                    shear_sound("minecraft:entity.sheep.shear"),
-                    entity_id,
-                    None,
-                );
+                let color = horizon_client::mobs::render::DYE_NAMES[m.extra.color as usize & 15];
+                self.play_bound_sound(shear_sound("minecraft:entity.sheep.shear"), entity_id, None);
                 let drops = self.sequence_loot(
                     "minecraft:shearing/sheep",
                     &format!("minecraft:shearing/sheep/{color}"),

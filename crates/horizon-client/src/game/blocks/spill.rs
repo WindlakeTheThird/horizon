@@ -31,6 +31,7 @@ use {
 #[derive(Default)]
 pub(super) struct Pending {
     pub(super) shulker: HashMap<[i32; 3], Vec<(u8, ItemStack)>>,
+    shulker_ids: HashMap<[i32; 3], horizon_core::provenance::StackId>,
     pub(super) banner: HashMap<[i32; 3], Banner>,
     /// The block's item and the custom name.
     pub(super) names: HashMap<[i32; 3], (String, Tag)>,
@@ -53,6 +54,14 @@ impl Pending {
         let key = (pos[0], pos[1], pos[2]);
         let name = world.block_names.get(&key).cloned();
         self.record(pos, entity, block, name, world.block_lock(key));
+        if is_shulker_box(block) {
+            let id = world.block_stack_id(key);
+            if id.is_tracked() {
+                self.shulker_ids.insert(pos, id);
+            } else {
+                self.shulker_ids.remove(&pos);
+            }
+        }
     }
     /// Remember what the block entity at `pos` copies into its own drop.
     /// Name and lock live outside the model: snapshot the actual lock before
@@ -123,6 +132,11 @@ impl Pending {
     }
     /// Copy what was remembered for `pos` into a drop of the block.
     pub(super) fn attach(&mut self, pos: [i32; 3], stack: &mut ItemStack) {
+        if is_shulker_box(&stack.item)
+            && let Some(id) = self.shulker_ids.remove(&pos)
+        {
+            stack.stack_id = id;
+        }
         if is_shulker_box(&stack.item)
             && let Some(contents) = self.shulker.remove(&pos)
             && !contents.is_empty()
@@ -407,6 +421,11 @@ pub(super) struct Spill {
     /// Block entities the behaviour removed, for the game's own follow-ups
     /// (open screens, playing songs).
     pub(super) removed: Vec<([i32; 3], BlockEntity)>,
+    provenance_removed: Vec<(
+        [i32; 3],
+        horizon_core::provenance::StackId,
+        std::sync::Arc<str>,
+    )>,
     /// Runs of `spawns` a player's use popped (a picked berry bush), for the
     /// mods' `native_loot_drops`.
     pub(super) used: Vec<UsedDrops>,
@@ -927,7 +946,15 @@ impl GameLevel<'_> {
         let entity = self.world.block_entities.remove(&key);
         self.positions.hoppers.remove(&key);
         self.world.block_names.remove(&key);
-        self.world.forget_block_entity_source(key);
+        let id = self.world.take_block_entity_source_stack_id(key);
+        if id.is_tracked() {
+            let item = self.facts.get(old).item.clone();
+            let at = [pos.x, pos.y, pos.z];
+            self.spill.provenance_removed.push((at, id, item));
+            if side_effects && self.drop_breaker_at == Some(pos) {
+                self.pending.shulker_ids.insert(at, id);
+            }
+        }
         let name = self.facts.get(old).name.clone();
         let kind = match &entity {
             // BaseContainerBlockEntity.preRemoveSideEffects: Containers.dropContents, unless the
@@ -1200,7 +1227,7 @@ impl Game<'_> {
         let epoch = self.native_lifecycle.epoch()?;
         Some(EntityRef::new(epoch, id.filter(|id| *id != 0)?))
     }
-    pub(super) fn provenance_block_departure(
+    pub(in crate::game) fn provenance_block_departure(
         &self,
         pos: [i32; 3],
     ) -> Option<Vec<horizon_core::provenance::Held>> {
@@ -1220,7 +1247,17 @@ impl Game<'_> {
                 stack,
             );
         }
-        let held = view.finish();
+        let mut held = view.finish();
+        let id = self.world.block_stack_id((pos[0], pos[1], pos[2]));
+        if id.is_tracked() {
+            let state = self.world.block(pos[0], pos[1], pos[2]);
+            held.push(super::saving::placed_shulker(
+                dim,
+                pos,
+                id,
+                self.res.facts().get(state).item.clone(),
+            ));
+        }
         (!held.is_empty()).then_some(held)
     }
 
@@ -1228,6 +1265,21 @@ impl Game<'_> {
         &mut self,
         first_entity: u32,
         before: &[horizon_core::provenance::Held],
+    ) {
+        self.record_provenance_departure(
+            first_entity,
+            before,
+            &[],
+            horizon_core::provenance::Cause::Drop,
+        );
+    }
+
+    pub(in crate::game) fn record_provenance_departure(
+        &mut self,
+        first_entity: u32,
+        before: &[horizon_core::provenance::Held],
+        destroyed: &[horizon_core::provenance::Held],
+        cause: horizon_core::provenance::Cause,
     ) {
         use horizon_core::provenance::{Actor, Cause, Location, Transaction};
         let entities: Vec<_> = self
@@ -1250,15 +1302,22 @@ impl Game<'_> {
         };
         let mut view = observer.hygiene_and_collect(&max);
         for item in self.dropped.iter_mut() {
-            if let Some(&uuid) = entities.get(&item.id) {
+            if let Some(&uuid) = entities.get(&item.id)
+                && (!matches!(cause, Cause::Destroy(_))
+                    || !item.stack.stack_id.is_tracked()
+                    || before
+                        .iter()
+                        .any(|held| held.id.same_id(item.stack.stack_id)))
+            {
                 view.stack(Location::Entity { uuid, slot: 0 }, &mut item.stack);
             }
         }
         let after = view.finish();
         observer.transaction(
-            &Transaction::new(tick, Actor::Server, Cause::Drop)
+            &Transaction::new(tick, Actor::Server, cause)
                 .before(before)
-                .after(&after),
+                .after(&after)
+                .destroyed(destroyed),
         );
     }
 
@@ -1327,7 +1386,10 @@ impl Game<'_> {
                     }
                 }
             }
-            let held = view.finish();
+            let mut held = view.finish();
+            held.extend(spill.provenance_removed.iter().map(|(pos, id, item)| {
+                super::saving::placed_shulker(dim, *pos, *id, item.clone())
+            }));
             (!held.is_empty()).then_some(held)
         });
         for s in spill.spawns {
