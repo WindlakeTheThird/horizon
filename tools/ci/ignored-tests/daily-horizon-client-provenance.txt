@@ -1,0 +1,2 @@
+horizon-client game::levels::tests::provenance_parked_dimension_close_seals_block_and_entity_holders lib daily resources
+horizon-client game::machines::tests::provenance_hopper_partial_and_whole_transfers_round_trip lib daily resources

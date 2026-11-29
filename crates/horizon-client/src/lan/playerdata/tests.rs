@@ -1069,6 +1069,63 @@ fn a_saved_root_vehicle_comes_back() {
     assert_eq!(again.player_tag().get("RootVehicle"), Some(&root));
 }
 
+#[test]
+fn provenance_disabled_player_saves_scrub_unrestored_vehicle_cargo() {
+    use horizon_core::provenance::{STACK_ID_NBT_KEY, StackId};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut player = guest();
+    let vehicle = [1, 2, 3, 4];
+    let mut cargo = ItemStack::new("minecraft:diamond_sword", 1);
+    cargo.stack_id = StackId::new(12, 37);
+    let item = maybe_disk_codec(true, || crate::save::item_to_nbt(&cargo));
+    let boat = |cargo| {
+        Tag::compound([
+            ("id", Tag::String("minecraft:oak_chest_boat".into())),
+            ("UUID", Tag::IntArray(vehicle.to_vec())),
+            ("Items", Tag::List(vec![cargo])),
+        ])
+    };
+    let root = |cargo| {
+        Tag::compound([
+            ("Attach", Tag::IntArray(vehicle.to_vec())),
+            ("Entity", boat(cargo)),
+        ])
+    };
+    player.saved_vehicle = Some(vehicle);
+    player.saved = Some(Tag::compound([("RootVehicle", root(item.clone()))]));
+
+    let expected = root(crate::save::item_to_nbt(&cargo));
+    let file = path(dir.path(), player.uuid);
+    for mode in 0..4 {
+        assert!(save_disk(&player, dir.path(), true));
+        assert!(item.get(STACK_ID_NBT_KEY).is_some());
+        assert_eq!(
+            read_dat(&file).unwrap().get("RootVehicle"),
+            Some(&root(item.clone()))
+        );
+
+        let mut loaded = guest();
+        assert!(load(&mut loaded, dir.path(), &Default::default()));
+        assert_eq!(loaded.saved_vehicle, Some(vehicle));
+        match mode {
+            0 => assert!(save(&loaded, dir.path())),
+            1 => save_now(&loaded, dir.path()).unwrap(),
+            2 => {
+                let mut autosaves = Autosaves::default();
+                autosaves.enqueue(&loaded, dir.path());
+                assert_eq!(autosaves.completed(true).len(), 1);
+            }
+            _ => {
+                assert!(save_owner(&loaded, &mut Level::default(), dir.path()));
+                let first_write = read_dat(&file.with_extension("dat_old")).unwrap();
+                assert_eq!(first_write.get("RootVehicle"), Some(&expected));
+            }
+        }
+        assert_eq!(read_dat(&file).unwrap().get("RootVehicle"), Some(&expected));
+    }
+}
+
 fn abilities(g: &Guest) -> (i8, f32) {
     match g.abilities_packet() {
         horizon_protocol::packets::play::Clientbound::PlayerAbilities(p) => {

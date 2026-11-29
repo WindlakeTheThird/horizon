@@ -381,11 +381,7 @@ pub fn apply(guest: &mut Guest, level: &Level, prototypes: &crate::item_data::It
 
 /// The cross-server export's player compound (`arrivals::export_record`).
 pub fn player_tag(guest: &Guest) -> Tag {
-    let mut tag = encode_player_tag(guest);
-    if let Some(vehicle) = tag.get_mut("RootVehicle") {
-        crate::save::strip_provenance(vehicle);
-    }
-    tag
+    encode_player_tag(guest)
 }
 
 fn encode_player_tag(guest: &Guest) -> Tag {

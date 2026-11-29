@@ -1784,7 +1784,7 @@ impl Game<'_> {
     pub(in crate::game) fn state_to_nbt(&self, state: BlockStateId) -> Tag {
         entity_nbt::state_to_nbt(self.pack.assets.registry, state)
     }
-    fn collect_entity_provenance(
+    pub(super) fn collect_entity_provenance(
         &mut self,
         keys: &HashSet<ChunkKey>,
     ) -> Option<

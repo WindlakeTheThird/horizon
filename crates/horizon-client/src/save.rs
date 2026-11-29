@@ -5125,6 +5125,12 @@ impl Level {
                 Tag::compound([("Attach", uuid_tag(vehicle))]),
             );
         }
+        // An un-restored ride can carry raw NBT from a world that tracked IDs.
+        if !horizon_core::provenance::in_disk_codec()
+            && let Some(vehicle) = p.get_mut("RootVehicle")
+        {
+            strip_provenance(vehicle);
+        }
         p
     }
     /// Write every file; a world without a player UUID gets a random one.

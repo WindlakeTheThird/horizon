@@ -740,7 +740,8 @@ impl Inner {
                     log::error!("mark anti-dupe shutdown clean: {err}");
                 }
             }
-            Err(err) => log::error!("flush anti-dupe ledger: {err}"),
+            Err(err) if !self.writer.is_degraded() => log::error!("flush anti-dupe ledger: {err}"),
+            Err(_) => {}
         }
         self.stopped = shutdown;
     }

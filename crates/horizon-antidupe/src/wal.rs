@@ -203,6 +203,10 @@ pub(crate) fn open(
         .write(true)
         .open(dir.join(WAL_FILE))?;
     let replay = replay(&mut file, &mut state, generation)?;
+    // No saved holder remains resident across a process restart.
+    for saved in state.sealed_places.values_mut() {
+        saved.sealed = true;
+    }
     if state.high_water_seq > allocator.bound {
         return Err(invalid(
             "ledger high-water mark exceeds the durable ID bound",
@@ -446,6 +450,10 @@ impl Writer {
             self.join();
         }
         result
+    }
+
+    pub(crate) fn is_degraded(&self) -> bool {
+        self.health.lock().unwrap().degraded
     }
 
     pub(crate) fn take_failures(&self) -> Vec<String> {

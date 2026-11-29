@@ -1087,10 +1087,11 @@ impl Game<'_> {
         }
         let target = self.slot_mut_at(view, slot)?;
         let current = target.as_mut().filter(|s| s.count > 0)?;
-        let one = ItemStack {
-            count: 1,
-            ..current.clone()
-        };
+        let mut one = current.clone();
+        one.count = 1;
+        if current.count > 1 {
+            one.stack_id = horizon_core::provenance::StackId::NONE;
+        }
         current.count -= 1;
         if current.count == 0 {
             *target = None;
@@ -1403,11 +1404,10 @@ impl Game<'_> {
         mod_api::run_transaction(self, |game, tx| {
             use super::api_values::TryIntoApi;
             for slot in 0..hopper.len() {
-                let Some(snapshot) = game
-                    .containers()
-                    .get(hopper, slot)
-                    .and_then(|stack| stack.try_into_api().ok())
-                else {
+                let Some(original) = game.containers().get(hopper, slot).cloned() else {
+                    continue;
+                };
+                let Ok(snapshot) = original.try_into_api() else {
                     continue;
                 };
                 let resource = ItemResource::of(&snapshot);
@@ -1417,16 +1417,15 @@ impl Game<'_> {
                 }
                 let (source, index) = hopper.locate(slot).ok_or(())?;
                 game.journal_block_entity_slot(source, index);
-                let Some(mut one) = game.take_one(hopper, slot) else {
+                if game.take_one(hopper, slot).is_none() {
                     continue;
-                };
+                }
                 let went = part.insert_any(game, tx, &resource, 1);
                 let accepted = part.checked(went, 1, &at);
                 if accepted == Some(1) {
                     return Ok(());
                 }
-                one.count = snapshot.count();
-                *game.slot_mut_at(hopper, slot).ok_or(())? = Some(one);
+                *game.slot_mut_at(hopper, slot).ok_or(())? = Some(original);
                 accepted.ok_or(())?;
             }
             Err(())
@@ -3549,6 +3548,95 @@ mod pot_signal_tests;
 mod tests {
     use super::*;
     use crate::game::game_tests::tests::server_game;
+
+    #[test]
+    #[ignore = "daily"]
+    fn provenance_hopper_partial_and_whole_transfers_round_trip() {
+        use crate::game::native_guest_turn_tests::with_guests;
+        use horizon_core::provenance::{Loaded, Pass, StackId};
+
+        let dir = tempfile::tempdir().unwrap();
+        with_guests(|game| {
+            let Loaded::Active(sink) = horizon_antidupe::load_from_server_toml(
+                "[antidupe]\nenabled=true\ntrack='all'\nlog=''",
+                dir.path(),
+            ) else {
+                panic!("ledger did not open");
+            };
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .set_provenance(Some(sink.clone()));
+            game.save.set_provenance(true);
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
+            let hopper = (2, 65, 2);
+            let chest = (2, 64, 2);
+            let registry = game.pack.assets.registry;
+            for (pos, block) in [(hopper, "minecraft:hopper"), (chest, "minecraft:chest")] {
+                game.world
+                    .set(pos.0, pos.1, pos.2, registry.default_state(block).unwrap())
+                    .unwrap();
+                game.world
+                    .block_entities
+                    .insert(pos, BlockEntity::for_block(block).unwrap());
+            }
+            let ids = sink.reserve(2);
+            let whole_id = StackId::from_raw(ids.start);
+            let partial_id = StackId::from_raw(ids.start + 1);
+            let mut sword = ItemStack::new("minecraft:diamond_sword", 1);
+            sword.stack_id = whole_id;
+            let mut diamonds = ItemStack::new("minecraft:diamond", 2);
+            diamonds.stack_id = partial_id;
+            let slots = game
+                .world
+                .block_entities
+                .get_mut(&hopper)
+                .unwrap()
+                .slots_mut();
+            slots[0] = Some(sword);
+            slots[1] = Some(diamonds);
+            game.save_level(true).unwrap();
+
+            for tick in 1..=9 {
+                game.world.game_time = tick;
+                game.tick_hopper(hopper);
+            }
+            game.save_level(true).unwrap();
+            let mut loaded = game.save.load(0, 0, registry, world_biomes!(game)).unwrap();
+            let slots = |pos| {
+                loaded
+                    .block_entities
+                    .iter()
+                    .find(|(at, _)| *at == pos)
+                    .unwrap()
+                    .1
+                    .slots()
+            };
+            let from = slots(hopper);
+            let into = slots(chest);
+            assert!(from[0].is_none());
+            let remaining = from[1].as_ref().unwrap();
+            let fragment = into[1].as_ref().unwrap();
+            assert_eq!(remaining.count, 1);
+            assert!(remaining.stack_id.same_id(partial_id));
+            assert!(into[0].as_ref().unwrap().stack_id.same_id(whole_id));
+            assert_eq!(fragment.count, 1);
+            assert!(fragment.stack_id.is_tracked());
+            assert!(!fragment.stack_id.same_id(partial_id));
+
+            for (pos, holder) in loaded.block_entities.drain(..) {
+                game.world.block_entities.insert(pos, holder);
+            }
+            let census = game.collect_chunk_provenance([(0, 0)]).unwrap();
+            game.publish_provenance_census(Pass::Load, &census);
+            let mut alerts = Vec::new();
+            sink.alerts(&mut alerts);
+            assert!(alerts.is_empty(), "{alerts:?}");
+        });
+    }
 
     /// `ShelfBlockEntity.setChanged` (no arguments) posts `BLOCK_ACTIVATE`:
     /// a container writing a shelf's slot is a block activation.

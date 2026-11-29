@@ -65,8 +65,12 @@ impl Sink for Noop {
 }
 
 fn ledger(world: &Path) -> Arc<dyn Sink> {
-    let config = "[antidupe]\nenabled=true\ntrack='all'\nlog=''\ninstance=12\n";
-    let Loaded::Active(sink) = horizon_antidupe::load_from_server_toml(config, world) else {
+    ledger_with_tracking(world, "all")
+}
+
+fn ledger_with_tracking(world: &Path, track: &str) -> Arc<dyn Sink> {
+    let config = format!("[antidupe]\nenabled=true\ntrack='{track}'\nlog=''\ninstance=12\n");
+    let Loaded::Active(sink) = horizon_antidupe::load_from_server_toml(&config, world) else {
         panic!("the test ledger did not open");
     };
     sink
@@ -553,12 +557,23 @@ fn provenance_click_soak() {
 
 #[test]
 fn provenance_persisted_duplicate_stackable_ids_are_observed_before_rekeying() {
+    assert_persisted_duplicate_alerts("all", ItemStack::new("minecraft:diamond", 16));
+}
+
+#[test]
+fn provenance_persisted_duplicate_unstackable_ids_alert_under_default_tracking() {
+    assert_persisted_duplicate_alerts(
+        "unstackable",
+        ItemStack::new("minecraft:netherite_sword", 1),
+    );
+}
+
+fn assert_persisted_duplicate_alerts(track: &str, mut stack: ItemStack) {
     let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(Some(ledger(dir.path())), 1);
+    let mut f = Fixture::new(Some(ledger_with_tracking(dir.path(), track)), 1);
     let id = StackId::from_raw(f.hub.provenance().unwrap().reserve(1).start);
-    let mut diamonds = ItemStack::new("minecraft:diamond", 16);
-    diamonds.stack_id = id;
-    let chest = BlockEntity::Chest(vec![Some(diamonds.clone()), Some(diamonds)]);
+    stack.stack_id = id;
+    let chest = BlockEntity::Chest(vec![Some(stack.clone()), Some(stack)]);
     let encoded = maybe_disk_codec(true, || {
         crate::save::block_entity_encode::encode(CHEST, &chest, "minecraft:chest")
     });

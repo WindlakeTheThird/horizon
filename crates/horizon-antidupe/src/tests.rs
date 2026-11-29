@@ -553,8 +553,25 @@ fn snapshot_and_wal_replay_restore_live_state_high_water_and_seals() {
     );
     assert_eq!(replayed.high_water_seq, id + 2);
     let sealed = &replayed.sealed_places[&PlaceKey::Player(1)];
-    assert!(!sealed.sealed);
+    assert!(sealed.sealed);
     assert_eq!(sealed.ids, [id, id + 1].into());
+}
+
+#[test]
+fn a_conflicting_load_after_restart_alerts_against_an_autosaved_holder() {
+    let scratch = Scratch::new();
+    let ledger = scratch.ledger();
+    let id = ledger.reserve(1).start;
+    let original = [totem(id, slot(1, 0))];
+    view(&*ledger, 1, Pass::Save, 1, &original);
+    assert!(drain(&*ledger).is_empty());
+    ledger.flush(Flush::Shutdown);
+    drop(ledger);
+
+    let reopened = scratch.ledger();
+    assert!(drain(&*reopened).is_empty());
+    view(&*reopened, 2, Pass::Load, 2, &[totem(id, slot(2, 0))]);
+    assert_alert(&*reopened, id, AlertKind::LocationCollision);
 }
 
 #[test]
