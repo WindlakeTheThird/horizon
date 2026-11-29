@@ -1027,7 +1027,9 @@ impl Game<'_> {
                         self.observe_finished_guest(index);
                     }
                 }
-            } else if !self.provenance_finished_guests.contains(&conn) {
+            } else if !self.provenance_finished_guests.contains(&conn)
+                && self.provenance_guest_pending(i)
+            {
                 self.provenance_finished_guests.push(conn);
             }
         }

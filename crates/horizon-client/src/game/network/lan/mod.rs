@@ -1625,9 +1625,11 @@ impl Game<'_> {
             let Some(host) = self.lan.as_ref() else {
                 return;
             };
-            let raw = host.hub.guests[i].saved.clone();
-            let entity = host.hub.guests[i].entity_id as u32;
-            let Some(id) = self.restore_saved_vehicle(uuid, raw.as_ref()) else {
+            let guest = &host.hub.guests[i];
+            let raw = guest.saved.clone();
+            let entity = guest.entity_id as u32;
+            let Some(id) = self.restore_saved_vehicle_from(uuid, raw.as_ref(), Some(guest.uuid))
+            else {
                 continue;
             };
             let order = self.boarding_order(id, entity, true);
@@ -5986,6 +5988,98 @@ pub(super) mod mob_swing_sync_tests {
         );
     }
 }
+#[cfg(test)]
+mod provenance_vehicle_tests {
+    use super::*;
+    use horizon_core::provenance::{Census, Held, Loaded, Location, Origin, Pass, Place, StackId};
+
+    #[test]
+    #[ignore = "daily"]
+    fn provenance_login_restores_watched_vehicle_into_a_sealed_empty_chunk() {
+        crate::game::native_guest_turn_tests::with_guests(|game| {
+            game.world_root = game.save.root.clone();
+            game.options.dedicated = Some(Vec::new());
+            game.native_level_opened(super::super::Dim::Overworld);
+            game.world.chunks.insert(
+                (0, 0),
+                std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+            );
+            game.block_ticks
+                .add_empty_chunk(horizon_core::position::BlockPos::new(0, 0, 0).chunk())
+                .unwrap();
+            let Loaded::Active(sink) = horizon_antidupe::load_from_server_toml(
+                "[antidupe]\nenabled=true\ntrack='valuables'\nlog=''",
+                &game.world_root,
+            ) else {
+                panic!("expected ledger")
+            };
+            let wrapper = horizon_core::nbt::parse_snbt(r#"{RootVehicle:{Attach:[I;0,0,0,51],Entity:{id:"minecraft:oak_chest_boat",UUID:[I;0,0,0,51],Pos:[3.5d,64.0d,5.5d],Items:[{Slot:0b,id:"minecraft:diamond",count:6}]}}}"#).unwrap().0;
+            let host = game.lan.as_mut().unwrap();
+            host.hub.set_provenance(Some(sink.clone()));
+            host.hub
+                .update_guest(12, |guest| {
+                    guest.saved = Some(wrapper);
+                    guest.saved_vehicle = Some([0, 0, 0, 51]);
+                    playerdata::save_now_disk(guest, &game.world_root, true).unwrap();
+                    guest.saved = None;
+                    guest.saved_vehicle = None;
+                    guest.placed = false;
+                })
+                .unwrap();
+            let dim = horizon_client::lan::provenance::dimension_id(game.dim.id());
+            let chunk = Place::EntityChunk { dim, cx: 0, cz: 0 };
+            let cargo = [Held {
+                at: Location::Entity { uuid: 51, slot: 0 },
+                id: StackId::NONE,
+                item: "minecraft:diamond".into(),
+                count: 6,
+                max: 64,
+                origin: Origin::Kept,
+            }];
+            for pass in [Pass::Save, Pass::Unload] {
+                sink.census(&Census {
+                    tick: 0,
+                    pass,
+                    place: chunk,
+                    held: &[],
+                });
+                sink.census(&Census {
+                    tick: 0,
+                    pass,
+                    place: Place::Player(12),
+                    held: &cargo,
+                });
+            }
+            game.lan_guest_joined(12, &[], [3.0, 64.0, 5.0]);
+            assert!(game.boats.is_empty() && game.world.loaded_entities.is_empty());
+            let guest = game
+                .lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .update_guest(12, |guest| {
+                    assert_eq!(guest.saved_vehicle, Some([0, 0, 0, 51]));
+                    guest.sent_chunks.insert((0, 0));
+                    guest.placed
+                })
+                .unwrap();
+            assert!(guest);
+            game.restore_guest_vehicles();
+            let guest = game.lan.as_ref().unwrap().hub.guest(12).unwrap();
+            assert!(guest.saved_vehicle.is_none() && guest.vehicle.is_some());
+            let census = game
+                .collect_entity_provenance(&std::collections::HashSet::from([(0, 0)]))
+                .unwrap();
+            assert!(census.iter().flat_map(|(_, held)| held).any(|stack| {
+                stack.at.same_slot(cargo[0].at) && stack.item == cargo[0].item && stack.count == 6
+            }));
+            let mut alerts = Vec::new();
+            sink.alerts(&mut alerts);
+            assert!(alerts.is_empty(), "{alerts:?}");
+        });
+    }
+}
+
 #[cfg(test)]
 mod owner_attachment_save_tests {
     use super::*;

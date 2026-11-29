@@ -1085,25 +1085,44 @@ fn valuables_allow_only_the_watched_cargo_returning_from_a_saved_player_vehicle(
     });
     view(&ledger, 2, Pass::Save, 1, &[diamond(6, cargo)]);
     view(&ledger, 2, Pass::Unload, 1, &[diamond(6, cargo)]);
-    ledger.census(&Census {
-        tick: 3,
+    view(&ledger, 3, Pass::Load, 1, &[diamond(6, cargo)]);
+    let imported = [diamond(6, cargo)];
+    let restored = |tick, held| Census {
+        tick,
         pass: Pass::Load,
         place,
-        held: &[diamond(6, cargo)],
-    });
+        held,
+    };
+    ledger.census_vehicle_restore(&restored(4, &imported), 1, &imported);
     assert!(drain(&ledger).is_empty());
+
     ledger.census(&Census {
-        tick: 4,
+        tick: 5,
         pass: Pass::Unload,
         place,
         held: &[],
     });
+    let inflated = [diamond(7, cargo)];
+    ledger.census_vehicle_restore(&restored(6, &inflated), 1, &imported);
+    assert_alert(&ledger, 0, AlertKind::CountInflation);
+
     ledger.census(&Census {
-        tick: 5,
-        pass: Pass::Load,
+        tick: 6,
+        pass: Pass::Unload,
         place,
-        held: &[diamond(7, cargo)],
+        held: &[],
     });
+    let other = [diamond(6, Location::Entity { uuid: 52, slot: 0 })];
+    ledger.census_vehicle_restore(&restored(8, &other), 1, &imported);
+    assert_alert(&ledger, 0, AlertKind::CountInflation);
+
+    ledger.census(&Census {
+        tick: 7,
+        pass: Pass::Unload,
+        place,
+        held: &[],
+    });
+    ledger.census_vehicle_restore(&restored(10, &imported), 2, &imported);
     assert_alert(&ledger, 0, AlertKind::CountInflation);
 }
 
@@ -1190,5 +1209,83 @@ fn a_mod_resurrection_is_logged_without_an_operator_alert() {
     assert!(
         log.contains("kind=Resurrection") && log.contains("actor=Some(Mod)"),
         "{log}"
+    );
+}
+
+#[test]
+fn expanding_watch_items_only_compares_previously_covered_items() {
+    let scratch = Scratch::new();
+    let open = |watched: &[&str]| {
+        crate::ledger::Ledger::open(
+            Config {
+                enabled: true,
+                track: Track::Valuables,
+                log: String::new(),
+                watched: watched.iter().map(|item| (*item).into()).collect(),
+                ..Config::default()
+            },
+            &scratch.world(),
+        )
+        .unwrap()
+    };
+    let place = Place::Chunk {
+        dim: 3,
+        cx: 0,
+        cz: 0,
+    };
+    let block = |slot| Location::Block {
+        dim: 3,
+        pos: [0, 65, 0],
+        slot,
+    };
+    let unchanged = [
+        diamond(4, block(0)),
+        Held {
+            item: "minecraft:emerald".into(),
+            ..diamond(8, block(1))
+        },
+    ];
+    let census = |ledger: &dyn Sink, tick, pass, held: &[Held]| {
+        ledger.census(&Census {
+            tick,
+            pass,
+            place,
+            held,
+        })
+    };
+    {
+        let ledger = open(&["minecraft:diamond"]);
+        census(&ledger, 1, Pass::Save, &unchanged);
+    }
+    let watched = [
+        "minecraft:diamond",
+        "minecraft:emerald",
+        "minecraft:iron_ingot",
+    ];
+    {
+        let ledger = open(&watched);
+        census(&ledger, 2, Pass::Load, &unchanged);
+        assert!(drain(&ledger).is_empty());
+        census(&ledger, 3, Pass::Save, &unchanged);
+    }
+    let ledger = open(&watched);
+    let mut changed = unchanged.to_vec();
+    changed[1].count += 1;
+    changed.push(Held {
+        item: "minecraft:iron_ingot".into(),
+        ..diamond(1, block(2))
+    });
+    census(&ledger, 4, Pass::Load, &changed);
+    let mut items: Vec<_> = drain(&ledger)
+        .into_iter()
+        .map(|alert| {
+            assert!(matches!(alert.kind, AlertKind::CountInflation));
+            alert.item
+        })
+        .collect();
+    items.sort();
+    assert_eq!(
+        items.iter().map(AsRef::as_ref).collect::<Vec<&str>>(),
+        ["minecraft:emerald", "minecraft:iron_ingot"]
     );
 }

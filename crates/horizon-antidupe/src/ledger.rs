@@ -1016,6 +1016,88 @@ impl Sink for Ledger {
     }
 
     fn census(&self, c: &Census<'_>) {
+        self.observe_census(c, None);
+    }
+
+    fn census_vehicle_restore(&self, c: &Census<'_>, player: u128, imported: &[Held]) {
+        self.observe_census(c, Some((player, imported)));
+    }
+
+    fn alerts(&self, out: &mut Vec<Alert>) {
+        let mut inner = self.inner.lock().unwrap();
+        out.append(&mut inner.alerts);
+        for detail in inner.writer.take_failures() {
+            out.push(Alert {
+                kind: AlertKind::StorageDegraded,
+                tick: inner.alert_tick,
+                id: StackId::NONE,
+                item: Arc::from(""),
+                actor: None,
+                detail,
+                post_crash: inner.post_crash,
+            });
+        }
+    }
+
+    fn alert_level(&self) -> u8 {
+        self.config.alert_level
+    }
+
+    fn flush(&self, why: Flush) {
+        let mut inner = self.inner.lock().unwrap();
+        match why {
+            Flush::Periodic => {}
+            Flush::Save => inner.save(false),
+            Flush::Shutdown => inner.save(true),
+            _ => {}
+        }
+    }
+}
+
+impl Ledger {
+    fn watched_counts(&self, held: &[Held], by_entity: bool) -> (WatchedCounts, VehicleCounts) {
+        // A zero records that the sealed view covered this item. A missing
+        // key in a previous seal has no baseline, including legacy counts.
+        let mut counts: WatchedCounts =
+            self.watched.iter().cloned().map(|item| (item, 0)).collect();
+        let mut vehicles = VehicleCounts::new();
+        let roots: HashMap<_, _> = held
+            .iter()
+            .filter(|stack| by_entity && stack.id.is_tracked())
+            .map(|stack| (stack.id.raw(), stack.at))
+            .collect();
+        for stack in held {
+            if stack.max <= 1 {
+                continue;
+            }
+            let Some(total) = counts.get_mut(&stack.item) else {
+                continue;
+            };
+            *total += u64::from(stack.count);
+            if by_entity {
+                let mut location = stack.at;
+                for _ in 0..roots.len() {
+                    let Location::Nested { within, .. } = location else {
+                        break;
+                    };
+                    let Some(&parent) = roots.get(&within.raw()) else {
+                        break;
+                    };
+                    location = parent;
+                }
+                if let Location::Entity { uuid, .. } = location {
+                    *vehicles
+                        .entry(uuid)
+                        .or_default()
+                        .entry(stack.item.clone())
+                        .or_default() += u64::from(stack.count);
+                }
+            }
+        }
+        (counts, vehicles)
+    }
+
+    fn observe_census(&self, c: &Census<'_>, restore: Option<(u128, &[Held])>) {
         let Some(place) = PlaceKey::from_place(c.place) else {
             return;
         };
@@ -1023,43 +1105,15 @@ impl Sink for Ledger {
         if inner.stopped {
             return;
         }
-        let mut vehicles = VehicleCounts::new();
-        let watched = (!self.watched.is_empty()).then(|| {
-            let mut counts = WatchedCounts::new();
-            // Nested contents inherit their root holder for logout-vehicle accounting.
-            let roots: HashMap<_, _> = c
-                .held
-                .iter()
-                .filter(|stack| stack.id.is_tracked())
-                .map(|stack| (stack.id.raw(), stack.at))
-                .collect();
-            for stack in c.held {
-                if stack.max <= 1 || !self.watched.contains(&stack.item) {
-                    continue;
-                }
-                *counts.entry(stack.item.clone()).or_default() += u64::from(stack.count);
-                if matches!(place, PlaceKey::Player(_) | PlaceKey::EntityChunk(..)) {
-                    let mut location = stack.at;
-                    for _ in 0..roots.len() {
-                        let Location::Nested { within, .. } = location else {
-                            break;
-                        };
-                        let Some(&parent) = roots.get(&within.raw()) else {
-                            break;
-                        };
-                        location = parent;
-                    }
-                    if let Location::Entity { uuid, .. } = location {
-                        *vehicles
-                            .entry(uuid)
-                            .or_default()
-                            .entry(stack.item.clone())
-                            .or_default() += u64::from(stack.count);
-                    }
-                }
-            }
-            counts
-        });
+        let (watched, vehicles) = if self.watched.is_empty() {
+            (None, VehicleCounts::new())
+        } else {
+            let (counts, vehicles) = self.watched_counts(
+                c.held,
+                matches!(place, PlaceKey::Player(_) | PlaceKey::EntityChunk(..)),
+            );
+            (Some(counts), vehicles)
+        };
         if matches!(c.pass, Pass::Load)
             && let Some(counts) = &watched
             && let Some(old) = inner
@@ -1069,14 +1123,32 @@ impl Sink for Ledger {
                 .filter(|old| old.sealed)
             && let Some(sealed) = &old.watched
         {
+            let imported = restore
+                .filter(|_| matches!(place, PlaceKey::EntityChunk(..)))
+                .and_then(|(player, held)| {
+                    let from = inner.state.sealed_places.get(&PlaceKey::Player(player))?;
+                    Some((from, self.watched_counts(held, true).1))
+                });
             let gains: Vec<_> = counts
                 .iter()
                 .filter_map(|(item, &actual)| {
-                    let prior = sealed.get(item).copied().unwrap_or_default();
+                    let prior = *sealed.get(item)?;
                     let mut gain = actual.saturating_sub(prior);
-                    if gain > 0 && matches!(place, PlaceKey::EntityChunk(..)) {
-                        for (uuid, amounts) in &vehicles {
-                            let Some(&amount) = amounts.get(item) else {
+                    if gain > 0
+                        && let Some((from, imported)) = &imported
+                    {
+                        for (uuid, amounts) in imported {
+                            let Some(&offered) = amounts.get(item) else {
+                                continue;
+                            };
+                            let Some(&landed) =
+                                vehicles.get(uuid).and_then(|counts| counts.get(item))
+                            else {
+                                continue;
+                            };
+                            let Some(&saved) =
+                                from.vehicles.get(uuid).and_then(|counts| counts.get(item))
+                            else {
                                 continue;
                             };
                             let already_here = old
@@ -1085,20 +1157,9 @@ impl Sink for Ledger {
                                 .and_then(|counts| counts.get(item))
                                 .copied()
                                 .unwrap_or_default();
-                            let allowance = inner
-                                .state
-                                .sealed_places
-                                .iter()
-                                .filter(|(place, saved)| {
-                                    matches!(place, PlaceKey::Player(_)) && saved.sealed
-                                })
-                                .filter_map(|(_, saved)| {
-                                    saved.vehicles.get(uuid)?.get(item).copied()
-                                })
-                                .max()
-                                .unwrap_or_default();
-                            gain = gain
-                                .saturating_sub(amount.min(allowance).saturating_sub(already_here));
+                            gain = gain.saturating_sub(
+                                offered.min(landed).min(saved).saturating_sub(already_here),
+                            );
                         }
                     }
                     (gain > 0).then(|| (item.clone(), gain))
@@ -1174,36 +1235,6 @@ impl Sink for Ledger {
             _ => {}
         }
         inner.append(c.tick, records);
-    }
-
-    fn alerts(&self, out: &mut Vec<Alert>) {
-        let mut inner = self.inner.lock().unwrap();
-        out.append(&mut inner.alerts);
-        for detail in inner.writer.take_failures() {
-            out.push(Alert {
-                kind: AlertKind::StorageDegraded,
-                tick: inner.alert_tick,
-                id: StackId::NONE,
-                item: Arc::from(""),
-                actor: None,
-                detail,
-                post_crash: inner.post_crash,
-            });
-        }
-    }
-
-    fn alert_level(&self) -> u8 {
-        self.config.alert_level
-    }
-
-    fn flush(&self, why: Flush) {
-        let mut inner = self.inner.lock().unwrap();
-        match why {
-            Flush::Periodic => {}
-            Flush::Save => inner.save(false),
-            Flush::Shutdown => inner.save(true),
-            _ => {}
-        }
     }
 }
 

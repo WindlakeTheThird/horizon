@@ -90,6 +90,18 @@ impl Game<'_> {
         );
     }
 
+    pub(super) fn provenance_guest_pending(&self, index: usize) -> bool {
+        let Some(host) = self.lan.as_ref() else {
+            return false;
+        };
+        let player = host.hub.guests[index].uuid;
+        host.hub.provenance_turn_pending(index)
+            || self
+                .provenance_gone
+                .iter()
+                .any(|gone| gone.player == player)
+    }
+
     pub(super) fn observe_finished_guest(&mut self, index: usize) {
         let max = |stack: &ItemStack| stack.max_stack_size(world_items!(self));
         if let Some(host) = self.lan.as_mut() {
@@ -1210,6 +1222,98 @@ mod provenance_tests {
     };
     use horizon_core::provenance::{AlertKind, Loaded, Pass, Place, Transaction};
     use std::sync::Arc;
+
+    #[test]
+    #[ignore = "daily"]
+    fn provenance_unchanged_nested_turn_does_not_allocate() {
+        let dir = tempfile::tempdir().unwrap();
+        let Loaded::Active(sink) =
+            horizon_antidupe::load_from_server_toml("[antidupe]\nenabled=true\nlog=''", dir.path())
+        else {
+            panic!("expected ledger")
+        };
+        crate::game::native_guest_turn_tests::with_guests(|game| {
+            game.lan.as_mut().unwrap().hub.set_provenance(Some(sink));
+            game.as_guest(12, |game| {
+                game.as_guest(13, |_| {}).unwrap();
+                assert_eq!(game.provenance_finished_guests.capacity(), 0);
+                game.as_guest(13, |game| {
+                    game.inventory[0] = Some(ItemStack::new("minecraft:diamond_sword", 1));
+                })
+                .unwrap();
+                assert_eq!(game.provenance_finished_guests, [13]);
+            })
+            .unwrap();
+            assert!(game.provenance_finished_guests.is_empty());
+            let guest = game.lan.as_ref().unwrap().hub.guest(13).unwrap();
+            assert!(guest.inventory[0].as_ref().unwrap().stack_id.is_tracked());
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn provenance_totem_use_consumes_the_offhand_identity() {
+        use horizon_core::provenance::{Census, Origin};
+        let dir = tempfile::tempdir().unwrap();
+        let Loaded::Active(sink) =
+            horizon_antidupe::load_from_server_toml("[antidupe]\nenabled=true\nlog=''", dir.path())
+        else {
+            panic!("expected ledger")
+        };
+        crate::game::native_guest_turn_tests::with_guests(|game| {
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .set_provenance(Some(sink.clone()));
+            game.as_guest(12, |game| {
+                game.offhand = Some(ItemStack::new("minecraft:totem_of_undying", 1));
+            })
+            .unwrap();
+            let guest = |game: &Game<'_>| {
+                game.lan
+                    .as_ref()
+                    .unwrap()
+                    .hub
+                    .guest(12)
+                    .unwrap()
+                    .offhand
+                    .clone()
+            };
+            let original = guest(game).unwrap();
+            assert!(original.stack_id.is_tracked());
+            game.as_guest(12, |game| {
+                game.player.as_mut().unwrap().health.totem_used = true
+            })
+            .unwrap();
+            assert!(guest(game).is_none());
+            let mut alerts = Vec::new();
+            sink.alerts(&mut alerts);
+            assert!(alerts.is_empty(), "{alerts:?}");
+            sink.census(&Census {
+                tick: 1,
+                pass: Pass::Load,
+                place: Place::Player(12),
+                held: &[Held {
+                    at: Location::PlayerSlot {
+                        player: 12,
+                        slot: 150,
+                    },
+                    id: original.stack_id,
+                    item: original.item,
+                    count: 1,
+                    max: 1,
+                    origin: Origin::Kept,
+                }],
+            });
+            sink.alerts(&mut alerts);
+            assert_eq!(alerts.len(), 1, "{alerts:?}");
+            assert!(
+                matches!(alerts[0].kind, AlertKind::Resurrection)
+                    && alerts[0].detail.contains("terminal")
+            );
+        });
+    }
 
     #[test]
     #[ignore = "daily"]

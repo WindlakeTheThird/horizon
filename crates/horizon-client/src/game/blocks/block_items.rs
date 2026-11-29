@@ -960,6 +960,160 @@ mod styled_name_model_tests {
         }
     }
 
+    fn with_provenance_box(
+        test: impl FnOnce(
+            &mut Game<'_>,
+            &dyn horizon_core::provenance::Sink,
+            [i32; 3],
+            horizon_core::provenance::StackId,
+        ),
+    ) {
+        use horizon_core::provenance::{Actor, Loaded, Location};
+        let dir = tempfile::tempdir().unwrap();
+        let Loaded::Active(sink) =
+            horizon_antidupe::load_from_server_toml("[antidupe]\nenabled=true\nlog=''", dir.path())
+        else {
+            panic!("expected ledger")
+        };
+        crate::game::native_guest_turn_tests::with_guests(|game| {
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .set_provenance(Some(sink.clone()));
+            game.build_registries();
+            game.set_allow_commands(true);
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
+            game.block_ticks
+                .add_empty_chunk(BlockPos::new(0, 0, 0).chunk())
+                .unwrap();
+            let pos = [4, 64, 5];
+            assert!(game.run_command("setblock 4 64 5 minecraft:shulker_box"));
+            game.as_guest(12, |game| {
+                game.selected = 0;
+                game.inventory[0] = Some(ItemStack::new("minecraft:shulker_box", 1));
+            })
+            .unwrap();
+            let shell = game.lan.as_ref().unwrap().hub.guest(12).unwrap().inventory[0]
+                .clone()
+                .unwrap();
+            let id = shell.stack_id;
+            game.as_guest(12, |game| {
+                game.consume_held_for_transfer();
+                game.provenance_place_shulker(
+                    pos,
+                    Location::PlayerSlot {
+                        player: 12,
+                        slot: 0,
+                    },
+                    shell,
+                    Actor::Player {
+                        uuid: 12,
+                        creative: false,
+                        op: 0,
+                    },
+                );
+            })
+            .unwrap();
+            assert!(id.is_tracked() && game.world.block_stack_id((4, 64, 5)).same_id(id));
+            test(game, &*sink, pos, id);
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn provenance_same_block_commands_replace_the_shulker_shell() {
+        with_provenance_box(|game, sink, pos, original| {
+            assert!(game.run_command(r#"setblock 4 64 5 minecraft:shulker_box{Items:[{Slot:3b,id:"minecraft:diamond_sword",count:1}]}"#));
+            let key = (4, 64, 5);
+            assert!(!game.world.block_stack_id(key).is_tracked());
+            game.destroy_block_dropping(pos).unwrap();
+            let replacement = game
+                .dropped
+                .iter()
+                .find(|item| item.stack.item.as_ref() == "minecraft:shulker_box")
+                .unwrap();
+            let replacement_id = replacement.stack.stack_id;
+            assert!(replacement_id.is_tracked() && !replacement_id.same_id(original));
+
+            assert!(game.run_command("setblock 4 64 5 minecraft:shulker_box"));
+            let fresh = horizon_core::provenance::StackId::from_raw(sink.reserve(1).start);
+            game.world.set_block_stack_id(key, fresh);
+            let census = game.collect_chunk_provenance([(0, 0)]).unwrap();
+            game.publish_provenance_census(horizon_core::provenance::Pass::Save, &census);
+            let first_entity = game.next_entity;
+            assert!(game.run_command(r#"fill 4 64 5 4 64 5 minecraft:shulker_box{Items:[{Slot:3b,id:"minecraft:diamond_pickaxe",count:1}]}"#));
+            assert!(!game.world.block_stack_id(key).is_tracked());
+            game.destroy_block_dropping(pos).unwrap();
+            let filled = game
+                .dropped
+                .iter()
+                .find(|item| {
+                    item.id > first_entity && item.stack.item.as_ref() == "minecraft:shulker_box"
+                })
+                .unwrap();
+            assert!(filled.stack.stack_id.is_tracked() && !filled.stack.stack_id.same_id(fresh));
+            let mut alerts = Vec::new();
+            sink.alerts(&mut alerts);
+            assert!(alerts.is_empty(), "{alerts:?}");
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn provenance_two_blasts_move_then_consume_the_shulker_shell() {
+        use crate::game::explosion::{BlockInteraction, ExplosionSource};
+        use horizon_core::provenance::{AlertKind, Pass};
+        with_provenance_box(|game, sink, pos, id| {
+            let before = game.collect_chunk_provenance([(0, 0)]).unwrap();
+            game.publish_provenance_census(Pass::Save, &before);
+            let center = pos.map(|n| f64::from(n) + 0.5);
+            game.server_explode_from(
+                center,
+                4.0,
+                BlockInteraction::Destroy,
+                false,
+                ExplosionSource::default(),
+            )
+            .unwrap();
+            assert_eq!(game.world.block(pos[0], pos[1], pos[2]), game.world.air);
+            let drop = game
+                .dropped
+                .iter()
+                .find(|item| item.stack.stack_id.same_id(id))
+                .expect("first blast drops the shell");
+            let center = [drop.position.x, drop.position.y, drop.position.z];
+            game.server_explode_from(
+                center,
+                4.0,
+                BlockInteraction::Destroy,
+                false,
+                ExplosionSource::default(),
+            )
+            .unwrap();
+            assert!(
+                !game
+                    .dropped
+                    .iter()
+                    .any(|item| item.stack.stack_id.same_id(id))
+            );
+            let mut alerts = Vec::new();
+            sink.alerts(&mut alerts);
+            assert!(alerts.is_empty(), "{alerts:?}");
+            game.publish_provenance_census(Pass::Load, &before);
+            sink.alerts(&mut alerts);
+            assert_eq!(alerts.len(), 1, "{alerts:?}");
+            assert!(
+                alerts[0].id.same_id(id)
+                    && matches!(alerts[0].kind, AlertKind::Resurrection)
+                    && alerts[0].detail.contains("terminal"),
+                "{alerts:?}"
+            );
+        });
+    }
+
     #[test]
     #[ignore = "daily"]
     fn provenance_placed_shulker_survives_disk_and_break_and_clone_rekeys_contents() {

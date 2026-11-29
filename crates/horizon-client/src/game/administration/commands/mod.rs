@@ -2658,7 +2658,7 @@ impl Game<'_> {
                 None => false,
             };
             if loaded {
-                self.provenance_command_block(pos, false, &[]);
+                self.provenance_replaced_command_block(pos);
             }
             if !placed && !loaded {
                 return Err(err("commands.setblock.failed", &[]));
@@ -2914,7 +2914,7 @@ impl Game<'_> {
                             .as_deref()
                             .is_some_and(|nbt| self.load_block_entity_nbt([x, y, z], nbt));
                     if loaded {
-                        self.provenance_command_block([x, y, z], false, &[]);
+                        self.provenance_replaced_command_block([x, y, z]);
                     }
                     if placed || loaded {
                         count += 1;

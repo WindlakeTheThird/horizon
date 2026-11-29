@@ -373,6 +373,11 @@ pub trait Sink: Send + Sync {
     fn reserve(&self, count: u32) -> Range<u64>;
     fn transaction(&self, t: &Transaction<'_>) -> Verdict;
     fn census(&self, c: &Census<'_>);
+    /// A destination census after admitting the named player's saved RootVehicle.
+    /// Imported stacks come from that file's vehicle tree, before join hooks.
+    fn census_vehicle_restore(&self, c: &Census<'_>, _player: u128, _imported: &[Held]) {
+        self.census(c);
+    }
     fn alerts(&self, out: &mut Vec<Alert>);
     fn alert_level(&self) -> u8 {
         2

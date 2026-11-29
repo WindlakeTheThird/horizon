@@ -11,6 +11,17 @@ pub(super) struct CloneBlockPayload {
     before: Vec<horizon_core::provenance::Held>,
 }
 impl Game<'_> {
+    pub(super) fn provenance_replaced_command_block(&mut self, pos: [i32; 3]) {
+        if self
+            .lan
+            .as_ref()
+            .is_some_and(|host| host.hub.provenance_on())
+        {
+            self.world.clear_block_stack_id((pos[0], pos[1], pos[2]));
+            self.provenance_command_block(pos, false, &[]);
+        }
+    }
+
     pub(in crate::game) fn provenance_command_block(
         &mut self,
         pos: [i32; 3],

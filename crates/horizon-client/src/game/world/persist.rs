@@ -1560,10 +1560,19 @@ impl Game<'_> {
         uuid: [i32; 4],
         raw: Option<&Tag>,
     ) -> Option<u32> {
+        self.restore_saved_vehicle_from(uuid, raw, None)
+    }
+
+    pub(super) fn restore_saved_vehicle_from(
+        &mut self,
+        uuid: [i32; 4],
+        raw: Option<&Tag>,
+        player: Option<u128>,
+    ) -> Option<u32> {
         if let Some(id) = self.vehicle_by_uuid(uuid) {
             return Some(id);
         }
-        let tag = raw?.get("RootVehicle")?.get("Entity")?.clone();
+        let mut tag = raw?.get("RootVehicle")?.get("Entity")?.clone();
         let root_uuid = entity_nbt::uuid(&tag)?;
         self.load_entity_types();
         if !self.passenger_creatable(&tag) {
@@ -1575,9 +1584,25 @@ impl Game<'_> {
                 (at.x.floor() as i32).div_euclid(16),
                 (at.z.floor() as i32).div_euclid(16),
             );
+            let imported = player.and_then(|player| {
+                let observer = self.lan.as_ref()?.hub.provenance_host()?;
+                let max = |stack: &horizon_client::items::ItemStack| {
+                    stack.max_stack_size(world_items!(self))
+                };
+                let mut view = observer.snapshot(&max);
+                view.saved_vehicle_tree(&mut tag);
+                Some((player, view.finish()))
+            });
             self.persist.restored.insert(root_uuid);
+            let batch = self.world.loaded_entities.len();
             self.world.queue_entity_nbt(key, vec![tag]);
-            self.spawn_loaded_entities();
+            self.spawn_loaded_entities_with_restore(imported.as_ref().map(|(player, held)| {
+                loaded_pass::VehicleRestore {
+                    batch,
+                    player: *player,
+                    imported: held,
+                }
+            }));
         }
         self.persist.restored.insert(uuid);
         self.vehicle_by_uuid(uuid)

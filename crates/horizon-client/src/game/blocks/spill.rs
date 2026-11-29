@@ -270,6 +270,7 @@ impl Pending {
     pub(super) fn clear(&mut self, pos: [i32; 3]) {
         self.pot.remove(&pos);
         self.shulker.remove(&pos);
+        self.shulker_ids.remove(&pos);
         self.banner.remove(&pos);
         self.names.remove(&pos);
         self.copied.remove(&pos);
@@ -1418,6 +1419,18 @@ impl Game<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provenance_clearing_pending_drops_discards_the_shulker_shell_identity() {
+        use horizon_core::provenance::StackId;
+        let pos = [0, 64, 0];
+        let mut pending = Pending::default();
+        pending.shulker_ids.insert(pos, StackId::from_raw(17));
+        pending.clear(pos);
+        let mut next = ItemStack::new("minecraft:shulker_box", 1);
+        pending.attach(pos, &mut next);
+        assert!(!next.stack_id.is_tracked());
+    }
 
     #[test]
     fn provenance_shulker_break_preserves_typed_contents_when_copying_the_lock() {

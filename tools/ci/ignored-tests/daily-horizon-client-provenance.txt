@@ -3,3 +3,8 @@ horizon-client game::machines::tests::provenance_hopper_partial_and_whole_transf
 horizon-client game::block_items::styled_name_model_tests::provenance_placed_shulker_survives_disk_and_break_and_clone_rekeys_contents lib daily resources
 horizon-client game::lan_actions::interaction::provenance_tests::provenance_guest_disappearance_is_soft_and_attributed_uses_are_terminal lib daily resources
 horizon-client game::lan_actions::interaction::provenance_tests::provenance_ground_tick_consumes_burn_damage_void_and_despawn lib daily resources
+horizon-client game::block_items::styled_name_model_tests::provenance_same_block_commands_replace_the_shulker_shell lib daily resources
+horizon-client game::block_items::styled_name_model_tests::provenance_two_blasts_move_then_consume_the_shulker_shell lib daily resources
+horizon-client game::lan::provenance_vehicle_tests::provenance_login_restores_watched_vehicle_into_a_sealed_empty_chunk lib daily resources
+horizon-client game::lan_actions::interaction::provenance_tests::provenance_unchanged_nested_turn_does_not_allocate lib daily resources
+horizon-client game::lan_actions::interaction::provenance_tests::provenance_totem_use_consumes_the_offhand_identity lib daily resources

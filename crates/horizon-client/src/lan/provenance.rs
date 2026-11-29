@@ -168,19 +168,20 @@ impl Hub {
         Some(view.finish())
     }
 
-    pub fn provenance_turn(&mut self, index: usize, max_stack: &dyn Fn(&ItemStack) -> u32) {
-        let Some(host) = self.provenance.as_mut() else {
-            return;
-        };
+    pub fn provenance_turn_pending(&self, index: usize) -> bool {
         let guest = &self.guests[index];
-        if guest
+        !(guest
             .provenance_observation
             .as_ref()
             .is_some_and(|token| Arc::strong_count(token) > 1)
-            || guest.provenance_print == player_print(guest)
-        {
+            || guest.provenance_print == player_print(guest))
+    }
+
+    pub fn provenance_turn(&mut self, index: usize, max_stack: &dyn Fn(&ItemStack) -> u32) {
+        if self.provenance.is_none() || !self.provenance_turn_pending(index) {
             return;
         }
+        let host = self.provenance.as_mut().unwrap();
         let mut view = host.hygiene_and_collect(max_stack);
         let actor = self.guests.update(index, |guest| {
             view.player(guest, true, true);
@@ -467,8 +468,12 @@ impl<'a> View<'a> {
             .and_then(|tag| tag.get_mut("RootVehicle"))
             .and_then(|tag| tag.get_mut("Entity"))
         {
-            maybe_disk_codec(true, || self.vehicle_tree(root));
+            self.saved_vehicle_tree(root);
         }
+    }
+
+    pub fn saved_vehicle_tree(&mut self, tag: &mut horizon_core::nbt::Tag) {
+        maybe_disk_codec(true, || self.vehicle_tree(tag));
     }
 
     fn vehicle_tree(&mut self, tag: &mut horizon_core::nbt::Tag) {

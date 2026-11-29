@@ -27,16 +27,29 @@ pub(super) fn decode_disk_entity<R>(decode: impl FnOnce() -> R) -> R {
     horizon_client::lan::provenance::maybe_disk_codec(DISK_ENTITY_LOAD.get(), decode)
 }
 
+pub(super) struct VehicleRestore<'a> {
+    pub(super) batch: usize,
+    pub(super) player: u128,
+    pub(super) imported: &'a [horizon_core::provenance::Held],
+}
+
 impl Game<'_> {
     /// Spawn the entities of chunks that finished loading.
     pub(in crate::game) fn spawn_loaded_entities(&mut self) {
+        self.spawn_loaded_entities_with_restore(None);
+    }
+
+    pub(super) fn spawn_loaded_entities_with_restore(
+        &mut self,
+        restore: Option<VehicleRestore<'_>>,
+    ) {
         let _save_lease = horizon_client::join_seq::visibility::PassLease::enter();
         let loaded = std::mem::take(&mut self.world.loaded_entities);
         let provenance = self
             .lan
             .as_ref()
             .is_some_and(|host| host.hub.provenance_on());
-        for (key, tags) in loaded {
+        for (batch, (key, tags)) in loaded.into_iter().enumerate() {
             let count = tags.len();
             for pending in tags {
                 let (tag, reason) = pending.into_parts();
@@ -45,7 +58,27 @@ impl Game<'_> {
             if provenance
                 && let Some(census) = self.collect_entity_provenance(&HashSet::from([key]))
             {
-                self.publish_provenance_census(horizon_core::provenance::Pass::Load, &census);
+                if let Some(restore) = &restore
+                    && restore.batch == batch
+                    && let Some(host) = self.lan.as_ref()
+                    && let Some(sink) = host.hub.provenance()
+                {
+                    use horizon_core::provenance::{Census, Pass};
+                    for (place, held) in &census {
+                        sink.census_vehicle_restore(
+                            &Census {
+                                tick: host.hub.ticks,
+                                pass: Pass::Load,
+                                place: *place,
+                                held,
+                            },
+                            restore.player,
+                            restore.imported,
+                        );
+                    }
+                } else {
+                    self.publish_provenance_census(horizon_core::provenance::Pass::Load, &census);
+                }
             }
             self.native_entities_load(self.dim.id(), [key.0, key.1], count);
         }

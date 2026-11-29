@@ -34,6 +34,7 @@ use {
 struct ExplosionDrops {
     stacks: Vec<([i32; 3], ItemStack)>,
     blocks: Vec<ExplosionBlockDrops>,
+    departures: Vec<horizon_core::provenance::Held>,
 }
 
 struct ExplosionBlockDrops {
@@ -1776,7 +1777,12 @@ impl Game<'_> {
                     hit += 1;
                 }
             }
+            let first_entity = self.next_entity;
+            let before = std::mem::take(&mut drops.departures);
             self.spawn_explosion_drops(drops);
+            if !before.is_empty() {
+                self.record_provenance_block_departure(first_entity, &before);
+            }
         }
         if fire {
             for &pos in targets.iter() {
@@ -1877,6 +1883,9 @@ impl Game<'_> {
                 self.spawn_orbs(pos.map(|v| f64::from(v) + 0.5), xp);
             }
         }
+        let before = (drops && super::storage::is_shulker_box(&name))
+            .then(|| self.provenance_block_departure(pos))
+            .flatten();
         if drops {
             let dynamic = self.pending.dynamic(pos, &self.items().component_defaults);
             // LootContextParams.EXPLOSION_RADIUS under DESTROY_WITH_DECAY: the
@@ -1934,6 +1943,11 @@ impl Game<'_> {
         self.pending.clear(pos);
         self.notify_block_exploded(pos, state, explosion);
         self.level_set(pos, self.world.air)?;
+        if let Some(before) = before
+            && self.world.block(pos[0], pos[1], pos[2]) == self.world.air
+        {
+            dropped.departures.extend(before);
+        }
         // BeehiveBlock.onExplosionHit: the bees about turn on the player.
         if is_hive {
             self.anger_nearby_bees(pos);
