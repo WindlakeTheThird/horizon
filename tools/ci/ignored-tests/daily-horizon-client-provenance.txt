@@ -16,3 +16,6 @@ horizon-client game::commands::provenance::tests::provenance_native_collect_mint
 horizon-client game::commands::provenance::tests::provenance_quarantine_refuses_packet_transfer_until_operator_release lib daily resources
 horizon-client game::commands::provenance::tests::provenance_quarantine_refuses_placement_pot_and_bundle_use_and_pauses_furnace lib daily resources
 horizon-client game::lan_mount_menu::tests::provenance_quarantine_external_mount_throw_resends_an_unchanged_window lib daily resources
+horizon-client game::lan_actions::hub_click::quarantine_tests::provenance_quarantine_chest_keeps_held_stacks_out_of_the_cursor_and_pickup_all lib daily resources
+horizon-client game::machines::crafter::tests::provenance_quarantine_redstone_crafter_waits_for_release lib daily resources
+horizon-client game::native_inventories::tests::provenance_quarantine_native_transfers_cannot_merge_a_held_stack lib daily resources

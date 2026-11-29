@@ -429,6 +429,8 @@ pub struct Guest {
     pub equipment_cache: super::equipment_cache::EquipmentCache,
     pub selected: usize,
     pub carried: Option<ItemStack>,
+    /// The inventory was full when quarantine prevented dropping this cursor.
+    pub retained_cursor: bool,
     pub provenance_print: u64,
     pub provenance_observation: Option<std::sync::Arc<()>>,
     /// The inventory menu's crafting grid (2x2) and its result
@@ -878,6 +880,7 @@ impl Guest {
             equipment_cache: Default::default(),
             selected: 0,
             carried: None,
+            retained_cursor: false,
             provenance_print: 0,
             provenance_observation: None,
             craft_grid: Default::default(),

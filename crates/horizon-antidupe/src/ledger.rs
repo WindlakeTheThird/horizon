@@ -121,6 +121,8 @@ pub(crate) struct SealedState {
 pub(crate) struct PendingCollision {
     pub(crate) candidate: ActiveEntry,
     pub(crate) actor: Option<Actor>,
+    // Replay cannot attest that this candidate is still live in the new process.
+    pub(crate) live: bool,
 }
 
 pub(crate) struct State {
@@ -628,6 +630,7 @@ impl Inner {
         &mut self,
         tick: u64,
         actor: Option<Actor>,
+        live: bool,
         held: &'a [Held],
         records: &mut Vec<RecordKind>,
     ) -> View<'a> {
@@ -685,7 +688,7 @@ impl Inner {
                 std::collections::hash_map::Entry::Occupied(mut entry) => {
                     let (_, first) = *entry.get();
                     if first != loc {
-                        let post_crash = actor.is_none() && self.recovery_ambiguous(id);
+                        let post_crash = !live && self.recovery_ambiguous(id);
                         self.hold_live(tick, records, id, post_crash);
                         self.alert_with_recovery(
                             tick,
@@ -842,7 +845,11 @@ impl Inner {
                         .state
                         .pending_collisions
                         .get(&id)
-                        .is_some_and(|pending| pending.iter().any(|sight| sight.candidate == entry))
+                        .is_some_and(|pending| {
+                            pending.iter().any(|sight| {
+                                sight.candidate == entry && (sight.live || context.loading)
+                            })
+                        })
                     {
                         self.record(
                             tick,
@@ -852,6 +859,7 @@ impl Inner {
                                 sight: PendingCollision {
                                     candidate: entry,
                                     actor,
+                                    live: !context.loading,
                                 },
                             },
                         );
@@ -925,6 +933,7 @@ impl Inner {
         tick: u64,
         place: &PlaceKey,
         ids: &HashSet<u64>,
+        live: bool,
         records: &mut Vec<RecordKind>,
     ) {
         let obsolete: Vec<_> = self
@@ -959,15 +968,16 @@ impl Inner {
         for (id, mut sights) in resolving {
             self.record(tick, records, RecordKind::ClearPending { id });
             if ids.contains(&id) {
-                self.hold_live(tick, records, id, self.recovery_ambiguous(id));
                 let home = self.state.active[&id].home;
                 for sight in sights {
-                    self.alert(
+                    let post_crash = !(live && sight.live) && self.recovery_ambiguous(id);
+                    self.hold_live(tick, records, id, post_crash);
+                    self.alert_with_recovery(
                         tick,
                         AlertKind::LocationCollision,
                         id,
                         sight.candidate.item,
-                        sight.actor,
+                        (sight.actor, post_crash),
                         format!("{home:?} and {:?} both hold the ID", sight.candidate.home),
                     );
                 }
@@ -1141,7 +1151,7 @@ impl Sink for Ledger {
             }
         }
         let mut records = Vec::new();
-        let view = inner.observe_view(t.tick, Some(t.actor), t.after, &mut records);
+        let view = inner.observe_view(t.tick, Some(t.actor), true, t.after, &mut records);
         let context = Observation {
             tick: t.tick,
             actor: Some(t.actor),
@@ -1226,7 +1236,7 @@ impl Sink for Ledger {
         if let Some(uuid) = reconcile_player {
             let place = PlaceKey::Player(uuid);
             let ids = view.keys().copied().collect();
-            inner.reconcile(t.tick, &place, &ids, &mut records);
+            inner.reconcile(t.tick, &place, &ids, true, &mut records);
             let missing: Vec<_> = inner
                 .state
                 .homes
@@ -1708,9 +1718,10 @@ impl Ledger {
             }
         }
         let mut records = Vec::new();
-        let view = inner.observe_view(c.tick, None, c.held, &mut records);
+        let loading = matches!(c.pass, Pass::Load);
+        let view = inner.observe_view(c.tick, None, !loading, c.held, &mut records);
         let ids: HashSet<u64> = view.keys().copied().collect();
-        inner.reconcile(c.tick, &place, &ids, &mut records);
+        inner.reconcile(c.tick, &place, &ids, !loading, &mut records);
         let context = Observation {
             tick: c.tick,
             actor: None,
@@ -1718,7 +1729,7 @@ impl Ledger {
             mint: MintSource::Unattributed,
             before: &[],
             view: &view,
-            loading: matches!(c.pass, Pass::Load),
+            loading,
             previous_high_water: inner.state.high_water_seq,
         };
         for &(stack, loc) in view.values() {

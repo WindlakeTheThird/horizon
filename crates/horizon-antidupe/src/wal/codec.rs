@@ -465,6 +465,7 @@ impl<'a> Decode<'a> {
         Ok(PendingCollision {
             candidate: self.inline_entry()?,
             actor: self.actor()?,
+            live: false,
         })
     }
 }

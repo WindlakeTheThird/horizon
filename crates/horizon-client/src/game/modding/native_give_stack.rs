@@ -17,7 +17,12 @@ impl Game<'_> {
     ) -> Result<(), PlayerDataRefusal> {
         self.player_write_gate(player)?;
         let owner = Some(playerdata::uuid_ints(player.uuid()));
+        let mut fits = true;
         let ran = self.native_as_player_handle(player, |game| {
+            if stack.has_provenance() && game.inventory.iter().take(36).all(Option::is_some) {
+                fits = false;
+                return;
+            }
             game.give_acting_stack(stack, owner, Some(horizon_core::provenance::Actor::Mod));
             game.after_commit(super::transactions::After::ProvenanceModWrite(
                 player.uuid(),
@@ -27,11 +32,15 @@ impl Game<'_> {
                 game.after_commit(super::transactions::After::InventoryTrigger(player.uuid()));
             }
         });
-        if ran {
-            Ok(())
-        } else {
-            Err(PlayerDataRefusal::Stale)
+        if !ran {
+            return Err(PlayerDataRefusal::Stale);
         }
+        if !fits {
+            // A tracked stack needs one empty slot. Keep it with the caller
+            // if the inventory cannot accept it intact.
+            return Err(mod_api::StackWriteError::Unavailable.into());
+        }
+        Ok(())
     }
 
     /// `ItemStack.CODEC` reading the compound `snbt` stands for (`TagParser`): only that

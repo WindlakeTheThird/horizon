@@ -782,7 +782,7 @@ impl<'a> View<'a> {
                 );
             }
         }
-        if cursor {
+        if cursor || guest.retained_cursor {
             self.slot(
                 Location::PlayerSlot {
                     player,
@@ -790,6 +790,8 @@ impl<'a> View<'a> {
                 },
                 &mut guest.carried,
             );
+        }
+        if cursor {
             for (slot, stack) in guest.craft_grid.iter_mut().enumerate() {
                 self.slot(
                     Location::PlayerSlot {

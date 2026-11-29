@@ -1623,34 +1623,36 @@ fn quarantine_release_is_visible_in_durable_wal_before_shutdown_and_has_an_audit
 }
 
 #[test]
-fn dirty_recovery_marks_old_findings_but_can_hold_a_new_live_collision() {
+fn dirty_recovery_holds_the_same_id_once_both_holders_are_observed_live() {
     let scratch = Scratch::new();
-    let dir = scratch.storage();
-    let (_, mut allocator, writer, _) = wal::open(&dir, 0, Duration::from_secs(1)).unwrap();
-    let old = allocator.reserve(1).unwrap().start;
-    writer
-        .append(1, vec![RecordKind::Retire { id: old }])
-        .unwrap();
-    drop(writer);
-    drop(allocator);
-
+    let recovery = Scratch::new();
     let ledger = scratch.configured(QUARANTINE);
-    view(&*ledger, 2, Pass::Load, 1, &[totem(old, slot(1, 0))]);
-    assert!(assert_alert(&*ledger, old, AlertKind::Resurrection).post_crash);
-    assert!(standing(&*ledger).is_empty());
-    let new = ledger.reserve(1).start;
-    let original = [totem(new, slot(1, 1))];
-    view(&*ledger, 3, Pass::Save, 1, &original);
-    let live = [totem(new, slot(2, 2))];
+    let id = ledger.reserve(1).start;
+    let original = [totem(id, slot(1, 1))];
+    let duplicate = [totem(id, slot(2, 2))];
+    view(&*ledger, 1, Pass::Save, 1, &original);
     assert_eq!(
-        ledger.transaction(&transaction(4, &[], &live).closed(false)),
+        ledger.transaction(&transaction(2, &[], &duplicate).closed(false)),
         Verdict::Allow
     );
+    ledger.flush(Flush::Save);
+    fs::create_dir_all(recovery.storage()).unwrap();
+    for name in ["wal.log", "id_state.bin"] {
+        fs::copy(scratch.storage().join(name), recovery.storage().join(name)).unwrap();
+    }
+
+    let ledger = recovery.configured(QUARANTINE);
+    // A pre-crash candidate stays ambiguous, even if the original holder is now live.
+    view(&*ledger, 3, Pass::Save, 1, &original);
+    assert!(assert_alert(&*ledger, id, AlertKind::LocationCollision).post_crash);
     assert!(standing(&*ledger).is_empty());
-    // The original owner is still live. Its next census confirms the overlap.
+
+    let overlap = transaction(4, &[], &duplicate).closed(false);
+    assert_eq!(ledger.transaction(&overlap), Verdict::Allow);
+    assert!(standing(&*ledger).is_empty());
     view(&*ledger, 5, Pass::Save, 1, &original);
-    assert!(!assert_alert(&*ledger, new, AlertKind::LocationCollision).post_crash);
-    assert_eq!(standing(&*ledger), [(new, true)]);
+    assert!(!assert_alert(&*ledger, id, AlertKind::LocationCollision).post_crash);
+    assert_eq!(standing(&*ledger), [(id, true)]);
 }
 
 #[test]

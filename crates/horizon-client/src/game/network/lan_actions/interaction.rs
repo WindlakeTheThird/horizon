@@ -483,13 +483,42 @@ impl Game<'_> {
     }
 
     pub(super) fn guest_drop_carried(&mut self, gi: usize) {
-        let carried = self
-            .lan
-            .as_mut()
-            .and_then(|host| host.hub.guests.update(gi, |g| g.carried.take()));
+        let carried = self.lan.as_mut().and_then(|host| {
+            host.hub.guests.update(gi, |g| {
+                g.retained_cursor = false;
+                g.carried.take()
+            })
+        });
         if let Some(c) = carried {
             self.drop_guest_items(gi, vec![c]);
         }
+    }
+
+    /// Recover a held cursor intact on a live menu close. Keep it on the
+    /// inventory cursor if every slot is occupied, and correct client prediction.
+    pub(in crate::game) fn guest_return_held_cursor(&mut self, gi: usize) -> bool {
+        let Some(stack) = self
+            .lan
+            .as_ref()
+            .and_then(|host| host.hub.guests[gi].carried.as_ref())
+        else {
+            return false;
+        };
+        if !self.quarantine_holds(stack) {
+            return false;
+        }
+        let max = stack.max_stack_size(self.items());
+        let host = self.lan.as_mut().unwrap();
+        host.hub.guests.update(gi, |guest| {
+            if let Some(stack) = &guest.carried
+                && crate::game::place_whole_in_empty(&mut guest.inventory, max, stack)
+            {
+                guest.carried = None;
+            }
+            guest.retained_cursor = guest.carried.is_some();
+        });
+        host.hub.send_inventory(gi);
+        true
     }
 
     /// `AbstractContainerMenu.removed`: what a closing player held on the
@@ -497,10 +526,15 @@ impl Game<'_> {
     /// dropped only if it doesn't fit), and their client's cursor empties
     /// with the inventory it is sent.
     pub(in crate::game) fn guest_carried_back(&mut self, gi: usize) {
-        let carried = self
-            .lan
-            .as_mut()
-            .and_then(|host| host.hub.guests.update(gi, |g| g.carried.take()));
+        if self.guest_return_held_cursor(gi) {
+            return;
+        }
+        let carried = self.lan.as_mut().and_then(|host| {
+            host.hub.guests.update(gi, |g| {
+                g.retained_cursor = false;
+                g.carried.take()
+            })
+        });
         if let Some(c) = carried {
             self.lan_place_back(gi, vec![c]);
             if let Some(host) = self.lan.as_mut() {

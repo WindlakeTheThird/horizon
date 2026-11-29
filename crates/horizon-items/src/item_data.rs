@@ -920,6 +920,13 @@ impl ItemStack {
     pub fn custom_name(&self) -> Option<String> {
         self.data()?.custom_name_plain()
     }
+    /// Whether this stack or one of its contents has an identity.
+    pub fn has_provenance(&self) -> bool {
+        let mut tracked = false;
+        self.visit_provenance(&mut |id| tracked |= id.is_tracked());
+        tracked
+    }
+
     /// Visit this item and its container and bundle contents in provenance order.
     pub fn visit_provenance(&self, visit: &mut impl FnMut(horizon_core::provenance::StackId)) {
         if self.count == 0 {

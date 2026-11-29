@@ -503,10 +503,11 @@ impl ItemStack {
             && let Some((&own, nested)) = ids.split_first()
         {
             let mut seen = std::collections::HashSet::new();
-            let unique = ids.iter().all(|&id| id == 0 || seen.insert(id));
-            if unique {
-                // Legacy sidecars can safely retain the top-level ID. Only a
-                // bound sidecar can identify a particular descendant.
+            let valid = ids
+                .iter()
+                .all(|&id| id == 0 || StackId::from_raw(id as u64).seq() != 0 && seen.insert(id));
+            if valid {
+                // Ignore unbound nested IDs from the undeployed pre-2C sidecar.
                 stack.origin = StackId::from_raw(own as u64);
                 if !nested.is_empty()
                     && saved_child_binding(value)
@@ -795,6 +796,18 @@ mod tests {
         let malformed = ItemStack::from_saved_nbt(&Definitions, &saved).unwrap();
         assert!(!malformed.origin().is_tracked());
         assert!(malformed.nested().is_empty());
+    }
+
+    #[test]
+    fn provenance_saved_nbt_rejects_a_nonzero_id_with_zero_sequence() {
+        let mut saved = ItemStack::of(ItemKey(1)).to_nbt(&Definitions).unwrap();
+        let invalid = StackId::new(7, 0).raw() as i64;
+        for ids in [vec![invalid], vec![19, invalid]] {
+            saved.insert("horizon:provenance".into(), Tag::LongArray(ids));
+            let stack = ItemStack::from_saved_nbt(&Definitions, &saved).unwrap();
+            assert!(!stack.origin().is_tracked());
+            assert!(stack.nested().is_empty());
+        }
     }
 
     #[test]

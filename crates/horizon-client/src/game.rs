@@ -2069,6 +2069,18 @@ struct Game<'a> {
     wasm_dispatch_failures: std::rc::Rc<std::cell::Cell<u64>>,
 }
 use horizon_gameplay::dim::Dim;
+/// Keep a tracked stack's identity by placing all of it in one empty slot.
+fn place_whole_in_empty(inventory: &mut [Option<ItemStack>], max: u32, stack: &ItemStack) -> bool {
+    if stack.count > max {
+        return false;
+    }
+    let Some(slot) = inventory.iter_mut().take(36).find(|slot| slot.is_none()) else {
+        return false;
+    };
+    *slot = Some(stack.clone());
+    true
+}
+
 /// `Inventory.add` on a player's 36 slots (hotbar first) and off hand,
 /// `max` the stack's own maximum: onto equal stacks first
 /// (`getSlotWithRemainingSpace`: the selected slot, the off hand, then the
@@ -2083,6 +2095,13 @@ fn inventory_add(
     stack: &mut ItemStack,
 ) -> bool {
     if stack.count == 0 || &*stack.item == "minecraft:air" {
+        return false;
+    }
+    if stack.has_provenance() {
+        if !place_whole_in_empty(inventory, max, stack) {
+            return true;
+        }
+        stack.count = 0;
         return false;
     }
     let order = std::iter::once(selected)
@@ -2101,9 +2120,6 @@ fn inventory_add(
             let moved = (max - slot.count).min(stack.count);
             slot.count += moved;
             stack.count -= moved;
-            // The destination keeps its own identity. A surviving remainder
-            // is a fraction of the source and needs independent identities.
-            stack.edit_provenance(&mut |id| *id = horizon_core::provenance::StackId::NONE);
             if stack.count == 0 {
                 return false;
             }
@@ -2112,9 +2128,6 @@ fn inventory_add(
     for slot in inventory.iter_mut().take(36) {
         if slot.is_none() {
             let moved = stack.count.min(max);
-            if moved < stack.count {
-                stack.edit_provenance(&mut |id| *id = horizon_core::provenance::StackId::NONE);
-            }
             *slot = Some(ItemStack {
                 count: moved,
                 ..stack.clone()
@@ -2133,15 +2146,14 @@ mod inventory_add_tests {
     use super::*;
 
     #[test]
-    fn provenance_native_give_keeps_only_intact_source_or_existing_destination_ids() {
+    fn provenance_native_give_never_splits_or_merges_a_tracked_stack() {
         use horizon_core::provenance::StackId;
-        let mut inventory: [Option<ItemStack>; 36] = std::array::from_fn(|_| None);
+
+        let mut inventory = [const { None }; 36];
         let mut offhand = None;
-        let mut source = ItemStack::new("minecraft:diamond", 100);
+        let mut source = ItemStack::new("minecraft:diamond", 65);
         source.stack_id = StackId::from_raw(1);
         inventory[0] = Some(ItemStack::new("minecraft:diamond", 60));
-        inventory[0].as_mut().unwrap().stack_id = StackId::from_raw(2);
-        inventory[2..].fill(Some(ItemStack::new("minecraft:stone", 64)));
         assert!(inventory_add(
             &mut inventory,
             &mut offhand,
@@ -2149,15 +2161,24 @@ mod inventory_add_tests {
             64,
             &mut source
         ));
-        assert_eq!(source.count, 32);
-        assert!(!source.stack_id.is_tracked());
-        assert_eq!(inventory[0].as_ref().unwrap().stack_id.raw(), 2);
-        assert!(!inventory[1].as_ref().unwrap().stack_id.is_tracked());
+        assert_eq!(source.count, 65);
+        assert_eq!(source.stack_id.raw(), 1);
+        assert!(inventory[1..].iter().all(Option::is_none));
+
+        source.count = 4;
+        inventory[1..].fill(Some(ItemStack::new("minecraft:stone", 64)));
+        assert!(inventory_add(
+            &mut inventory,
+            &mut offhand,
+            0,
+            64,
+            &mut source
+        ));
+        assert_eq!(source.count, 4);
+        assert_eq!(source.stack_id.raw(), 1);
+        assert_eq!(inventory[0].as_ref().unwrap().count, 60);
 
         inventory[1] = None;
-        inventory[2] = None;
-        source.count = 65;
-        source.stack_id = StackId::from_raw(3);
         assert!(!inventory_add(
             &mut inventory,
             &mut offhand,
@@ -2165,27 +2186,9 @@ mod inventory_add_tests {
             64,
             &mut source
         ));
-        assert_eq!(inventory[1].as_ref().unwrap().count, 64);
-        assert_eq!(inventory[2].as_ref().unwrap().count, 1);
-        assert!(
-            inventory[1..=2]
-                .iter()
-                .flatten()
-                .all(|s| !s.stack_id.is_tracked())
-        );
-
-        inventory[1] = None;
-        inventory[2] = Some(ItemStack::new("minecraft:stone", 64));
-        source.count = 1;
-        source.stack_id = StackId::from_raw(4);
-        assert!(!inventory_add(
-            &mut inventory,
-            &mut offhand,
-            0,
-            64,
-            &mut source
-        ));
-        assert_eq!(inventory[1].as_ref().unwrap().stack_id.raw(), 4);
+        assert_eq!(inventory[0].as_ref().unwrap().count, 60);
+        assert_eq!(inventory[1].as_ref().unwrap().stack_id.raw(), 1);
+        assert_eq!(inventory[1].as_ref().unwrap().count, 4);
     }
 
     #[test]

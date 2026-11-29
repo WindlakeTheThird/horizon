@@ -56,6 +56,7 @@ pub fn exists(world: &Path, uuid: u128) -> bool {
 
 /// The key `ServerPlayer.addAdditionalSaveData` stores the `WardenSpawnTracker` under.
 pub const WARDEN_TRACKER_KEY: &str = "warden_spawn_tracker";
+const RETAINED_CURSOR: &str = "horizon:retained_cursor";
 
 /// Put a player's `warden_spawn_tracker` into the compound `store` writes from
 /// (`guest.saved`), so a save keeps it rather than the older one loaded with
@@ -103,9 +104,11 @@ pub fn load_disk(
         saturation: 5.0,
         ..Level::default()
     };
-    maybe_disk_codec(provenance, || level.read_player(&tag));
-    level.player_extra = Some(tag);
-    apply(guest, &level, prototypes);
+    maybe_disk_codec(provenance, || {
+        level.read_player(&tag);
+        level.player_extra = Some(tag);
+        apply(guest, &level, prototypes);
+    });
     true
 }
 
@@ -298,6 +301,13 @@ pub fn apply(guest: &mut Guest, level: &Level, prototypes: &crate::item_data::It
         .map(|s| [s[0] + 0.5, s[1], s[2] + 0.5]);
     guest.respawn_elsewhere = level.respawn_elsewhere.clone();
     guest.saved = level.player_extra.clone();
+    guest.carried = level
+        .player_extra
+        .as_ref()
+        .and_then(|tag| tag.get(RETAINED_CURSOR))
+        .and_then(crate::save::item_from_nbt)
+        .map(clean);
+    guest.retained_cursor = guest.carried.is_some();
     let attachments = match attachment_compound(
         guest
             .saved
@@ -390,7 +400,18 @@ fn encode_player_tag(guest: &Guest) -> Tag {
         ..Level::default()
     };
     store(guest, &mut level, None);
-    level.player_tag()
+    let mut tag = level.player_tag();
+    if let Tag::Compound(fields) = &mut tag {
+        let key = RETAINED_CURSOR.into();
+        if guest.retained_cursor
+            && let Some(stack) = &guest.carried
+        {
+            fields.insert(key, crate::save::item_to_nbt(stack));
+        } else {
+            fields.remove(&key);
+        }
+    }
+    tag
 }
 
 /// Save a leaving guest, including its saved vehicle tree. True if its file was written.

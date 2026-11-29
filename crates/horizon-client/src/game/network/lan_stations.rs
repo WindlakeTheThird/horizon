@@ -1055,6 +1055,7 @@ impl Game<'_> {
                 .lan
                 .as_ref()
                 .and_then(|host| host.hub.guests.iter().position(|g| g.conn == conn))
+                && !self.guest_return_held_cursor(gi)
             {
                 let carried = self
                     .lan
@@ -1099,13 +1100,15 @@ impl Game<'_> {
             }
         }
         // AbstractContainerMenu.removed: the carried stack first, then the inputs.
-        let mut back: Vec<ItemStack> = self
-            .lan
-            .as_mut()
-            .map(|host| host.hub.guests.update(gi, |g| g.carried.take()))
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
+        let mut back: Vec<ItemStack> = if self.guest_return_held_cursor(gi) {
+            Vec::new()
+        } else {
+            self.lan
+                .as_mut()
+                .and_then(|host| host.hub.guests.update(gi, |g| g.carried.take()))
+                .into_iter()
+                .collect()
+        };
         let inputs = station_inputs(&gs);
         if gs.kind == StationKind::Beacon {
             // BeaconMenu.removed drops the payment (player.drop).

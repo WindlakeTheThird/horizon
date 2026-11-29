@@ -39,6 +39,12 @@ pub(super) fn fit(
     for stack in gets {
         let mut left = stack.count;
         let max = max(stack).max(1);
+        if stack.has_provenance() {
+            if !crate::game::place_whole_in_empty(inventory, max, stack) {
+                return false;
+            }
+            continue;
+        }
         for slot in inventory.iter_mut().take(36).flatten() {
             if left > 0 && slot.same_item_same_components(stack) && slot.count < max {
                 let n = (max - slot.count).min(left);
@@ -49,14 +55,10 @@ pub(super) fn fit(
         for slot in inventory.iter_mut().take(36) {
             if left > 0 && slot.is_none() {
                 let n = max.min(left);
-                let mut placed = ItemStack {
+                *slot = Some(ItemStack {
                     count: n,
                     ..stack.clone()
-                };
-                if n != stack.count {
-                    placed.edit_provenance(&mut |id| *id = horizon_core::provenance::StackId::NONE);
-                }
-                *slot = Some(placed);
+                });
                 left -= n;
             }
         }

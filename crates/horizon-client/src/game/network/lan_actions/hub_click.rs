@@ -183,6 +183,14 @@ impl Game<'_> {
                     None => guest.menu_slot_ref(slot),
                 });
         let held_slot = owned_stack.is_some_and(|stack| standing.holds(stack));
+        let external_slots = if external { own_slots.unwrap_or(0) } else { 0 };
+        let held_external = || {
+            slot.filter(|&slot| slot < external_slots)
+                .is_some_and(|slot| {
+                    self.quarantine_external_slot(conn, gi, p.container, slot)
+                        .is_some_and(|stack| standing.holds(&stack))
+                })
+        };
         let held_cursor = guest
             .carried
             .as_ref()
@@ -201,38 +209,48 @@ impl Game<'_> {
         let blocked = match p.input {
             // Picking up from a personal slot is reversible via the cursor.
             0 => {
-                held_cursor && (p.slot == -999 || slot.is_some() && !own)
+                held_external()
+                    || held_cursor && (p.slot == -999 || slot.is_some() && !own)
                     || owned_stack
                         .zip(guest.carried.as_ref())
                         .is_some_and(|(slot, cursor)| {
                             (held_slot || held_cursor) && slot.same_item_same_components(cursor)
                         })
             }
-            1 => external && held_slot,
-            2 => slot.is_some() && !own && held_swap(),
+            1 => external && (held_slot || held_external()),
+            2 => held_external() || slot.is_some() && !own && held_swap(),
             4 => {
                 held_slot
+                    || held_external()
                     || p.slot == -999 && held_cursor
-                    || !own
+                    || !external
+                        && !own
                         && slot.is_some_and(|slot| {
-                            if !external {
-                                return guest
-                                    .menu_slot_ref(slot)
-                                    .is_some_and(|stack| standing.holds(stack));
-                            }
-                            self.quarantine_external_slot(conn, gi, p.container, slot)
-                                .as_ref()
+                            guest
+                                .menu_slot_ref(slot)
                                 .is_some_and(|stack| standing.holds(stack))
                         })
             }
             // A drag's final packet does not carry the destination slots.
             5 => held_cursor,
-            // A double-click can merge a second physical stack into the cursor.
+            // A double-click collects any matching stack in the active window.
             6 => guest.carried.as_ref().is_some_and(|cursor| {
+                let held_match = |stack: &ItemStack| {
+                    stack.same_item_same_components(cursor) && standing.holds(stack)
+                };
                 held_cursor
-                    || guest.inventory.iter().flatten().any(|stack| {
-                        stack.same_item_same_components(cursor) && standing.holds(stack)
-                    })
+                    || if external {
+                        guest.inventory.iter().flatten().any(held_match)
+                            || (0..external_slots).any(|slot| {
+                                self.quarantine_external_slot(conn, gi, p.container, slot)
+                                    .as_ref()
+                                    .is_some_and(held_match)
+                            })
+                    } else {
+                        (0..46)
+                            .filter_map(|slot| guest.menu_slot_ref(slot))
+                            .any(held_match)
+                    }
             }),
             _ => false,
         };
@@ -463,6 +481,192 @@ mod tests {
         let (before, after) = ([Some(empty.clone())], [Some(filled.clone())]);
         assert!(slot_takes(&before, &after).is_empty());
         assert!(slot_takes(&after, &before).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod quarantine_tests {
+    use super::*;
+    use crate::game::native_guest_turn_tests::with_guests;
+    use horizon_client::lan::playerdata;
+    use horizon_core::provenance::{Actor, Loaded, Location, MintSource, Minted, Query, StackId};
+
+    #[test]
+    #[ignore = "daily"]
+    fn provenance_quarantine_chest_keeps_held_stacks_out_of_the_cursor_and_pickup_all() {
+        with_guests(|game| {
+            game.build_registries();
+            game.set_allow_commands(true);
+            game.world.chunks.insert(
+                (0, 0),
+                std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+            );
+            game.block_ticks
+                .add_empty_chunk(horizon_core::position::BlockPos::new(0, 0, 0).chunk())
+                .unwrap();
+            assert!(game.run_command("setblock 4 64 5 chest"));
+
+            let dir = tempfile::tempdir().unwrap();
+            let Loaded::Active(sink) = horizon_antidupe::load_from_server_toml(
+                "[antidupe]\nenabled=true\nmode='quarantine'\nlog=''",
+                dir.path(),
+            ) else {
+                panic!("expected quarantine ledger")
+            };
+            let key = (4, 64, 5);
+            let mut held = ItemStack::new("minecraft:diamond", 4);
+            held.stack_id = StackId::from_raw(sink.reserve(1).start);
+            sink.minted(&Minted {
+                tick: 0,
+                id: held.stack_id,
+                item: held.item.clone(),
+                count: held.count,
+                actor: Actor::Server,
+                source: MintSource::Command,
+                at: Location::Block {
+                    dim: 0,
+                    pos: [4, 64, 5],
+                    slot: 3,
+                },
+            });
+            assert!(
+                sink.query_as(0, &Query::Quarantine(held.stack_id), 1, Actor::Server)
+                    .lines[0]
+                    .ends_with("held.")
+            );
+            let mut slots = vec![None; 27];
+            slots[3] = Some(held.clone());
+            game.world
+                .block_entities
+                .insert(key, BlockEntity::Chest(slots.clone()));
+            let host = &mut game.lan.as_mut().unwrap().hub;
+            host.set_provenance(Some(sink.clone()));
+            let window = host
+                .open_menu_window(
+                    12,
+                    "minecraft:generic_9x3",
+                    horizon_core::nbt::Tag::String("test".into()),
+                    Some(key),
+                    horizon_client::lan::menu::Slots::Block(key),
+                    slots,
+                    None,
+                )
+                .unwrap();
+            let chest = |game: &Game<'_>| {
+                let BlockEntity::Chest(items) = &game.world.block_entities[&key] else {
+                    panic!("expected chest")
+                };
+                items[3].clone()
+            };
+            let cursor = |game: &Game<'_>| {
+                game.lan
+                    .as_ref()
+                    .unwrap()
+                    .hub
+                    .guest(12)
+                    .unwrap()
+                    .carried
+                    .clone()
+            };
+            let click = |game: &mut Game<'_>, slot, input| {
+                game.lan_guest_packet(
+                    12,
+                    play::Serverbound::ContainerClick(play::ContainerClick {
+                        container: window,
+                        state: 0,
+                        slot,
+                        button: 0,
+                        input,
+                        changed: vec![],
+                        carried: None,
+                    }),
+                );
+            };
+            click(game, 3, 0);
+            assert!(cursor(game).is_none());
+            assert_eq!(chest(game).unwrap().stack_id.raw(), held.stack_id.raw());
+
+            game.lan.as_mut().unwrap().hub.update_guest(12, |guest| {
+                guest.carried = Some(ItemStack::new("minecraft:diamond", 1));
+            });
+            click(game, 0, 6);
+            assert_eq!(cursor(game).unwrap().count, 1);
+            assert_eq!(chest(game).unwrap().stack_id.raw(), held.stack_id.raw());
+            assert!(
+                sink.query_as(0, &Query::Release(held.stack_id), 2, Actor::Server)
+                    .lines[0]
+                    .ends_with("released.")
+            );
+            game.lan.as_mut().unwrap().hub.drain_provenance_alerts();
+            click(game, 0, 6);
+            assert_eq!(cursor(game).unwrap().count, 5);
+            assert!(chest(game).is_none());
+
+            // The cursor can already hold the ID when standing changes.
+            assert!(
+                sink.query_as(0, &Query::Quarantine(held.stack_id), 3, Actor::Server)
+                    .lines[0]
+                    .ends_with("held.")
+            );
+            let host = &mut game.lan.as_mut().unwrap().hub;
+            host.drain_provenance_alerts();
+            host.update_guest(12, |guest| {
+                guest.carried = Some(held.clone());
+                guest
+                    .inventory
+                    .fill(Some(ItemStack::new("minecraft:stone", 64)));
+                guest.inventory[0] = Some(ItemStack::new("minecraft:diamond", 60));
+            });
+            game.lan_guest_packet(
+                12,
+                play::Serverbound::ContainerClose(play::ContainerClose { container: window }),
+            );
+            assert!(
+                game.lan
+                    .as_ref()
+                    .unwrap()
+                    .hub
+                    .guest(12)
+                    .unwrap()
+                    .menu
+                    .is_none()
+            );
+            assert_eq!(cursor(game).unwrap().stack_id.raw(), held.stack_id.raw());
+            assert!(game.dropped.is_empty());
+
+            game.guest_disconnected(12);
+            assert!(game.dropped.is_empty());
+            let host = &mut game.lan.as_mut().unwrap().hub;
+            playerdata::directory(dir.path());
+            assert!(playerdata::save_disk(
+                host.guest(12).unwrap(),
+                dir.path(),
+                true
+            ));
+            host.update_guest(12, |guest| {
+                guest.carried = None;
+                assert!(playerdata::load_disk(
+                    guest,
+                    dir.path(),
+                    &Default::default(),
+                    true
+                ));
+                assert_eq!(
+                    guest.carried.as_ref().unwrap().stack_id.raw(),
+                    held.stack_id.raw()
+                );
+                guest.inventory[1] = None;
+            });
+            game.guest_carried_back(0);
+            let guest = game.lan.as_ref().unwrap().hub.guest(12).unwrap();
+            assert!(guest.carried.is_none());
+            assert_eq!(guest.inventory[0].as_ref().unwrap().count, 60);
+            assert_eq!(
+                guest.inventory[1].as_ref().unwrap().stack_id.raw(),
+                held.stack_id.raw()
+            );
+            assert!(game.dropped.is_empty());
+        });
     }
 }
 

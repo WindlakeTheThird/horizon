@@ -622,6 +622,77 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "daily"]
+    fn provenance_quarantine_native_transfers_cannot_merge_a_held_stack() {
+        use horizon_core::provenance::{Actor, Loaded, Location, MintSource, Minted, Query};
+
+        with_guests(|game| {
+            let dir = tempfile::tempdir().unwrap();
+            let Loaded::Active(sink) = horizon_antidupe::load_from_server_toml(
+                "[antidupe]\nenabled=true\nmode='quarantine'\nlog=''",
+                dir.path(),
+            ) else {
+                panic!("expected quarantine ledger")
+            };
+            let mut held = stack("minecraft:diamond", 4);
+            held.stack_id = StackId::from_raw(sink.reserve(1).start);
+            sink.minted(&Minted {
+                tick: 0,
+                id: held.stack_id,
+                item: held.item.clone(),
+                count: held.count,
+                actor: Actor::Server,
+                source: MintSource::Command,
+                at: Location::PlayerSlot {
+                    player: 12,
+                    slot: 0,
+                },
+            });
+            assert!(
+                sink.query_as(0, &Query::Quarantine(held.stack_id), 1, Actor::Server)
+                    .lines[0]
+                    .ends_with("held.")
+            );
+            let host = &mut game.lan.as_mut().unwrap().hub;
+            host.set_provenance(Some(sink));
+            host.update_guest(12, |guest| guest.inventory[0] = Some(held.clone()));
+            host.update_guest(13, |guest| {
+                guest.inventory.fill(Some(stack("minecraft:stone", 64)));
+                guest.inventory[0] = Some(stack("minecraft:diamond", 60));
+            });
+            let player = game.player(13).unwrap();
+            assert!(game.player_give_stack(player, held.clone()).is_err());
+            let from = (12, NativeInventoryKind::Player, 0);
+            let to = (13, NativeInventoryKind::Player);
+            assert_eq!(
+                game.move_inventory_stack(from, to, |stack| Ok(stack == &held)),
+                Err(Error::NoRoom),
+            );
+            let host = &mut game.lan.as_mut().unwrap().hub;
+            assert_eq!(
+                host.guest(13).unwrap().inventory[0].as_ref().unwrap().count,
+                60
+            );
+            assert_eq!(
+                host.guest(12).unwrap().inventory[0]
+                    .as_ref()
+                    .unwrap()
+                    .stack_id
+                    .raw(),
+                held.stack_id.raw()
+            );
+            assert!(game.dropped.is_empty());
+            host.update_guest(13, |guest| guest.inventory[1] = None);
+            game.move_inventory_stack(from, to, |stack| Ok(stack == &held))
+                .unwrap();
+            let host = &game.lan.as_ref().unwrap().hub;
+            let received = host.guest(13).unwrap().inventory[1].as_ref().unwrap();
+            assert_eq!(received.stack_id.raw(), held.stack_id.raw());
+            assert!(host.provenance_host().unwrap().holds(received));
+        });
+    }
+
+    #[test]
     fn provenance_offline_slot_edit_keeps_unrelated_nested_ids() {
         let dir = tempfile::tempdir().unwrap();
         let uuid = 9001;

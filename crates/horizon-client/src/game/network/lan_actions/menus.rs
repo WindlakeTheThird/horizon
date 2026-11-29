@@ -440,7 +440,7 @@ impl Game<'_> {
             .menu
             .as_ref()
             .map(|m| (m.window, m.slots));
-        if removal == MenuRemoval::Disconnected {
+        if removal == MenuRemoval::Disconnected && !self.guest_return_held_cursor(gi) {
             self.guest_drop_carried(gi);
         }
         if let Some((window, slots)) = open_menu {
