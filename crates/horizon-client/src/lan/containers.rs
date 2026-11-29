@@ -133,18 +133,19 @@ impl ObservedClick {
                 after.drain(range);
             }
         }
-        provenance.transaction(&Transaction {
-            tick,
-            actor,
-            cause: Cause::Click {
-                menu: p.container,
-                mode: p.input as u8,
-            },
-            closed,
-            before: &before,
-            after: &after,
-            destroyed: &[],
-        });
+        provenance.transaction(
+            &Transaction::new(
+                tick,
+                actor,
+                Cause::Click {
+                    menu: p.container,
+                    mode: p.input as u8,
+                },
+            )
+            .closed(closed)
+            .before(&before)
+            .after(&after),
+        );
     }
 }
 

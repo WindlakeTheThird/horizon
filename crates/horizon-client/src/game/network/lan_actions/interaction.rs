@@ -1124,19 +1124,18 @@ mod provenance_tests {
             view.finish()
         };
         let after = visit(&mut observer, &mut cargo);
-        let action = Transaction {
-            tick: 2,
-            actor: Actor::Player {
+        let action = Transaction::new(
+            2,
+            Actor::Player {
                 uuid: 3,
                 creative: false,
                 op: 0,
             },
-            cause: Cause::Click { menu: 1, mode: 1 },
-            closed: true,
-            before: &before,
-            after: &after,
-            destroyed: &[],
-        };
+            Cause::Click { menu: 1, mode: 1 },
+        )
+        .closed(true)
+        .before(&before)
+        .after(&after);
         observer.transaction(&action);
         let mut alerts = Vec::new();
         sink.alerts(&mut alerts);
@@ -1144,12 +1143,15 @@ mod provenance_tests {
 
         cargo.count += 2;
         let inflated = visit(&mut observer, &mut cargo);
-        observer.transaction(&Transaction {
-            tick: 3,
-            before: &after,
-            after: &inflated,
-            ..action
-        });
+        observer.transaction(
+            &{
+                let mut t = action;
+                t.tick = 3;
+                t
+            }
+            .before(&after)
+            .after(&inflated),
+        );
         sink.alerts(&mut alerts);
         assert!(
             alerts

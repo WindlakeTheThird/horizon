@@ -47,19 +47,19 @@ impl ProvenanceHost {
     }
 
     pub fn snapshot<'a>(&self, max_stack: &'a dyn Fn(&ItemStack) -> u32) -> View<'a> {
-        View::new(self.policy, None, max_stack)
+        View::new(self.policy.clone(), None, max_stack)
     }
 
     pub fn hygiene_and_collect<'a>(
         &'a mut self,
         max_stack: &'a dyn Fn(&ItemStack) -> u32,
     ) -> View<'a> {
-        View::new(self.policy, Some(self), max_stack)
+        View::new(self.policy.clone(), Some(self), max_stack)
     }
 
     /// Adopt legacy stacks while preserving every persisted ID for the ledger.
     pub fn census_view<'a>(&'a mut self, max_stack: &'a dyn Fn(&ItemStack) -> u32) -> View<'a> {
-        let mut view = View::new(self.policy, Some(self), max_stack);
+        let mut view = View::new(self.policy.clone(), Some(self), max_stack);
         view.rekey_duplicates = false;
         view
     }
@@ -198,15 +198,12 @@ impl Hub {
         });
         visit(&mut view);
         let after = view.finish();
-        host.transaction(&Transaction {
-            tick: self.ticks,
-            actor: by.unwrap_or(actor),
-            cause,
-            closed,
-            before,
-            after: &after,
-            destroyed: &[],
-        });
+        host.transaction(
+            &Transaction::new(self.ticks, by.unwrap_or(actor), cause)
+                .closed(closed)
+                .before(before)
+                .after(&after),
+        );
     }
 }
 

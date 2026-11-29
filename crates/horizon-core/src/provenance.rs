@@ -6,6 +6,8 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
+pub const BLOCK_SELF_SLOT: u16 = u16::MAX;
+
 pub const STACK_ID_NBT_KEY: &str = "horizon:stack_id";
 
 /// An instance number and sequence attached to a stack. Stack value equality
@@ -177,6 +179,22 @@ pub enum Cause {
     Drop,
     Command,
     ModWrite,
+    Destroy(Destroy),
+    Place,
+    Tick,
+}
+
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub enum Destroy {
+    Despawn,
+    Burn,
+    Void,
+    Damage,
+    Explosion,
+    Used,
+    Broke,
+    Command,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -195,6 +213,13 @@ pub enum MintSource {
     Creative,
     Command,
     Menu(i32),
+    BlockBreak,
+    Craft,
+    Smelt,
+    MobDrop,
+    LootChest,
+    Trade,
+    Fishing,
     Copy,
     Mod,
 }
@@ -210,6 +235,7 @@ pub struct Held {
 }
 
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub struct Transaction<'a> {
     pub tick: u64,
     pub actor: Actor,
@@ -218,6 +244,46 @@ pub struct Transaction<'a> {
     pub before: &'a [Held],
     pub after: &'a [Held],
     pub destroyed: &'a [Held],
+    pub mint: MintSource,
+}
+
+impl<'a> Transaction<'a> {
+    pub fn new(tick: u64, actor: Actor, cause: Cause) -> Self {
+        Self {
+            tick,
+            actor,
+            cause,
+            closed: false,
+            before: &[],
+            after: &[],
+            destroyed: &[],
+            mint: MintSource::Unattributed,
+        }
+    }
+    pub fn closed(mut self, closed: bool) -> Self {
+        self.closed = closed;
+        self
+    }
+
+    pub fn before(mut self, before: &'a [Held]) -> Self {
+        self.before = before;
+        self
+    }
+
+    pub fn after(mut self, after: &'a [Held]) -> Self {
+        self.after = after;
+        self
+    }
+
+    pub fn destroyed(mut self, destroyed: &'a [Held]) -> Self {
+        self.destroyed = destroyed;
+        self
+    }
+
+    pub fn mint(mut self, mint: MintSource) -> Self {
+        self.mint = mint;
+        self
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -228,9 +294,13 @@ pub struct Census<'a> {
     pub held: &'a [Held],
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Policy {
     pub track_stackables: bool,
+    pub tracked: Arc<[Arc<str>]>,
+    pub watched: Arc<[Arc<str>]>,
+    pub quarantine: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -257,6 +327,7 @@ pub enum AlertKind {
     LocationCollision,
     CountInflation,
     StorageDegraded,
+    Velocity,
 }
 
 #[derive(Clone, Debug)]
@@ -270,6 +341,33 @@ pub struct Alert {
     pub post_crash: bool,
 }
 
+#[derive(Clone, Debug)]
+pub struct Minted {
+    pub tick: u64,
+    pub id: StackId,
+    pub item: Arc<str>,
+    pub count: u32,
+    pub source: MintSource,
+    pub actor: Actor,
+    pub at: Location,
+}
+
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub enum Query {
+    Status,
+    Trace(StackId),
+    Alerts { limit: usize },
+    Quarantine(StackId),
+    Release(StackId),
+}
+
+#[derive(Clone, Debug)]
+pub struct Report {
+    pub lines: Vec<String>,
+    pub done: bool,
+}
+
 pub trait Sink: Send + Sync {
     fn policy(&self) -> Policy;
     fn reserve(&self, count: u32) -> Range<u64>;
@@ -277,8 +375,17 @@ pub trait Sink: Send + Sync {
     fn census(&self, c: &Census<'_>);
     fn alerts(&self, out: &mut Vec<Alert>);
     fn alert_level(&self) -> u8 {
-        0
+        2
     }
+    fn minted(&self, _m: &Minted) {}
+    fn query(&self, _ticket: u64, _q: &Query) -> Report {
+        Report {
+            lines: Vec::new(),
+            done: true,
+        }
+    }
+    fn reports(&self, _out: &mut Vec<(u64, Report)>) {}
+    fn standing(&self, _out: &mut Vec<(StackId, bool)>) {}
     fn flush(&self, why: Flush);
 }
 

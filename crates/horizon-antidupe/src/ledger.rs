@@ -808,9 +808,9 @@ fn transaction_place(state: &State, view: &View<'_>, id: u64, mut loc: LocationK
 
 impl Sink for Ledger {
     fn policy(&self) -> Policy {
-        Policy {
-            track_stackables: self.config.track == Track::All,
-        }
+        let mut policy = Policy::default();
+        policy.track_stackables = self.config.track == Track::All;
+        policy
     }
 
     fn reserve(&self, count: u32) -> Range<u64> {

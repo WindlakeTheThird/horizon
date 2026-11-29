@@ -66,15 +66,11 @@ impl Game<'_> {
                 let mut after = observer.hygiene_and_collect(&max);
                 visit(&mut after, &mut self.inventory);
                 let after = after.finish();
-                observer.transaction(&Transaction {
-                    tick,
-                    actor: Actor::Command { by: Some(player) },
-                    cause: Cause::Command,
-                    closed: false,
-                    before: &before,
-                    after: &after,
-                    destroyed: &[],
-                });
+                observer.transaction(
+                    &Transaction::new(tick, Actor::Command { by: Some(player) }, Cause::Command)
+                        .before(&before)
+                        .after(&after),
+                );
             }
         }
         result

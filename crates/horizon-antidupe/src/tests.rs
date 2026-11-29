@@ -107,15 +107,10 @@ fn view(sink: &dyn Sink, tick: u64, pass: Pass, player: u128, held: &[Held]) {
 }
 
 fn transaction<'a>(tick: u64, before: &'a [Held], after: &'a [Held]) -> Transaction<'a> {
-    Transaction {
-        tick,
-        actor: SURVIVAL,
-        cause: Cause::Click { menu: 2, mode: 0 },
-        closed: true,
-        before,
-        after,
-        destroyed: &[],
-    }
+    Transaction::new(tick, SURVIVAL, Cause::Click { menu: 2, mode: 0 })
+        .closed(true)
+        .before(before)
+        .after(after)
 }
 
 fn assert_alert(sink: &dyn Sink, id: u64, expected: AlertKind) -> Alert {
@@ -215,11 +210,7 @@ fn destruction_can_be_the_first_observation_of_a_reserved_stack() {
     let ledger = scratch.ledger();
     let id = ledger.reserve(1).start;
     let item = [totem(id, slot(1, 0))];
-    let t = Transaction {
-        closed: false,
-        destroyed: &item,
-        ..transaction(1, &item, &[])
-    };
+    let t = transaction(1, &item, &[]).closed(false).destroyed(&item);
     assert_eq!(ledger.transaction(&t), Verdict::Allow);
     view(&*ledger, 2, Pass::Load, 1, &item);
     assert!(
@@ -259,10 +250,7 @@ fn collision_within_view_is_immediate_and_idempotent() {
     let original = [totem(id, slot(1, 0))];
     view(&*ledger, 1, Pass::Load, 1, &original);
     let both = [original[0].clone(), at(&original[0], slot(1, 1))];
-    let t = Transaction {
-        closed: false,
-        ..transaction(2, &original, &both)
-    };
+    let t = transaction(2, &original, &both).closed(false);
     assert_eq!(ledger.transaction(&t), Verdict::Flag);
     assert_alert(&*ledger, id, AlertKind::LocationCollision);
     assert_eq!(ledger.transaction(&t), Verdict::Allow);
@@ -339,10 +327,10 @@ fn intentional_copy_uses_fresh_id_and_survival_copy_alerts() {
                 ..totem(child, slot(1, tick as u16))
             },
         ];
-        let t = Transaction {
-            actor,
-            closed: false,
-            ..transaction(tick, &original, &after)
+        let t = {
+            let mut t = transaction(tick, &original, &after).closed(false);
+            t.actor = actor;
+            t
         };
         if matches!(
             actor,
@@ -391,10 +379,7 @@ fn overstack_and_closed_count_inflation_include_untracked_items() {
     );
     assert_alert(&*ledger, 0, AlertKind::CountInflation);
     assert_eq!(
-        ledger.transaction(&Transaction {
-            closed: false,
-            ..transaction(2, &[], &[overstacked])
-        }),
+        ledger.transaction(&transaction(2, &[], &[overstacked]).closed(false)),
         Verdict::Flag
     );
     assert_alert(&*ledger, 0, AlertKind::CountInflation);
@@ -421,10 +406,11 @@ fn overstack_and_closed_count_inflation_include_untracked_items() {
     assert_eq!(&*alert.item, "minecraft:diamond");
     assert_eq!(ledger.transaction(&t), Verdict::Allow);
     assert_eq!(
-        ledger.transaction(&Transaction {
-            tick: 4,
-            actor: CREATIVE,
-            ..t
+        ledger.transaction(&{
+            let mut t = t;
+            t.tick = 4;
+            t.actor = CREATIVE;
+            t
         }),
         Verdict::Allow
     );
@@ -452,9 +438,10 @@ fn clean_lifecycle_moves_through_save_unload_drop_and_pickup() {
     }];
     let moved = [totem(id, slot(1, 1))];
     assert_eq!(
-        ledger.transaction(&Transaction {
-            actor: Actor::Server,
-            ..transaction(1, &[], &minted)
+        ledger.transaction(&{
+            let mut t = transaction(1, &[], &minted);
+            t.actor = Actor::Server;
+            t
         }),
         Verdict::Allow
     );
@@ -469,9 +456,10 @@ fn clean_lifecycle_moves_through_save_unload_drop_and_pickup() {
 
     let drop = [at(&moved[0], Location::Entity { uuid: 99, slot: 0 })];
     assert_eq!(
-        ledger.transaction(&Transaction {
-            cause: Cause::Drop,
-            ..transaction(6, &moved, &drop)
+        ledger.transaction(&{
+            let mut t = transaction(6, &moved, &drop);
+            t.cause = Cause::Drop;
+            t
         }),
         Verdict::Allow
     );
@@ -486,9 +474,10 @@ fn clean_lifecycle_moves_through_save_unload_drop_and_pickup() {
         held: &drop,
     });
     assert_eq!(
-        ledger.transaction(&Transaction {
-            cause: Cause::Pickup,
-            ..transaction(8, &drop, &moved)
+        ledger.transaction(&{
+            let mut t = transaction(8, &drop, &moved);
+            t.cause = Cause::Pickup;
+            t
         }),
         Verdict::Allow
     );

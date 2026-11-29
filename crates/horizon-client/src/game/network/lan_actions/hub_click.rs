@@ -283,15 +283,12 @@ mod provenance_tests {
     }
 
     fn move_item(host: &ProvenanceHost, before: &[Held], after: &[Held]) {
-        host.transaction(&Transaction {
-            tick: 2,
-            actor: ACTOR,
-            cause: Cause::Click { menu: 1, mode: 1 },
-            closed: true,
-            before,
-            after,
-            destroyed: &[],
-        });
+        host.transaction(
+            &Transaction::new(2, ACTOR, Cause::Click { menu: 1, mode: 1 })
+                .closed(true)
+                .before(before)
+                .after(after),
+        );
     }
 
     #[test]

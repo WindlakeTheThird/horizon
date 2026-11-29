@@ -1255,15 +1255,11 @@ impl Game<'_> {
             }
         }
         let after = view.finish();
-        observer.transaction(&Transaction {
-            tick,
-            actor: Actor::Server,
-            cause: Cause::Drop,
-            closed: false,
-            before,
-            after: &after,
-            destroyed: &[],
-        });
+        observer.transaction(
+            &Transaction::new(tick, Actor::Server, Cause::Drop)
+                .before(before)
+                .after(&after),
+        );
     }
 
     /// Apply the shared block-drop event's item entities and experience unchanged.

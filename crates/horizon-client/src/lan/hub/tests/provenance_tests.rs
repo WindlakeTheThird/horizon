@@ -45,9 +45,9 @@ struct Noop(std::sync::atomic::AtomicU64);
 
 impl Sink for Noop {
     fn policy(&self) -> Policy {
-        Policy {
-            track_stackables: true,
-        }
+        let mut policy = Policy::default();
+        policy.track_stackables = true;
+        policy
     }
     fn reserve(&self, count: u32) -> Range<u64> {
         let start = 1 + self.0.fetch_add(u64::from(count), Ordering::Relaxed);
