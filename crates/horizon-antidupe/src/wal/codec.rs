@@ -349,10 +349,7 @@ pub(super) fn read_marker(bytes: &[u8]) -> io::Result<u64> {
     Ok(generation)
 }
 
-pub(super) fn record(tick: u64, wall_ms: u64, record: &RecordKind) -> io::Result<Vec<u8>> {
-    let mut out = Encode(Vec::with_capacity(96));
-    out.u64(tick);
-    out.u64(wall_ms);
+fn encode_record(out: &mut Encode, record: &RecordKind) -> io::Result<()> {
     match record {
         RecordKind::Mint {
             id,
@@ -416,14 +413,25 @@ pub(super) fn record(tick: u64, wall_ms: u64, record: &RecordKind) -> io::Result
             out.u8(9);
             out.u64(*id);
         }
+        RecordKind::ClearCandidate { id, place } => {
+            out.u8(10);
+            out.u64(*id);
+            out.place(place)?;
+        }
     }
-    Ok(out.0)
+    Ok(())
 }
 
 pub(super) fn read_record(bytes: &[u8]) -> io::Result<(u64, RecordKind)> {
     let mut reader = Decode(bytes);
     let tick = reader.u64()?;
     let _wall_ms = reader.u64()?;
+    let record = decode_record(&mut reader)?;
+    reader.done()?;
+    Ok((tick, record))
+}
+
+fn decode_record(reader: &mut Decode<'_>) -> io::Result<RecordKind> {
     let tag = reader.u8()?;
     let record = match tag {
         0 | 1 => {
@@ -471,10 +479,36 @@ pub(super) fn read_record(bytes: &[u8]) -> io::Result<(u64, RecordKind)> {
             sight: reader.sight()?,
         },
         9 => RecordKind::ClearPending { id: reader.u64()? },
+        10 => RecordKind::ClearCandidate {
+            id: reader.u64()?,
+            place: reader.place()?,
+        },
         _ => return Err(invalid("unsupported anti-dupe WAL record")),
     };
-    reader.done()?;
-    Ok((tick, record))
+    Ok(record)
+}
+
+pub(super) fn batch(tick: u64, wall_ms: u64, records: &[RecordKind]) -> io::Result<Vec<u8>> {
+    let mut out = Encode(Vec::new());
+    out.u64(tick);
+    out.u64(wall_ms);
+    out.len(records.len())?;
+    for record in records {
+        encode_record(&mut out, record)?;
+    }
+    Ok(out.0)
+}
+
+pub(super) fn read_batch(bytes: &[u8]) -> io::Result<(u64, Vec<RecordKind>)> {
+    let mut input = Decode(bytes);
+    let tick = input.u64()?;
+    let _wall_ms = input.u64()?;
+    let count = input.count(9)?;
+    let records = (0..count)
+        .map(|_| decode_record(&mut input))
+        .collect::<io::Result<Vec<_>>>()?;
+    input.done()?;
+    Ok((tick, records))
 }
 
 pub(super) fn snapshot(state: &State) -> io::Result<Vec<u8>> {
@@ -512,6 +546,18 @@ pub(super) fn snapshot(state: &State) -> io::Result<Vec<u8>> {
         for sight in sights {
             out.sight(sight)?;
         }
+    }
+    let foreign: HashSet<_> = state
+        .terminal
+        .keys()
+        .copied()
+        .filter(|&id| horizon_core::provenance::StackId::from_raw(id).instance() != state.instance)
+        .collect();
+    out.ids(&foreign)?;
+    out.len(state.departed.len())?;
+    for (&id, place) in &state.departed {
+        out.u64(id);
+        out.place(place)?;
     }
     Ok(out.0)
 }
@@ -552,7 +598,9 @@ pub(super) fn read_snapshot(bytes: &[u8], instance: u16) -> io::Result<(State, u
             sealed: reader.bool()?,
             ids: reader.ids()?,
         };
-        state.sealed_places.insert(place, saved);
+        if !saved.ids.is_empty() {
+            state.sealed_places.insert(place, saved);
+        }
     }
     let count = reader.count(12)?;
     for _ in 0..count {
@@ -566,7 +614,20 @@ pub(super) fn read_snapshot(bytes: &[u8], instance: u16) -> io::Result<(State, u
         let sights = (0..count)
             .map(|_| reader.sight())
             .collect::<io::Result<Vec<_>>>()?;
-        state.pending_collisions.insert(id, sights);
+        for sight in sights {
+            state.add_pending(id, sight);
+        }
+    }
+    // Version 1 snapshots written before foreign tombstones had no extension.
+    if !reader.0.is_empty() {
+        for id in reader.ids()? {
+            state
+                .terminal
+                .insert(id, crate::ledger::TerminalState::Retired);
+        }
+        for _ in 0..reader.count(9)? {
+            state.departed.insert(reader.u64()?, reader.place()?);
+        }
     }
     reader.done()?;
     Ok((state, generation))

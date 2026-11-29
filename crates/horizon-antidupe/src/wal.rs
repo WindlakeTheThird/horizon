@@ -10,12 +10,16 @@ use std::{
     io::{self, BufReader, BufWriter, Read, Write},
     ops::Range,
     path::{Path, PathBuf},
-    sync::mpsc::{self, Receiver, SyncSender},
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, Receiver, SyncSender},
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const VERSION: u8 = 1;
+const BATCH_VERSION: u8 = 2;
 const MAX_SEQ: u64 = StackId::from_raw(u64::MAX).seq();
 const ID_BLOCK: u64 = 4096;
 const MAX_FRAME: usize = 64 * 1024 * 1024;
@@ -66,6 +70,10 @@ pub(crate) enum RecordKind {
     },
     ClearPending {
         id: u64,
+    },
+    ClearCandidate {
+        id: u64,
+        place: PlaceKey,
     },
 }
 
@@ -241,7 +249,7 @@ fn replay(file: &mut File, state: &mut State, generation: u64) -> io::Result<Rep
         }
         let mut header = [0; 5];
         reader.read_exact(&mut header)?;
-        if header[0] != VERSION {
+        if header[0] != VERSION && (valid == 0 || header[0] != BATCH_VERSION) {
             return Err(invalid(format!(
                 "unsupported anti-dupe WAL version {}",
                 header[0]
@@ -272,6 +280,12 @@ fn replay(file: &mut File, state: &mut State, generation: u64) -> io::Result<Rep
             if old != generation {
                 return Err(invalid("anti-dupe WAL is newer than its snapshot"));
             }
+        } else if header[0] == BATCH_VERSION {
+            // Decode the complete batch before applying any of its records.
+            let (tick, records) = codec::read_batch(body)?;
+            for record in records {
+                state.apply(tick, &record);
+            }
         } else {
             let (tick, record) = codec::read_record(body)?;
             state.apply(tick, &record);
@@ -282,11 +296,15 @@ fn replay(file: &mut File, state: &mut State, generation: u64) -> io::Result<Rep
 }
 
 fn write_frame(file: &mut impl Write, payload: &[u8]) -> io::Result<()> {
+    write_versioned_frame(file, VERSION, payload)
+}
+
+fn write_versioned_frame(file: &mut impl Write, version: u8, payload: &[u8]) -> io::Result<()> {
     if payload.len() > MAX_FRAME {
         return Err(invalid("anti-dupe WAL record is too large"));
     }
     let mut frame = Vec::with_capacity(9 + payload.len());
-    frame.push(VERSION);
+    frame.push(version);
     frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     frame.extend_from_slice(payload);
     append_crc(&mut frame);
@@ -352,20 +370,53 @@ enum Work {
     },
 }
 
+#[derive(Default)]
+struct WriterHealth {
+    degraded: bool,
+    failures: Vec<String>,
+}
+
+impl WriterHealth {
+    fn fail(&mut self, path: &Path, action: &str, err: &io::Error) {
+        if !self.degraded {
+            self.degraded = true;
+            let detail = format!(
+                "anti-dupe storage at {} degraded during {action}: {err}",
+                path.display()
+            );
+            log::error!("{detail}");
+            self.failures.push(detail);
+        }
+    }
+}
+
 pub(crate) struct Writer {
     tx: Option<SyncSender<Work>>,
     join: Option<JoinHandle<()>>,
+    health: Arc<Mutex<WriterHealth>>,
 }
 
 impl Writer {
     fn start(dir: PathBuf, file: File, generation: u64, period: Duration) -> io::Result<Self> {
         let (tx, rx) = mpsc::sync_channel(256);
+        let health = Arc::new(Mutex::new(WriterHealth::default()));
+        let worker_health = health.clone();
         let join = thread::Builder::new()
             .name("horizon-antidupe-wal".into())
-            .spawn(move || run_writer(dir, BufWriter::new(file), generation, period, rx))?;
+            .spawn(move || {
+                run_writer(
+                    dir,
+                    BufWriter::new(file),
+                    generation,
+                    period,
+                    rx,
+                    worker_health,
+                )
+            })?;
         Ok(Self {
             tx: Some(tx),
             join: Some(join),
+            health,
         })
     }
 
@@ -395,6 +446,10 @@ impl Writer {
             self.join();
         }
         result
+    }
+
+    pub(crate) fn take_failures(&self) -> Vec<String> {
+        std::mem::take(&mut self.health.lock().unwrap().failures)
     }
 
     fn send(&self, work: Work) -> io::Result<()> {
@@ -432,16 +487,18 @@ fn run_writer(
     mut generation: u64,
     period: Duration,
     rx: Receiver<Work>,
+    health: Arc<Mutex<WriterHealth>>,
 ) {
     let mut synced_at = Instant::now();
     let mut dirty = false;
-    let mut failure: Option<String> = None;
+    let mut degraded = false;
+    let report = |action, err: &io::Error| health.lock().unwrap().fail(&dir, action, err);
     loop {
         if synced_at.elapsed() >= period {
-            if dirty && failure.is_none() {
+            if dirty && !degraded {
                 if let Err(err) = sync_wal(&mut wal) {
-                    log::error!("sync anti-dupe WAL: {err}");
-                    failure = Some(err.to_string());
+                    report("WAL sync", &err);
+                    degraded = true;
                 }
                 dirty = false;
             }
@@ -452,15 +509,15 @@ fn run_writer(
                 tick,
                 wall_ms,
                 records,
-            }) if failure.is_none() => {
-                let result = records.iter().try_for_each(|record| {
-                    write_frame(&mut wal, &codec::record(tick, wall_ms, record)?)
-                });
+            }) if !degraded => {
+                let result = codec::batch(tick, wall_ms, &records)
+                    .and_then(|payload| write_versioned_frame(&mut wal, BATCH_VERSION, &payload));
                 if let Err(err) = result {
-                    log::error!("append anti-dupe WAL: {err}");
-                    failure = Some(err.to_string());
+                    report("WAL append", &err);
+                    degraded = true;
+                } else {
+                    dirty = true;
                 }
-                dirty = true;
             }
             Ok(Work::Append { .. }) | Err(mpsc::RecvTimeoutError::Timeout) => {}
             Ok(Work::Checkpoint {
@@ -468,39 +525,53 @@ fn run_writer(
                 shutdown,
                 ack,
             }) => {
-                let result = if let Some(error) = &failure {
-                    Err(io::Error::other(error.clone()))
-                } else {
-                    commit_snapshot(&dir, &mut wal, &mut generation, &data)
-                };
-                if let Err(err) = &result {
-                    failure = Some(err.to_string());
-                } else {
-                    dirty = false;
-                    synced_at = Instant::now();
+                if dirty
+                    && !degraded
+                    && let Err(err) = sync_wal(&mut wal)
+                {
+                    report("WAL sync", &err);
+                    degraded = true;
                 }
-                let _ = ack.send(result);
+                let result = commit_snapshot(&dir, &mut generation, &data);
+                match result {
+                    Ok(file) => {
+                        // Discard the old buffer verbatim, including after a failed write.
+                        let _ = std::mem::replace(&mut wal, BufWriter::new(file)).into_parts();
+                        if degraded {
+                            log::info!("anti-dupe storage at {} recovered", dir.display());
+                        }
+                        degraded = false;
+                        health.lock().unwrap().degraded = false;
+                        dirty = false;
+                        synced_at = Instant::now();
+                        let _ = ack.send(Ok(()));
+                    }
+                    Err(err) => {
+                        report("checkpoint", &err);
+                        degraded = true;
+                        let _ = ack.send(Err(err));
+                    }
+                }
                 if shutdown {
+                    let _ = wal.into_parts();
                     return;
                 }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                if dirty && let Err(err) = sync_wal(&mut wal) {
-                    log::error!("sync final anti-dupe WAL: {err}");
+                if dirty
+                    && !degraded
+                    && let Err(err) = sync_wal(&mut wal)
+                {
+                    report("final WAL sync", &err);
                 }
+                let _ = wal.into_parts();
                 return;
             }
         }
     }
 }
 
-fn commit_snapshot(
-    dir: &Path,
-    wal: &mut BufWriter<File>,
-    generation: &mut u64,
-    data: &[u8],
-) -> io::Result<()> {
-    sync_wal(wal)?;
+fn commit_snapshot(dir: &Path, generation: &mut u64, data: &[u8]) -> io::Result<File> {
     let next = generation
         .checked_add(1)
         .ok_or_else(|| invalid("snapshot generation exhausted"))?;
@@ -510,7 +581,55 @@ fn commit_snapshot(
     bytes.extend_from_slice(data);
     append_crc(&mut bytes);
     atomic_write(dir, SNAPSHOT_FILE, &bytes)?;
-    reset_wal(wal.get_mut(), next)?;
+    // The snapshot is authoritative once renamed. Retrying after a failed WAL
+    // replacement must advance past that snapshot's generation as well.
     *generation = next;
-    Ok(())
+    let mut marker = Vec::new();
+    write_frame(&mut marker, &codec::marker(next))?;
+    atomic_write(dir, WAL_FILE, &marker)?;
+    OpenOptions::new().append(true).open(dir.join(WAL_FILE))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_appends_are_reported_and_reopened_wal_accepts_new_batches() {
+        let root =
+            std::env::temp_dir().join(format!("horizon-antidupe-writer-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let result = std::panic::catch_unwind(|| {
+            let period = Duration::from_secs(60);
+            let (mut state, mut allocator, writer, _) = open(&root, 0, period).unwrap();
+            let generation = 0;
+            drop(writer);
+            // A read-only file descriptor deterministically fails actual WAL writes.
+            let readonly = File::open(root.join(WAL_FILE)).unwrap();
+            let mut writer = Writer::start(root.clone(), readonly, generation, period).unwrap();
+            let id = allocator.reserve(2).unwrap().start;
+            writer.append(1, vec![RecordKind::Retire { id }]).unwrap();
+            state.apply(1, &RecordKind::Retire { id });
+            writer.checkpoint(&state, false).unwrap();
+            assert_eq!(writer.take_failures().len(), 1);
+            assert!(writer.take_failures().is_empty());
+            writer
+                .append(2, vec![RecordKind::Retire { id: id + 1 }])
+                .unwrap();
+            drop(writer);
+            drop(allocator);
+            let (recovered, _, _, _) = open(&root, 0, period).unwrap();
+            assert_eq!(recovered.high_water_seq, id + 1);
+            assert!(recovered.terminal.contains_key(&(id + 1)));
+        });
+        for name in [WAL_FILE, SNAPSHOT_FILE, STATE_FILE, "ledger.lock"] {
+            if let Err(err) = fs::remove_file(root.join(name)) {
+                assert_eq!(err.kind(), io::ErrorKind::NotFound);
+            }
+        }
+        fs::remove_dir(&root).unwrap();
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
 }

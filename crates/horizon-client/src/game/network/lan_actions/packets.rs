@@ -749,13 +749,6 @@ impl Game<'_> {
                 if self.lan_container_click_vetoed(conn, &p) {
                     return;
                 }
-                let observation =
-                    self.provenance_player_before(conn, None)
-                        .map(|mut observation| {
-                            self.provenance_open_menu_before(&mut observation, p.container);
-                            observation
-                        });
-                // AbstractContainerMenu.quickMoveStack of a mod container: the mods first.
                 if self.lan_mod_quick_move(conn, &p)
                     || self.lan_merchant_click(conn, &p)
                     || self.lan_inventory_click(conn, &p)
@@ -765,16 +758,6 @@ impl Game<'_> {
                     || self.lan_lectern_click(conn, &p)
                     || self.lan_mount_click(conn, &p)
                 {
-                    if let Some(observation) = observation {
-                        self.provenance_player_after(
-                            observation,
-                            Cause::Click {
-                                menu: p.container,
-                                mode: p.input as u8,
-                            },
-                            None,
-                        );
-                    }
                     return;
                 }
                 let Some(host) = self.lan.as_mut() else {

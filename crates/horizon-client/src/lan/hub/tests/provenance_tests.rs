@@ -193,7 +193,7 @@ impl Fixture {
         let max = |stack: &ItemStack| self.rules.max_stack_of(stack);
         let (players, observer) = self.hub.provenance_parts();
         let observer = observer.unwrap();
-        let mut view = observer.hygiene_and_collect(&max);
+        let mut view = observer.census_view(&max);
         for (slot, stack) in self
             .world
             .block_entities
@@ -215,7 +215,7 @@ impl Fixture {
         let held = view.finish();
         observer.census(tick, pass, place, &held);
         players.update_all(|guest| {
-            let mut view = observer.hygiene_and_collect(&max);
+            let mut view = observer.census_view(&max);
             view.player(guest, true, false);
             let held = view.finish();
             observer.census(tick, pass, Place::Player(guest.uuid), &held);
@@ -387,6 +387,7 @@ fn provenance_survival_storage_and_drops_round_trip_without_alerts() {
         Cause::Command,
         Some(Actor::Command { by: None }),
         &before,
+        false,
         |_| {},
     );
     assert!(
@@ -419,7 +420,7 @@ fn provenance_survival_storage_and_drops_round_trip_without_alerts() {
         guest.inventory[2] = Some(picked);
     });
     f.hub
-        .provenance_player_after(0, &max, Cause::Pickup, None, &before, |_| {});
+        .provenance_player_after(0, &max, Cause::Pickup, None, &before, false, |_| {});
     assert!(
         f.hub.guests[0].inventory[2]
             .as_ref()
@@ -548,4 +549,129 @@ fn provenance_click_soak() {
         samples.len() as f64 / elapsed,
         clean.len(),
     );
+}
+
+#[test]
+fn provenance_persisted_duplicate_stackable_ids_are_observed_before_rekeying() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut f = Fixture::new(Some(ledger(dir.path())), 1);
+    let id = StackId::from_raw(f.hub.provenance().unwrap().reserve(1).start);
+    let mut diamonds = ItemStack::new("minecraft:diamond", 16);
+    diamonds.stack_id = id;
+    let chest = BlockEntity::Chest(vec![Some(diamonds.clone()), Some(diamonds)]);
+    let encoded = maybe_disk_codec(true, || {
+        crate::save::block_entity_encode::encode(CHEST, &chest, "minecraft:chest")
+    });
+    let (_, decoded) =
+        maybe_disk_codec(true, || crate::save::decode_block_entity(&encoded)).unwrap();
+    f.world.block_entities.insert(CHEST, decoded);
+    f.census(Pass::Load);
+    let alerts = f.alerts();
+    assert!(
+        alerts.iter().any(|alert| {
+            matches!(alert.kind, AlertKind::LocationCollision) && alert.id.same_id(id)
+        }),
+        "{alerts:?}"
+    );
+    assert!(
+        f.world
+            .block_entities
+            .get(&CHEST)
+            .unwrap()
+            .slots()
+            .iter()
+            .flatten()
+            .all(|stack| stack.stack_id.same_id(id))
+    );
+}
+
+#[test]
+fn provenance_inventory_window_closes_conservation_and_skips_unchanged_clicks() {
+    use horizon_core::provenance::Cause;
+    let dir = tempfile::tempdir().unwrap();
+    let mut f = Fixture::new(Some(ledger(dir.path())), 1);
+    f.census(Pass::Load);
+    let max = |stack: &ItemStack| f.rules.max_stack_of(stack);
+    let cause = Cause::Click {
+        menu: 0,
+        mode: input::SWAP as u8,
+    };
+    let before = f.hub.provenance_player_before(0, &max).unwrap();
+    f.hub.guests.update(0, |guest| guest.inventory.swap(0, 2));
+    f.hub
+        .provenance_player_after(0, &max, cause, None, &before, true, |_| {});
+    assert!(f.alerts().is_empty());
+
+    let before = f.hub.provenance_player_before(0, &max).unwrap();
+    f.hub
+        .guests
+        .update(0, |guest| guest.inventory[0].as_mut().unwrap().count += 2);
+    f.hub
+        .provenance_player_after(0, &max, cause, None, &before, true, |_| {});
+    assert!(
+        f.alerts()
+            .iter()
+            .any(|a| matches!(a.kind, AlertKind::CountInflation))
+    );
+    let before = f.hub.provenance_player_before(0, &max).unwrap();
+    f.hub.ticks += 1;
+    f.hub
+        .provenance_player_after(0, &max, cause, None, &before, true, |_| {});
+    assert!(f.alerts().is_empty());
+
+    let packet = play::ContainerClick {
+        container: f.windows[0],
+        state: 0,
+        slot: -999,
+        button: 0,
+        input: input::QUICK_CRAFT,
+        changed: Vec::new(),
+        carried: None,
+    };
+    let mut prepared = f.hub.prepare_click(1, &packet, &f.world).unwrap();
+    let (_, observed) =
+        f.hub
+            .run_click_observed(&mut prepared, &packet, &f.rules, &f.world, |_| None);
+    assert!(observed.is_none());
+}
+
+#[test]
+fn provenance_autosaved_death_drop_and_second_player_pickup_are_one_clean_identity() {
+    use horizon_core::provenance::Cause;
+    let dir = tempfile::tempdir().unwrap();
+    let mut f = Fixture::new(Some(ledger(dir.path())), 2);
+    f.census(Pass::Load);
+    f.census(Pass::Save);
+    f.hub.provenance().unwrap().flush(Flush::Save);
+    let max = |stack: &ItemStack| f.rules.max_stack_of(stack);
+    let death_before = f.hub.provenance_player_before(0, &max).unwrap();
+    let mut sword = f
+        .hub
+        .guests
+        .update(0, |guest| guest.inventory[1].take())
+        .unwrap();
+    let id = sword.stack_id;
+    let at = Location::Entity { uuid: 993, slot: 0 };
+    f.hub
+        .provenance_player_after(0, &max, Cause::Drop, None, &death_before, false, |view| {
+            view.stack(at, &mut sword);
+        });
+    let mut pickup_before = f.hub.provenance_player_before(1, &max).unwrap();
+    let mut entity = f.hub.provenance_host().unwrap().snapshot(&max);
+    entity.stack(at, &mut sword);
+    pickup_before.extend(entity.finish());
+    f.hub.guests.update(1, |guest| {
+        guest.inventory[1] = Some(sword);
+    });
+    f.hub
+        .provenance_player_after(1, &max, Cause::Pickup, None, &pickup_before, false, |_| {});
+    assert!(
+        f.hub.guests[1].inventory[1]
+            .as_ref()
+            .unwrap()
+            .stack_id
+            .same_id(id)
+    );
+    let alerts = f.alerts();
+    assert!(alerts.is_empty(), "{alerts:?}");
 }

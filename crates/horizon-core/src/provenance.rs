@@ -6,6 +6,8 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
+pub const STACK_ID_NBT_KEY: &str = "horizon:stack_id";
+
 /// An instance number and sequence attached to a stack. Stack value equality
 /// and hashing ignore this metadata. Use `same_id` or `raw` for identity keys.
 #[derive(Clone, Copy, Default)]
@@ -103,6 +105,41 @@ pub enum Location {
     Block { dim: u32, pos: [i32; 3], slot: u16 },
     Entity { uuid: u128, slot: u16 },
     Nested { within: StackId, index: u16 },
+}
+
+impl Location {
+    pub fn same_slot(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::PlayerSlot { player: a, slot: x }, Self::PlayerSlot { player: b, slot: y })
+            | (Self::EnderChest { player: a, slot: x }, Self::EnderChest { player: b, slot: y })
+            | (Self::Entity { uuid: a, slot: x }, Self::Entity { uuid: b, slot: y }) => {
+                (a, x) == (b, y)
+            }
+            (
+                Self::Block {
+                    dim: a,
+                    pos: p,
+                    slot: x,
+                },
+                Self::Block {
+                    dim: b,
+                    pos: q,
+                    slot: y,
+                },
+            ) => (a, p, x) == (b, q, y),
+            (
+                Self::Nested {
+                    within: a,
+                    index: x,
+                },
+                Self::Nested {
+                    within: b,
+                    index: y,
+                },
+            ) => a.same_id(b) && x == y,
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -219,6 +256,7 @@ pub enum AlertKind {
     Resurrection,
     LocationCollision,
     CountInflation,
+    StorageDegraded,
 }
 
 #[derive(Clone, Debug)]

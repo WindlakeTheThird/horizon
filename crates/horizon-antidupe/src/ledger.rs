@@ -88,7 +88,7 @@ pub(crate) struct ActiveEntry {
 }
 
 #[derive(Clone, Copy)]
-enum TerminalState {
+pub(crate) enum TerminalState {
     Retired,
     Consumed,
 }
@@ -110,9 +110,11 @@ pub(crate) struct State {
     pub(crate) high_water_seq: u64,
     pub(crate) active: HashMap<u64, ActiveEntry>,
     homes: HashMap<PlaceKey, HashSet<u64>>,
-    terminal: HashMap<u64, TerminalState>,
+    pub(crate) terminal: HashMap<u64, TerminalState>,
+    pub(crate) departed: HashMap<u64, PlaceKey>,
     pub(crate) sealed_places: HashMap<PlaceKey, SealedState>,
     pub(crate) pending_collisions: HashMap<u64, Vec<PendingCollision>>,
+    candidates: HashMap<PlaceKey, HashSet<u64>>,
 }
 
 impl State {
@@ -123,8 +125,10 @@ impl State {
             active: HashMap::new(),
             homes: HashMap::new(),
             terminal: HashMap::new(),
+            departed: HashMap::new(),
             sealed_places: HashMap::new(),
             pending_collisions: HashMap::new(),
+            candidates: HashMap::new(),
         }
     }
 
@@ -138,10 +142,20 @@ impl State {
     pub(crate) fn set_active(&mut self, id: u64, entry: ActiveEntry) {
         self.observe_id(id);
         let place = entry.place.clone();
-        match self.active.insert(id, entry) {
-            Some(old) if old.place == place => return,
-            Some(old) => self.remove_home(id, &old.place),
-            None => {}
+        let home = entry.home;
+        if let Some(old) = self.active.insert(id, entry) {
+            if old.home != home || old.place != place {
+                self.clear_pending(id);
+            }
+            if old.place == place {
+                return;
+            }
+            // A move between distinct holders proves this former home is stale
+            // unless a later durable save places the ID there again.
+            if !old.place.provisional() {
+                self.departed.insert(id, old.place.clone());
+            }
+            self.remove_home(id, &old.place);
         }
         self.homes.entry(place).or_default().insert(id);
     }
@@ -163,7 +177,8 @@ impl State {
         }
         self.observe_id(id);
         self.terminal.insert(id, terminal);
-        self.pending_collisions.remove(&id);
+        self.departed.remove(&id);
+        self.clear_pending(id);
     }
 
     pub(crate) fn apply(&mut self, tick: u64, record: &RecordKind) {
@@ -187,27 +202,67 @@ impl State {
             }
             RecordKind::Seal { place, ids } => {
                 self.mark_missing(tick, place, ids);
-                self.sealed_places.insert(
-                    place.clone(),
-                    SealedState {
-                        ids: ids.clone(),
-                        sealed: true,
-                    },
-                );
-            }
-            RecordKind::Pending { id, sight } => {
-                let pending = self.pending_collisions.entry(*id).or_default();
-                if let Some(old) = pending
-                    .iter_mut()
-                    .find(|old| old.candidate.home == sight.candidate.home)
-                {
-                    *old = sight.clone();
+                if ids.is_empty() {
+                    self.sealed_places.remove(place);
                 } else {
-                    pending.push(sight.clone());
+                    self.sealed_places.insert(
+                        place.clone(),
+                        SealedState {
+                            ids: ids.clone(),
+                            sealed: false,
+                        },
+                    );
                 }
             }
-            RecordKind::ClearPending { id } => {
-                self.pending_collisions.remove(id);
+            RecordKind::Pending { id, sight } => self.add_pending(*id, sight.clone()),
+            RecordKind::ClearPending { id } => self.clear_pending(*id),
+            RecordKind::ClearCandidate { id, place } => {
+                if let std::collections::hash_map::Entry::Occupied(mut entry) =
+                    self.pending_collisions.entry(*id)
+                {
+                    entry
+                        .get_mut()
+                        .retain(|sight| &sight.candidate.place != place);
+                    if entry.get().is_empty() {
+                        entry.remove();
+                    }
+                }
+                self.remove_candidate(*id, place);
+            }
+        }
+    }
+
+    pub(crate) fn add_pending(&mut self, id: u64, sight: PendingCollision) {
+        self.candidates
+            .entry(sight.candidate.place.clone())
+            .or_default()
+            .insert(id);
+        let pending = self.pending_collisions.entry(id).or_default();
+        if let Some(old) = pending.iter_mut().find(|old| {
+            old.candidate.home == sight.candidate.home
+                && old.candidate.place == sight.candidate.place
+        }) {
+            *old = sight;
+        } else {
+            pending.push(sight);
+        }
+    }
+
+    fn clear_pending(&mut self, id: u64) {
+        if let Some(sights) = self.pending_collisions.remove(&id) {
+            for sight in sights {
+                self.remove_candidate(id, &sight.candidate.place);
+            }
+        }
+    }
+
+    fn remove_candidate(&mut self, id: u64, place: &PlaceKey) {
+        if let std::collections::hash_map::Entry::Occupied(mut entry) =
+            self.candidates.entry(place.clone())
+        {
+            entry.get_mut().remove(&id);
+            if entry.get().is_empty() {
+                entry.remove();
             }
         }
     }
@@ -308,6 +363,7 @@ impl Inner {
             AlertKind::Resurrection => 0,
             AlertKind::LocationCollision => 1,
             AlertKind::CountInflation => 2,
+            AlertKind::StorageDegraded => 3,
             _ => return,
         };
         if !self
@@ -365,7 +421,7 @@ impl Inner {
                             | Actor::Player { creative: true, .. }
                     )
                 );
-                let survival_copy = stack.max == 1 && !allowed;
+                let survival_copy = !allowed && (actor.is_none() || stack.max == 1);
                 if survival_copy {
                     self.alert(
                         tick,
@@ -373,7 +429,7 @@ impl Inner {
                         parent.raw(),
                         stack.item.clone(),
                         actor,
-                        format!("unstackable copy at {loc:?}"),
+                        format!("unexplained copy at {loc:?}"),
                     );
                 }
                 // The caller attaches the reserved child ID. A copy still carrying its parent's
@@ -462,16 +518,21 @@ impl Inner {
         let actor = context.actor;
         let stale = context.loading
             && matches!(stack.origin, Origin::Kept)
-            && self
-                .state
-                .active
-                .get(&id)
-                .is_none_or(|entry| entry.place != place || entry.missing_since_tick.is_some())
-            && self
-                .state
-                .sealed_places
-                .get(&place)
-                .is_some_and(|saved| !saved.ids.contains(&id));
+            && self.state.active.get(&id).is_none_or(|entry| {
+                let restored_player_vehicle = entry.home == loc
+                    && matches!(
+                        entry.home,
+                        LocationKey::Entity(..) | LocationKey::Nested(..)
+                    )
+                    && matches!(entry.place, PlaceKey::Player(_))
+                    && matches!(place, PlaceKey::EntityChunk(..));
+                !restored_player_vehicle
+                    && (entry.place != place || entry.missing_since_tick.is_some())
+            })
+            && self.state.sealed_places.get(&place).map_or_else(
+                || self.state.departed.get(&id) == Some(&place),
+                |saved| !saved.ids.contains(&id),
+            );
         if self.state.terminal.contains_key(&id) || stale {
             let detail = if stale {
                 format!("{loc:?} reloaded in {place:?} after a save without this ID")
@@ -605,6 +666,23 @@ impl Inner {
         ids: &HashSet<u64>,
         records: &mut Vec<RecordKind>,
     ) {
+        let obsolete: Vec<_> = self
+            .state
+            .candidates
+            .get(place)
+            .into_iter()
+            .flat_map(|candidates| candidates.difference(ids).copied())
+            .collect();
+        for id in obsolete {
+            self.record(
+                tick,
+                records,
+                RecordKind::ClearCandidate {
+                    id,
+                    place: place.clone(),
+                },
+            );
+        }
         let Some(home) = self.state.homes.get(place) else {
             return;
         };
@@ -654,7 +732,10 @@ impl Inner {
         }
         match self.writer.checkpoint(&self.state, shutdown) {
             Ok(()) => {
-                self.state.terminal.clear();
+                let instance = self.state.instance;
+                self.state
+                    .terminal
+                    .retain(|id, _| StackId::from_raw(*id).instance() != instance);
                 if shutdown && let Err(err) = self.allocator.clean_shutdown() {
                     log::error!("mark anti-dupe shutdown clean: {err}");
                 }
@@ -805,6 +886,30 @@ impl Sink for Ledger {
             previous_high_water: inner.state.high_water_seq,
         };
         let mut records = Vec::new();
+        for before in t.before {
+            let id = before.id.raw();
+            let Some(sights) = inner.state.pending_collisions.get(&id) else {
+                continue;
+            };
+            let Some(home) = LocationKey::from_location(before.at) else {
+                continue;
+            };
+            let obsolete = if view.get(&id).is_some_and(|(_, after)| *after == home) {
+                None
+            } else {
+                sights
+                    .iter()
+                    .find(|sight| sight.candidate.home == home)
+                    .map(|sight| sight.candidate.place.clone())
+            };
+            if let Some(place) = obsolete {
+                inner.record(
+                    t.tick,
+                    &mut records,
+                    RecordKind::ClearCandidate { id, place },
+                );
+            }
+        }
         for (&id, &(stack, loc)) in &view {
             let place = transaction_place(&inner.state, &view, id, loc);
             inner.sight(&context, stack, loc, place, &mut records);
@@ -885,7 +990,10 @@ impl Sink for Ledger {
                 .any(|id| inner.state.active[id].missing_since_tick.is_none())
         });
         match c.pass {
-            Pass::Save if missing || current.is_none_or(|old| !old.sealed || old.ids != ids) => {
+            Pass::Save
+                if missing
+                    || current.map_or(!ids.is_empty(), |old| old.sealed || old.ids != ids) =>
+            {
                 inner.record(c.tick, &mut records, RecordKind::Seal { place, ids });
             }
             Pass::Load | Pass::Unload => {
@@ -908,7 +1016,19 @@ impl Sink for Ledger {
     }
 
     fn alerts(&self, out: &mut Vec<Alert>) {
-        out.append(&mut self.inner.lock().unwrap().alerts);
+        let mut inner = self.inner.lock().unwrap();
+        out.append(&mut inner.alerts);
+        for detail in inner.writer.take_failures() {
+            out.push(Alert {
+                kind: AlertKind::StorageDegraded,
+                tick: inner.alert_tick,
+                id: StackId::NONE,
+                item: Arc::from(""),
+                actor: None,
+                detail,
+                post_crash: inner.post_crash,
+            });
+        }
     }
 
     fn alert_level(&self) -> u8 {

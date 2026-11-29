@@ -1899,7 +1899,7 @@ impl Game<'_> {
         Some(
             keys.iter()
                 .map(|&(cx, cz)| {
-                    let mut view = host.hygiene_and_collect(&max);
+                    let mut view = host.census_view(&max);
                     for (at, stack) in holders.remove(&(cx, cz)).into_iter().flatten() {
                         view.stack(at, stack);
                     }

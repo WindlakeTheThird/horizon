@@ -57,6 +57,13 @@ impl ProvenanceHost {
         View::new(self.policy, Some(self), max_stack)
     }
 
+    /// Adopt legacy stacks while preserving every persisted ID for the ledger.
+    pub fn census_view<'a>(&'a mut self, max_stack: &'a dyn Fn(&ItemStack) -> u32) -> View<'a> {
+        let mut view = View::new(self.policy, Some(self), max_stack);
+        view.rekey_duplicates = false;
+        view
+    }
+
     pub fn transaction(&self, transaction: &Transaction<'_>) {
         let _ = self.sink.transaction(transaction);
     }
@@ -88,6 +95,10 @@ impl Hub {
 
     pub fn provenance_on(&self) -> bool {
         self.provenance.is_some()
+    }
+
+    pub fn provenance_host(&self) -> Option<&ProvenanceHost> {
+        self.provenance.as_deref()
     }
 
     pub fn provenance_host_mut(&mut self) -> Option<&mut ProvenanceHost> {
@@ -157,6 +168,7 @@ impl Hub {
         Some(view.finish())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn provenance_player_after(
         &mut self,
         index: usize,
@@ -164,11 +176,21 @@ impl Hub {
         cause: Cause,
         by: Option<Actor>,
         before: &[Held],
-        visit: impl FnOnce(&mut View<'_>),
+        closed: bool,
+        mut visit: impl FnMut(&mut View<'_>),
     ) {
         let Some(host) = self.provenance.as_mut() else {
             return;
         };
+        if matches!(cause, Cause::Click { .. }) {
+            let mut candidate = host.snapshot(max_stack);
+            self.guests
+                .update(index, |guest| candidate.player(guest, true, true));
+            visit(&mut candidate);
+            if same_view(before, &candidate.finish()) {
+                return;
+            }
+        }
         let mut view = host.hygiene_and_collect(max_stack);
         let actor = self.guests.update(index, |guest| {
             view.player(guest, true, true);
@@ -180,12 +202,23 @@ impl Hub {
             tick: self.ticks,
             actor: by.unwrap_or(actor),
             cause,
-            closed: false,
+            closed,
             before,
             after: &after,
             destroyed: &[],
         });
     }
+}
+
+pub fn same_view(before: &[Held], after: &[Held]) -> bool {
+    before.len() == after.len()
+        && before.iter().zip(after).all(|(a, b)| {
+            a.at.same_slot(b.at)
+                && a.id.same_id(b.id)
+                && a.count == b.count
+                && a.item == b.item
+                && a.max == b.max
+        })
 }
 
 pub fn player_actor(guest: &Guest) -> Actor {
@@ -212,6 +245,7 @@ pub struct View<'a> {
     max_stack: &'a dyn Fn(&ItemStack) -> u32,
     seen: FxHashSet<u64>,
     changed: bool,
+    rekey_duplicates: bool,
     held: Vec<Held>,
 }
 
@@ -227,6 +261,7 @@ impl<'a> View<'a> {
             max_stack,
             seen: FxHashSet::default(),
             changed: false,
+            rekey_duplicates: true,
             held: Vec::new(),
         }
     }
@@ -256,7 +291,9 @@ impl<'a> View<'a> {
         let mut origin = Origin::Kept;
         if track && let Some(pool) = self.pool.as_deref_mut() {
             let previous = stack.stack_id;
-            if !previous.is_tracked() || !self.seen.insert(previous.raw()) {
+            if !previous.is_tracked()
+                || (self.rekey_duplicates && !self.seen.insert(previous.raw()))
+            {
                 let id = pool.mint();
                 if id.is_tracked() {
                     stack.stack_id = id;
@@ -308,6 +345,68 @@ impl<'a> View<'a> {
     pub fn slot(&mut self, at: Location, stack: &mut Option<ItemStack>) {
         if let Some(stack) = stack {
             self.stack(at, stack);
+        }
+    }
+
+    pub fn saved_vehicle(&mut self, guest: &mut Guest) {
+        if let Some(root) = guest
+            .saved
+            .as_mut()
+            .and_then(|tag| tag.get_mut("RootVehicle"))
+            .and_then(|tag| tag.get_mut("Entity"))
+        {
+            maybe_disk_codec(true, || self.vehicle_tree(root));
+        }
+    }
+
+    fn vehicle_tree(&mut self, tag: &mut horizon_core::nbt::Tag) {
+        use horizon_core::nbt::Tag;
+        let uuid = crate::entity_nbt::uuid(tag).map(super::playerdata::ints_uuid);
+        let vehicle = crate::save::text(tag.get("id")).is_some_and(|id| {
+            id.ends_with("_boat") || id.ends_with("_raft") || id.ends_with("minecart")
+        });
+        if let Some(uuid) = uuid {
+            if let Some(Tag::List(items)) = tag.get_mut("Items") {
+                for (index, item) in items.iter_mut().enumerate() {
+                    let slot = crate::save::number(item.get("Slot"))
+                        .map_or(index as u16, |n| u16::from(n as u8));
+                    self.saved_entity_stack(uuid, if vehicle { slot } else { 256 + slot }, item);
+                }
+            }
+            if let Some(Tag::List(items)) = tag.get_mut("Inventory") {
+                for (index, item) in items.iter_mut().enumerate() {
+                    self.saved_entity_stack(uuid, 512 + index as u16, item);
+                }
+            }
+            if let Some(equipment) = tag.get_mut("equipment") {
+                for (slot, name) in horizon_items::equipment::SLOT_NAMES.iter().enumerate() {
+                    if let Some(item) = equipment.get_mut(name) {
+                        self.saved_entity_stack(uuid, slot as u16, item);
+                    }
+                }
+            }
+        }
+        if let Some(Tag::List(passengers)) = tag.get_mut("Passengers") {
+            for passenger in passengers {
+                self.vehicle_tree(passenger);
+            }
+        }
+    }
+
+    fn saved_entity_stack(&mut self, uuid: u128, slot: u16, tag: &mut horizon_core::nbt::Tag) {
+        use horizon_core::nbt::Tag;
+        let Some(mut item) = crate::save::item_from_nbt(tag) else {
+            return;
+        };
+        let start = self.held.len();
+        self.stack(Location::Entity { uuid, slot }, &mut item);
+        if self.held[start..]
+            .iter()
+            .any(|held| matches!(held.origin, Origin::Fresh))
+            && let Tag::Compound(fields) = tag
+            && let Tag::Compound(encoded) = crate::save::item_to_nbt(&item)
+        {
+            fields.extend(encoded);
         }
     }
 

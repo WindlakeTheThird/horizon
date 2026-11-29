@@ -7,8 +7,8 @@ thread_local! {
     static DISK_ENTITY_LOAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-fn restore_disk_entities<R>(active: bool, restore: impl FnOnce() -> R) -> R {
-    if !active {
+pub(super) fn restore_disk_entities<R>(active: bool, restore: impl FnOnce() -> R) -> R {
+    if !active && !DISK_ENTITY_LOAD.get() {
         return restore();
     }
     struct Reset<'a>(&'a std::cell::Cell<bool>, bool);
@@ -18,7 +18,7 @@ fn restore_disk_entities<R>(active: bool, restore: impl FnOnce() -> R) -> R {
         }
     }
     DISK_ENTITY_LOAD.with(|cell| {
-        let _reset = Reset(cell, cell.replace(true));
+        let _reset = Reset(cell, cell.replace(active));
         restore()
     })
 }

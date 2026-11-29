@@ -505,6 +505,10 @@ impl Game<'_> {
             // ServerPlayer.die: the drops, the deathCount objectives, the
             // experience (`dropAllDeathLoot`), then a kill credit's `killed_by`,
             // awardKillScore and wither rose, then `deaths` and the two timers.
+            let provenance = drops
+                .is_some()
+                .then(|| self.provenance_player_before(conn, None))
+                .flatten();
             self.as_guest(conn, |game| {
                 if let Some(eyes) = drops {
                     game.drop_inventory(eyes, &dropping);
@@ -514,6 +518,13 @@ impl Game<'_> {
                     game.award_stat("killed_by", kind, 1);
                 }
             });
+            if let Some(provenance) = provenance {
+                self.provenance_player_after(
+                    provenance,
+                    horizon_core::provenance::Cause::Drop,
+                    None,
+                );
+            }
             // ServerPlayer.die: a spectator never reaches dropAllDeathLoot. The
             // experience the catalyst took does not drop (`Player.skipDropExperience`),
             // and `dropAllDeathLoot` drops it before the rose.

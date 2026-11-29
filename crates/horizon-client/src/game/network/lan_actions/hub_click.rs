@@ -418,4 +418,79 @@ mod provenance_tests {
         sink.alerts(&mut alerts);
         assert!(alerts.is_empty(), "{alerts:?}");
     }
+    fn held_for_chunk(host: &mut ProvenanceHost) -> Vec<Held> {
+        held(
+            host,
+            Location::Entity { uuid: 45, slot: 0 },
+            &mut ItemStack::new("minecraft:diamond_sword", 1),
+        )
+    }
+
+    #[test]
+    fn provenance_logout_vehicle_cargo_round_trips_in_the_player_census() {
+        use horizon_core::{geometry::Vec3, nbt::Tag, provenance::StackId};
+        let dir = tempfile::tempdir().unwrap();
+        let (sink, mut host) = ledger(dir.path());
+        let mut guest = new_guest(1, PLAYER);
+        let mut sword = ItemStack::new("minecraft:diamond_sword", 1);
+        sword.stack_id = StackId::from_raw(sink.reserve(1).start);
+        let boat_uuid = [1, 2, 3, 4];
+        let boat = maybe_disk_codec(true, || {
+            horizon_client::entity_nbt::boat_to_nbt(
+                "minecraft:oak_chest_boat",
+                Vec3::new(0.5, 64.0, 0.5),
+                Vec3::default(),
+                [0.0; 2],
+                (false, 0.0),
+                boat_uuid,
+                None,
+                Some(&[Some(sword.clone())]),
+            )
+        });
+        guest.saved = Some(Tag::compound([(
+            "RootVehicle",
+            Tag::compound([
+                ("Attach", Tag::IntArray(boat_uuid.to_vec())),
+                ("Entity", boat),
+            ]),
+        )]));
+        let mut view = host.census_view(&maximum);
+        view.player(&mut guest, true, false);
+        view.saved_vehicle(&mut guest);
+        let held = view.finish();
+        assert_eq!(held.len(), 1);
+        assert!(held[0].id.same_id(sword.stack_id));
+        assert!(playerdata::save_disk(&guest, dir.path(), true));
+        host.census(1, Pass::Save, PLAYER_FILE, &held);
+        host.census(1, Pass::Unload, PLAYER_FILE, &held);
+        assert!(!format!("{:?}", playerdata::player_tag(&guest)).contains("horizon:stack_id"));
+
+        let mut restored = new_guest(1, PLAYER);
+        assert!(playerdata::load_disk(
+            &mut restored,
+            dir.path(),
+            &Default::default(),
+            true
+        ));
+        let mut view = host.census_view(&maximum);
+        view.saved_vehicle(&mut restored);
+        let cargo = view.finish();
+        assert!(cargo[0].id.same_id(sword.stack_id));
+        host.census(2, Pass::Load, PLAYER_FILE, &cargo);
+        // The vehicle is now reconstructed under the entity chunk, whose
+        // last snapshot predates the player's login.
+        let chunk = Place::EntityChunk {
+            dim: 0,
+            cx: 0,
+            cz: 0,
+        };
+        let unrelated = held_for_chunk(&mut host);
+        host.census(1, Pass::Save, chunk, &unrelated);
+        let mut group = unrelated;
+        group.extend(cargo);
+        host.census(3, Pass::Load, chunk, &group);
+        let mut alerts = Vec::new();
+        sink.alerts(&mut alerts);
+        assert!(alerts.is_empty(), "{alerts:?}");
+    }
 }

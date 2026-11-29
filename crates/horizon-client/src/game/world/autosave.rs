@@ -108,8 +108,9 @@ impl Game<'_> {
                         );
                     }
                     if let Some(provenance) = provenance.as_deref_mut() {
-                        let mut view = provenance.hygiene_and_collect(&max_stack);
+                        let mut view = provenance.census_view(&max_stack);
                         view.player(g, true, false);
+                view.saved_vehicle(g);
                         let held = view.finish();
                         if self.player_autosaves.enqueue_disk(g, &self.world_root, true) {
                             provenance.census(tick, Pass::Save, Place::Player(g.uuid), &held);

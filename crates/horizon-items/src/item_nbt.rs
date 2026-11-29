@@ -5,7 +5,7 @@ use horizon_core::nbt::Tag;
 use horizon_core::provenance::{StackId, in_disk_codec};
 use std::sync::Arc;
 
-pub const STACK_ID_NBT_KEY: &str = "horizon:stack_id";
+pub use horizon_core::provenance::STACK_ID_NBT_KEY;
 
 pub(crate) fn encode_stack_id(entries: &mut Vec<(&'static str, Tag)>, id: StackId, disk: bool) {
     if disk && id.is_tracked() {

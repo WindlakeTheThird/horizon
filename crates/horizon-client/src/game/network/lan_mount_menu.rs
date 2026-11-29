@@ -139,11 +139,17 @@ impl Game<'_> {
             && self.lan_mount_valid(&host.hub.guests[gi], mob)
             && let Some(index) = self.mobs.iter().position(|m| m.id == mob)
         {
+            let mut observation = self.provenance_click_before(conn, p);
+            if let Some(observation) = &mut observation {
+                self.provenance_mount_before(observation, mob);
+                observation.closed = true;
+            }
             let mut menu = self.mount_engine_menu(index, columns);
             self.guest_menu_op(gi, &mut menu, |menu, env| {
                 let _ = menu.click(env, i32::from(p.slot), i32::from(p.button), input(p.input));
             });
             self.lan_mount_store(index, columns, &menu);
+            self.provenance_click_after(observation, p);
         }
         // The client is told what the server has, whatever it predicted.
         let Some(host) = self.lan.as_mut() else {
@@ -262,7 +268,12 @@ mod tests {
         use horizon_core::geometry::Vec3;
         use horizon_protocol::packets::play;
         super::super::native_guest_turn_tests::with_guests(|game| {
-            let kind = game.res.mob_types().get("minecraft:donkey").unwrap().clone();
+            let kind = game
+                .res
+                .mob_types()
+                .get("minecraft:donkey")
+                .unwrap()
+                .clone();
             let mut mob = Mob::new(40, kind, Vec3::new(3.0, 64.0, 6.0), 0.0);
             mob.extra.tame = true;
             mob.extra.chested = true;

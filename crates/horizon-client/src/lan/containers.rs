@@ -936,6 +936,9 @@ impl Hub {
         let Some(observer) = self.provenance.as_ref() else {
             return (self.run_click(prepared, p, rules), None);
         };
+        if p.input == menu::input::QUICK_CRAFT && p.button & 3 != 2 {
+            return (self.run_click(prepared, p, rules), None);
+        }
         let guest = &self.guests[prepared.i];
         let player = guest.uuid;
         let dim = provenance::dimension_id(&guest.dimension);
@@ -991,6 +994,14 @@ impl Hub {
         let before = before.finish();
 
         let mut outcome = self.run_click(prepared, p, rules);
+        if outcome.0.is_empty() && outcome.1.is_empty() {
+            let mut unchanged = self.provenance.as_ref().unwrap().snapshot(&max);
+            self.guests
+                .update(prepared.i, |g| visit(&mut unchanged, g, prepared));
+            if provenance::same_view(&before, &unchanged.finish()) {
+                return (outcome, None);
+            }
+        }
         let observer = self
             .provenance
             .as_mut()

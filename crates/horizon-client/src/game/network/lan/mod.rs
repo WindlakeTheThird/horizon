@@ -1472,8 +1472,9 @@ impl Game<'_> {
             let census = self.lan.as_mut().and_then(|host| {
                 let tick = host.hub.ticks;
                 let provenance = host.hub.provenance_host_mut()?;
-                let mut view = provenance.hygiene_and_collect(&max_stack);
+                let mut view = provenance.census_view(&max_stack);
                 view.player(guest, true, false);
+                view.saved_vehicle(guest);
                 Some((tick, view.finish()))
             });
             let saved = if self
@@ -1547,7 +1548,14 @@ impl Game<'_> {
             return None;
         }
         let found = if self.dim == theirs {
-            self.parent_vehicle_tag(vehicle, others)
+            let active = remove
+                && self
+                    .lan
+                    .as_ref()
+                    .is_some_and(|host| host.hub.provenance_on());
+            horizon_client::lan::provenance::maybe_disk_codec(active, || {
+                self.parent_vehicle_tag(vehicle, others)
+            })
         } else {
             None
         };
@@ -3049,8 +3057,9 @@ impl Game<'_> {
             };
             if let Some(provenance) = provenance {
                 use horizon_core::provenance::{Pass, Place};
-                let mut view = provenance.hygiene_and_collect(&max_stack);
+                let mut view = provenance.census_view(&max_stack);
                 view.player(g, true, false);
+                view.saved_vehicle(g);
                 let held = view.finish();
                 provenance.census(tick, Pass::Load, Place::Player(g.uuid), &held);
             }

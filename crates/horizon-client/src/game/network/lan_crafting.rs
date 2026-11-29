@@ -401,6 +401,8 @@ impl Game<'_> {
             .take()
             .unwrap_or_else(|| Box::new(Menu::new(Kind::Inventory)));
         let grid = host.hub.guests[gi].craft_grid.clone();
+        let mut observation = self.provenance_click_before(conn, p);
+        let mut transformed = false;
         let Some(changed) = self.guest_menu_op(gi, &mut menu, |menu, env| {
             for (k, s) in grid.into_iter().enumerate() {
                 menu.set_slot(env, 1 + k, s);
@@ -409,6 +411,9 @@ impl Game<'_> {
                 .map(|s| menu.slot(s).cloned())
                 .collect();
             let _ = menu.click(env, i32::from(p.slot), i32::from(p.button), input(p.input));
+            transformed = !menu.crafted_counts.is_empty()
+                || !menu.item_crafted.is_empty()
+                || !menu.crafted.is_empty();
             (0..menu.slot_count())
                 .filter(|&s| menu.slot(s) != before[s].as_ref())
                 .collect::<Vec<_>>()
@@ -435,6 +440,10 @@ impl Game<'_> {
         });
         *host.menus.entry(conn).or_default().crafting.inventory = Some(menu);
         host.hub.inventory_clicked(conn, p, &self.world, &changed);
+        if let Some(observation) = &mut observation {
+            observation.closed = !transformed;
+        }
+        self.provenance_click_after(observation, p);
         true
     }
 
@@ -527,6 +536,8 @@ impl Game<'_> {
         // A crafting grid's result is what the guest was shown, the mods' say
         // included, while the grid is as it was then.
         let shown = Self::lan_mod_craft_shown(self.lan.as_ref().unwrap(), gi, &items);
+        let mut observation = self.provenance_click_before(conn, p);
+        let mut transformed = false;
         let Some(mut changed) = self.guest_menu_op(gi, &mut menu, |menu, env| {
             if matches!(kind, Kind::Mod(_)) {
                 menu.load_container(env, &items);
@@ -549,6 +560,10 @@ impl Game<'_> {
                 .map(|s| menu.slot(s).cloned())
                 .collect();
             let _ = menu.click(env, i32::from(p.slot), i32::from(p.button), input(p.input));
+            transformed = matches!(kind, Kind::Mod(_))
+                && (!menu.crafted_counts.is_empty()
+                    || !menu.item_crafted.is_empty()
+                    || !menu.crafted.is_empty());
             (0..menu.slot_count())
                 .filter(|&s| menu.slot(s) != before[s].as_ref())
                 .collect::<Vec<_>>()
@@ -649,6 +664,10 @@ impl Game<'_> {
             *host.menus.entry(conn).or_default().crafting.machine = Some((p.container, menu));
             host.hub.inventory_clicked(conn, p, &self.world, &changed);
         }
+        if let Some(observation) = &mut observation {
+            observation.closed = !transformed;
+        }
+        self.provenance_click_after(observation, p);
         true
     }
 
@@ -1155,11 +1174,20 @@ impl Game<'_> {
                 .portable_station_valid(&host.hub.guests[gi], window)
                 .unwrap_or_else(|| self.lan_table_valid(&host.hub.guests[gi], pos))
         {
+            let mut observation = self.provenance_click_before(conn, p);
+            if let Some(observation) = &mut observation {
+                let mut inputs: [_; 9] = std::array::from_fn(|n| menu.slot(n + 1).cloned());
+                self.provenance_menu_input_before(observation, &mut inputs);
+            }
+            let mut transformed = false;
             let Some(mut changed) = self.guest_menu_op(gi, &mut menu, |menu, env| {
                 let before: Vec<_> = (0..menu.slot_count())
                     .map(|s| menu.slot(s).cloned())
                     .collect();
                 let _ = menu.click(env, i32::from(p.slot), i32::from(p.button), input(p.input));
+                transformed = !menu.crafted_counts.is_empty()
+                    || !menu.item_crafted.is_empty()
+                    || !menu.crafted.is_empty();
                 (0..menu.slot_count())
                     .filter(|&s| menu.slot(s) != before[s].as_ref())
                     .collect::<Vec<_>>()
@@ -1196,6 +1224,14 @@ impl Game<'_> {
                         g.menu_sent[s - 1] = menu.slot(s).cloned();
                     }
                 });
+            }
+            if let Some(mut observation) = observation {
+                observation.closed = !transformed;
+                let mut inputs: [_; 9] = std::array::from_fn(|n| menu.slot(n + 1).cloned());
+                self.provenance_menu_input_after(observation, p, &mut inputs);
+                for (n, stack) in inputs.into_iter().enumerate() {
+                    menu.load_slot(n + 1, stack);
+                }
             }
         }
         let Some(host) = self.lan.as_mut() else {
@@ -1499,12 +1535,16 @@ impl Game<'_> {
             .iter()
             .filter_map(|(c, p)| p.crafting.table.as_ref().map(|t| (*c, t.0, t.3)))
             .filter(|&(c, window, pos)| {
-                host.hub.guests.iter().find(|g| g.conn == c).is_some_and(|g| {
-                    host.hub.here(g)
-                        && !self
-                            .portable_station_valid(g, window)
-                            .unwrap_or_else(|| self.lan_table_valid(g, pos))
-                })
+                host.hub
+                    .guests
+                    .iter()
+                    .find(|g| g.conn == c)
+                    .is_some_and(|g| {
+                        host.hub.here(g)
+                            && !self
+                                .portable_station_valid(g, window)
+                                .unwrap_or_else(|| self.lan_table_valid(g, pos))
+                    })
             })
             .map(|(c, window, _)| (c, window))
             .collect();

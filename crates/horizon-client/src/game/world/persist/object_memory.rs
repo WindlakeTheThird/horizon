@@ -1,6 +1,21 @@
 //! Object-owned passenger memory and typed transfer loading.
 use super::{loaded_pass::decode_disk_entity, *};
 
+fn decode_saved_mob(
+    tag: &Tag,
+    types: &HashMap<String, std::sync::Arc<horizon_client::mobs::MobType>>,
+    id: u32,
+    registry: Option<&horizon_world::registry::BlockRegistry>,
+    random: horizon_core::random::EntityRandom,
+    prototypes: &horizon_client::item_data::ItemPrototypes,
+) -> Option<Mob> {
+    decode_disk_entity(|| {
+        let mut mob = entity_nbt::mob_from_nbt_with_random(tag, types, id, registry, random)?;
+        mob.clean_saved_stacks(tag, prototypes);
+        Some(mob)
+    })
+}
+
 impl Game<'_> {
     pub(super) fn mob_at(&self, object: MobObject) -> &Mob {
         match object {
@@ -546,16 +561,14 @@ impl Game<'_> {
         // The mob's own random makes its UUID, kept unless the tag has one.
         let (own, fresh) = horizon_client::mobs::living_random();
         let uuid = Some(uuid.unwrap_or(fresh));
-        let mut m = decode_disk_entity(|| {
-            entity_nbt::mob_from_nbt_with_random(
-                &tag,
-                self.res.mob_types(),
-                self.next_entity,
-                Some(self.pack.assets.registry),
-                own,
-            )
-        })?;
-        m.clean_saved_stacks(&tag, &self.items().component_defaults);
+        let mut m = decode_saved_mob(
+            &tag,
+            self.res.mob_types(),
+            self.next_entity,
+            Some(self.pack.assets.registry),
+            own,
+            &self.items().component_defaults,
+        )?;
         self.resolve_loaded_profession(&mut m);
         if horizon_client::mobs::camel::is_camel(m.species()) {
             horizon_client::mobs::camel::finish_load(&mut m, self.world.game_time);
@@ -1084,5 +1097,64 @@ mod namespace_review_tests {
             assert_eq!(tree.name, "example:mob");
             assert!(game.prepare_vehicle_transfer(tag, tree).is_some());
         });
+    }
+}
+
+#[cfg(test)]
+mod provenance_tests {
+    use super::*;
+    use crate::game::persist::loaded_pass::restore_disk_entities;
+    use horizon_client::items::ItemStack;
+    use horizon_core::provenance::{StackId, with_disk_codec};
+
+    #[test]
+    fn provenance_piglin_final_inventory_decode_keeps_disk_ids() {
+        let resources = tempfile::tempdir().unwrap();
+        std::fs::write(
+            resources.path().join("entity-types.json"),
+            r#"{"minecraft:piglin":{}}"#,
+        )
+        .unwrap();
+        let catalog = horizon_world::attributes::entity::Catalog::from_json(&serde_json::json!({
+            "data_version": horizon_world::DATA_VERSION,
+            "attributes": [],
+            "entities": {}
+        }))
+        .unwrap();
+        let types =
+            horizon_client::mobs::MobTypes::load_for_server(resources.path(), &catalog).unwrap();
+        let types = types
+            .types
+            .into_iter()
+            .map(|(id, ty)| (id, std::sync::Arc::new(ty)))
+            .collect();
+        let id = StackId::new(3, 76);
+        let mut cargo = ItemStack::new("minecraft:gold_ingot", 7);
+        cargo.stack_id = id;
+        let item = with_disk_codec(|| horizon_client::save::item_to_nbt(&cargo));
+        let tag = Tag::compound([
+            ("id", Tag::String("minecraft:piglin".into())),
+            (
+                "Pos",
+                Tag::List(vec![
+                    Tag::Double(0.5_f64.to_bits()),
+                    Tag::Double(64.0_f64.to_bits()),
+                    Tag::Double(0.5_f64.to_bits()),
+                ]),
+            ),
+            ("Inventory", Tag::List(vec![item])),
+        ]);
+        for active in [true, false] {
+            let (random, _) = horizon_client::mobs::living_random();
+            let mob = restore_disk_entities(active, || {
+                decode_saved_mob(&tag, &types, 1, None, random, &Default::default())
+            })
+            .unwrap();
+            assert_eq!(mob.extra.inventory.len(), 1);
+            assert_eq!(
+                mob.extra.inventory[0].stack_id.raw(),
+                if active { id.raw() } else { 0 }
+            );
+        }
     }
 }

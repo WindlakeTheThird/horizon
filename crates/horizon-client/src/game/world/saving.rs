@@ -56,7 +56,7 @@ impl Game<'_> {
             |stack: &horizon_client::items::ItemStack| stack.max_stack_size(world_items!(self));
         let mut census = Vec::new();
         for (cx, cz) in chunks {
-            let mut view = host.hygiene_and_collect(&max_stack);
+            let mut view = host.census_view(&max_stack);
             let blocks = &mut self.world.block_entities;
             let positions: Vec<_> = blocks.in_chunk((cx, cz)).copied().collect();
             for (x, y, z) in positions {

@@ -305,6 +305,7 @@ fn loaded_home_resolves_pending_on_its_next_census() {
             assert_alert(&*ledger, id, AlertKind::LocationCollision);
         } else {
             view(&*ledger, 5, Pass::Save, 2, &moved);
+            view(&*ledger, 5, Pass::Unload, 2, &moved);
             assert!(drain(&*ledger).is_empty());
             view(&*ledger, 6, Pass::Load, 3, &[at(&original[0], slot(3, 0))]);
             let alert = assert_alert(&*ledger, id, AlertKind::LocationCollision);
@@ -552,7 +553,7 @@ fn snapshot_and_wal_replay_restore_live_state_high_water_and_seals() {
     );
     assert_eq!(replayed.high_water_seq, id + 2);
     let sealed = &replayed.sealed_places[&PlaceKey::Player(1)];
-    assert!(sealed.sealed);
+    assert!(!sealed.sealed);
     assert_eq!(sealed.ids, [id, id + 1].into());
 }
 
@@ -567,8 +568,11 @@ fn reopen_recovers_torn_tail_and_crc_damage_and_tags_alerts() {
         state.set_active(id, entry(0));
         writer.checkpoint(&state, false).unwrap();
         writer
+            .append(2, vec![RecordKind::Retire { id: id + 1 }])
+            .unwrap();
+        writer
             .append(
-                2,
+                3,
                 vec![
                     RecordKind::Consume { id },
                     RecordKind::Move {
@@ -602,8 +606,13 @@ fn reopen_recovers_torn_tail_and_crc_damage_and_tags_alerts() {
         fs::write(&path, bytes).unwrap();
         let ledger = scratch.ledger();
         assert_eq!(fs::metadata(&path).unwrap().len(), good_len as u64);
-        view(&*ledger, 3, Pass::Load, 1, &[totem(id, slot(1, 0))]);
-        assert!(assert_alert(&*ledger, id, AlertKind::Resurrection).post_crash);
+        view(&*ledger, 4, Pass::Load, 1, &[totem(id, slot(1, 0))]);
+        assert!(
+            drain(&*ledger).is_empty(),
+            "the batch's first record was not applied"
+        );
+        view(&*ledger, 4, Pass::Load, 1, &[totem(id + 1, slot(1, 1))]);
+        assert!(assert_alert(&*ledger, id + 1, AlertKind::Resurrection).post_crash);
     }
 }
 
@@ -722,4 +731,137 @@ fn chest_transaction_latency() {
         percentile(95),
         percentile(99)
     );
+}
+
+#[test]
+fn autosaved_resident_homes_reconcile_clean_departures_and_discard_old_candidates() {
+    let scratch = Scratch::new();
+    let ledger = scratch.ledger();
+    let id = ledger.reserve(1).start;
+    let original = [totem(id, slot(1, 0))];
+    let candidate = [at(&original[0], slot(2, 0))];
+    let taken = [at(&original[0], slot(3, 0))];
+    view(&*ledger, 1, Pass::Save, 1, &original);
+    view(&*ledger, 2, Pass::Load, 2, &candidate);
+    assert!(drain(&*ledger).is_empty());
+    view(&*ledger, 3, Pass::Save, 2, &[]);
+    view(&*ledger, 4, Pass::Save, 1, &original);
+    assert!(
+        drain(&*ledger).is_empty(),
+        "a departed candidate cannot collide later"
+    );
+    view(&*ledger, 5, Pass::Load, 2, &candidate);
+    assert_eq!(
+        ledger.transaction(&transaction(6, &original, &taken)),
+        Verdict::Allow
+    );
+    view(&*ledger, 7, Pass::Save, 3, &taken);
+    assert!(
+        drain(&*ledger).is_empty(),
+        "a proven departure must clear past sightings"
+    );
+
+    // A second unobserved move remains pending while the authoritative holder is loaded.
+    let fourth = [at(&original[0], slot(4, 0))];
+    view(&*ledger, 8, Pass::Load, 4, &fourth);
+    view(&*ledger, 9, Pass::Save, 3, &[]);
+    view(&*ledger, 10, Pass::Save, 4, &fourth);
+    assert!(drain(&*ledger).is_empty());
+}
+
+#[test]
+fn empty_manifest_entries_and_local_tombstones_compact_while_foreign_tombstones_survive() {
+    let scratch = Scratch::new();
+    let ledger = scratch.ledger();
+    let foreign = StackId::new(7, 89).raw();
+    let original = [totem(foreign, slot(1, 0))];
+    view(&*ledger, 1, Pass::Load, 1, &original);
+    view(&*ledger, 2, Pass::Save, 1, &original);
+    assert_eq!(
+        ledger.transaction(&transaction(3, &original, &[])),
+        Verdict::Allow
+    );
+    for player in 1..100 {
+        view(&*ledger, 4, Pass::Save, player, &[]);
+    }
+    ledger.flush(Flush::Shutdown);
+    drop(ledger);
+    let (state, allocator, writer, _) =
+        wal::open(&scratch.storage(), 0, Duration::from_secs(1)).unwrap();
+    assert!(state.sealed_places.is_empty());
+    assert!(state.active.is_empty());
+    assert!(state.terminal.contains_key(&foreign));
+    drop(writer);
+    drop(allocator);
+    let ledger = scratch.ledger();
+    view(&*ledger, 5, Pass::Load, 1, &original);
+    assert_alert(&*ledger, foreign, AlertKind::Resurrection);
+}
+
+#[test]
+fn checkpoint_reports_failure_once_and_recovers_authoritative_state_and_wal() {
+    let scratch = Scratch::new();
+    let ledger = scratch.ledger();
+    let id = ledger.reserve(3).start;
+    let block_wal = scratch.storage().join("wal.log.tmp");
+    fs::create_dir(&block_wal).unwrap();
+    let original = [totem(id, slot(1, 0))];
+    view(&*ledger, 1, Pass::Load, 1, &original);
+    ledger.flush(Flush::Save);
+    let mut alerts = drain(&*ledger);
+    assert_eq!(alerts.len(), 1);
+    assert!(matches!(
+        alerts.pop().unwrap().kind,
+        AlertKind::StorageDegraded
+    ));
+    ledger.flush(Flush::Save);
+    assert!(drain(&*ledger).is_empty());
+    // This observation occurs while the writer is degraded.
+    let moved = [at(&original[0], slot(2, 0))];
+    assert_eq!(
+        ledger.transaction(&transaction(2, &original, &moved)),
+        Verdict::Allow
+    );
+    fs::remove_dir(&block_wal).unwrap();
+    ledger.flush(Flush::Save);
+    assert!(drain(&*ledger).is_empty());
+    view(&*ledger, 3, Pass::Load, 2, &[totem(id + 1, slot(2, 1))]);
+    ledger.flush(Flush::Shutdown);
+    drop(ledger);
+
+    let (state, _, _, post_crash) =
+        wal::open(&scratch.storage(), 0, Duration::from_secs(1)).unwrap();
+    assert!(!post_crash);
+    assert_eq!(state.active[&id].home, LocationKey::PlayerSlot(2, 0));
+    assert_eq!(state.active[&(id + 1)].home, LocationKey::PlayerSlot(2, 1));
+}
+
+#[test]
+fn torn_multi_record_batch_replays_none_of_its_records() {
+    let scratch = Scratch::new();
+    let dir = scratch.storage();
+    let period = Duration::from_secs(1);
+    let (_, mut allocator, writer, _) = wal::open(&dir, 0, period).unwrap();
+    let ids = allocator.reserve(2).unwrap();
+    writer
+        .append(
+            7,
+            ids.map(|id| RecordKind::Move {
+                id,
+                entry: entry(id as u16),
+            })
+            .collect(),
+        )
+        .unwrap();
+    drop(writer);
+    drop(allocator);
+
+    let path = dir.join("wal.log");
+    let full = fs::read(&path).unwrap();
+    assert!(full.len() > 50);
+    fs::write(path, &full[..full.len() - 1]).unwrap();
+    let (state, _, _, post_crash) = wal::open(&dir, 0, period).unwrap();
+    assert!(post_crash);
+    assert!(state.active.is_empty());
+    assert_eq!(state.high_water_seq, 0);
 }

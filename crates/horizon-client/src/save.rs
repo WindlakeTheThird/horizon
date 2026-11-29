@@ -1110,7 +1110,7 @@ fn decode_mod_block_entity(id: String, tag: &Tag) -> Option<crate::containers::M
 pub fn strip_provenance(tag: &mut Tag) {
     match tag {
         Tag::Compound(map) => {
-            if map.contains_key(&"id".into()) && map.contains_key(&"count".into()) {
+            if matches!(map.get(&"id".into()), Some(Tag::String(_))) {
                 map.remove(&horizon_items::item_nbt::STACK_ID_NBT_KEY.into());
             }
             for (key, value) in map {

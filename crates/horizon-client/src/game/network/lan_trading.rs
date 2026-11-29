@@ -88,7 +88,10 @@ impl Game<'_> {
             state.session.reputation = self.villager_reputation_of(id, uuid);
             state.session.update_special_prices();
         }
-        if let Some(mob) = state.mob.and_then(|id| self.mobs.iter_mut().find(|m| m.id == id)) {
+        if let Some(mob) = state
+            .mob
+            .and_then(|id| self.mobs.iter_mut().find(|m| m.id == id))
+        {
             mob.extra.trade.get_or_insert_default().offers = state.session.offers.clone();
         }
         let title = self.merchant_display_name(&state);
@@ -360,7 +363,10 @@ impl Game<'_> {
                 }
             });
         }
-        let opaque = gm.merchant.mob.is_some_and(|id| self.lan_merchant_opaque(id));
+        let opaque = gm
+            .merchant
+            .mob
+            .is_some_and(|id| self.lan_merchant_opaque(id));
         let offers_refreshed = session
             .events
             .iter()
@@ -453,9 +459,52 @@ impl Game<'_> {
             _ => Input::PickupAll,
         };
         let (slot, button) = (i32::from(p.slot), i32::from(p.button));
-        self.lan_merchant_op(conn, Some(p.container), false, |menu, env| {
+        let mut observation = None;
+        if let Some(mut before) = self
+            .lan
+            .as_ref()
+            .and_then(|host| host.play.get(&conn))
+            .and_then(|play| play.merchant.as_ref())
+            .is_some_and(|menu| menu.window == p.container)
+            .then(|| self.provenance_click_before(conn, p))
+            .flatten()
+            && let Some(gm) = self
+                .lan
+                .as_ref()
+                .and_then(|host| host.play.get(&conn))
+                .and_then(|play| play.merchant.as_ref())
+        {
+            let mut slots = [gm.slots[0].clone(), gm.slots[1].clone()];
+            self.provenance_menu_input_before(&mut before, &mut slots);
+            observation = Some(before);
+        }
+        let mut transformed = false;
+        let handled = self.lan_merchant_op(conn, Some(p.container), false, |menu, env| {
             let _ = menu.click(env, slot, button, input);
-        })
+            transformed = !menu.crafted_counts.is_empty();
+        });
+        if handled && let Some(mut observation) = observation {
+            observation.closed = !transformed;
+            let Some(gm) = self
+                .lan
+                .as_ref()
+                .and_then(|host| host.play.get(&conn))
+                .and_then(|play| play.merchant.as_ref())
+            else {
+                return true;
+            };
+            let mut slots = [gm.slots[0].clone(), gm.slots[1].clone()];
+            self.provenance_menu_input_after(observation, p, &mut slots);
+            if let Some(gm) = self
+                .lan
+                .as_mut()
+                .and_then(|host| host.play.get_mut(&conn))
+                .and_then(|play| play.merchant.as_mut())
+            {
+                [gm.slots[0], gm.slots[1]] = slots;
+            }
+        }
+        handled
     }
     /// ServerboundSelectTradePacket: the selection hint, then tryMoveItems.
     pub(super) fn lan_select_trade(&mut self, conn: u32, index: i32) {
@@ -583,7 +632,12 @@ impl Game<'_> {
                         .iter()
                         .find(|g| g.conn == conn && host.hub.here(g))
                 })
-                .map(|g| (uuid_words(g.uuid), g.effects.amplifier("hero_of_the_village")))
+                .map(|g| {
+                    (
+                        uuid_words(g.uuid),
+                        g.effects.amplifier("hero_of_the_village"),
+                    )
+                })
             else {
                 continue;
             };

@@ -371,6 +371,14 @@ impl Game<'_> {
         let Some((_, mut entity)) = save::decode_block_entity_for_block(&placed, name) else {
             return;
         };
+        if self
+            .lan
+            .as_ref()
+            .is_some_and(|host| host.hub.provenance_on())
+            && super::storage::is_shulker_box(name)
+        {
+            block_entity_item::preserve_placed_contents(stack, entity.slots_mut());
+        }
         entity.clean_stacks(&self.items().component_defaults);
         // The new crafter's state flag (CrafterBlock.newBlockEntity), which
         // its saved data has no part of.

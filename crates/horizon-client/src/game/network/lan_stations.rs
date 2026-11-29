@@ -164,8 +164,7 @@ impl Game<'_> {
     ) {
         // AnvilUpdateEvent after createResult; a cancelled take's undo
         // is no createResult.
-        let anvil_created =
-            kind == StationKind::Anvil && menu.anvil_created() && !cancelled;
+        let anvil_created = kind == StationKind::Anvil && menu.anvil_created() && !cancelled;
         if anvil_created
             && mod_api::__private::listened(mod_api::HookId::AnvilUpdate)
             && let Some(mut update) = menu.anvil_update()
@@ -504,9 +503,24 @@ impl Game<'_> {
 
     /// A click on the guest's lectern window; false for other windows.
     pub(super) fn lan_lectern_click(&mut self, conn: u32, p: &play::ContainerClick) -> bool {
-        self.lan_lectern_op(conn, p.container, |menu, env| {
+        let observation = if self
+            .lan
+            .as_ref()
+            .and_then(|host| host.play.get(&conn))
+            .and_then(|play| play.lectern.as_ref())
+            .is_some_and(|menu| menu.window == p.container)
+        {
+            self.provenance_click_before(conn, p)
+        } else {
+            None
+        };
+        let handled = self.lan_lectern_op(conn, p.container, |menu, env| {
             let _ = menu.click(env, i32::from(p.slot), i32::from(p.button), input(p.input));
-        })
+        });
+        if handled {
+            self.provenance_click_after(observation, p);
+        }
+        handled
     }
 
     /// The rest of a taken anvil or smithing result's `onTake`: the guest
@@ -759,9 +773,82 @@ impl Game<'_> {
 
     /// A click on the guest's station window; false for other windows.
     pub(super) fn lan_station_click(&mut self, conn: u32, p: &play::ContainerClick) -> bool {
-        self.lan_station_op(conn, Some(p.container), |menu, env| {
+        let mut observation = None;
+        let mut input_count = 0;
+        if let Some((kind, window)) = self
+            .lan
+            .as_ref()
+            .and_then(|host| host.menus.get(&conn))
+            .and_then(|play| play.station.as_ref())
+            .map(|station| (station.kind, station.window))
+            && window == p.container
+            && let Some((_, _, inputs)) = menu_of(kind)
+            && let Some(mut before) = self.provenance_click_before(conn, p)
+        {
+            input_count = inputs.len();
+            let station = self.lan.as_ref().unwrap().menus[&conn]
+                .station
+                .as_ref()
+                .unwrap();
+            let mut slots: Vec<_> = inputs
+                .map(|index| station.menu.slot(index).cloned())
+                .collect();
+            self.provenance_menu_input_before(&mut before, &mut slots);
+            observation = Some(before);
+        }
+        let mut took_result = false;
+        let transforms = self
+            .lan
+            .as_ref()
+            .and_then(|host| host.menus.get(&conn))
+            .and_then(|play| play.station.as_ref())
+            .is_some_and(|station| {
+                !matches!(station.kind, StationKind::Enchanting | StationKind::Beacon)
+            });
+        let handled = self.lan_station_op(conn, Some(p.container), |menu, env| {
+            let result = observation.is_some()
+                && transforms
+                && p.slot as usize == input_count
+                && menu.slot(input_count).is_some();
+            let n = input_count;
+            let before: Vec<_> = if result {
+                (0..n).map(|i| menu.slot(i).cloned()).collect()
+            } else {
+                Vec::new()
+            };
             let _ = menu.click(env, i32::from(p.slot), i32::from(p.button), input(p.input));
-        })
+            took_result = result
+                && before
+                    .iter()
+                    .enumerate()
+                    .any(|(i, item)| item.as_ref() != menu.slot(i));
+        });
+        if handled && let Some(mut observation) = observation {
+            observation.closed = !took_result;
+            let Some(station) = self
+                .lan
+                .as_ref()
+                .and_then(|host| host.menus.get(&conn))
+                .and_then(|play| play.station.as_ref())
+            else {
+                return true;
+            };
+            let mut slots: Vec<_> = (0..input_count)
+                .map(|i| station.menu.slot(i).cloned())
+                .collect();
+            self.provenance_menu_input_after(observation, p, &mut slots);
+            if let Some(station) = self
+                .lan
+                .as_mut()
+                .and_then(|host| host.menus.get_mut(&conn))
+                .and_then(|play| play.station.as_mut())
+            {
+                for (index, stack) in slots.into_iter().enumerate() {
+                    station.menu.load_slot(index, stack);
+                }
+            }
+        }
+        handled
     }
 
     /// `ServerGamePacketListenerImpl.handleContainerButtonClick`:
