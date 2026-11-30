@@ -810,8 +810,11 @@ impl Replay {
 }
 
 /// Whether `played` is a gross ground-speed excess over the replay (`Check::Blatant`):
-/// horizontal move at most 1.5 blocks/tick, exceeding replay by `min_excess`, horizontal
-/// offset at least 0.22, direction key held, on ground, not in water/gliding/swimming/flying/riding.
+/// horizontal move exceeding replay by `min_excess`, horizontal offset at least 0.22, direction
+/// key held, on ground, not in water/gliding/swimming/flying/riding. However fast: the rule
+/// stopped at 1.5 blocks a tick, and nothing was left to count a run faster than that, up to the
+/// 10 blocks at which the server's own limit answers with a teleport (`moved too quickly`: while
+/// that one awaits its accept, no tick counts).
 pub(crate) fn is_gross_ground_speed(played: &Played, min_excess: f64) -> bool {
     const EXCLUDED: u8 =
         Played::WATER | Played::GLIDING | Played::SWIMMING | Played::FLYING | Played::RIDING;
@@ -824,14 +827,15 @@ pub(crate) fn is_gross_ground_speed(played: &Played, min_excess: f64) -> bool {
     let client_h = played.client[0].hypot(played.client[2]);
     let replay_h = (played.client[0] - played.off[0]).hypot(played.client[2] - played.off[2]);
     let off_h = played.off[0].hypot(played.off[2]);
-    client_h <= 1.5 && client_h - replay_h >= min_excess && off_h >= 0.22
+    client_h - replay_h >= min_excess && off_h >= 0.22
 }
 
 /// Whether `played` is gross non-gliding airborne flight over the replay (`Check::Blatant`):
 /// either horizontal air speed exceeding replay by `max(min_excess + 0.35, 0.60)` with horizontal
 /// offset at least 0.55, or upward air ascent `>= 0.65` blocks/tick with vertical offset `>= 0.55`
 /// (well above a normal `+0.42` jump). Excludes ground, water, gliding, swimming, creative flying,
-/// and riding.
+/// and riding. However fast, as on the ground: on the live server the flights at 5.025 blocks a
+/// tick across, 100 blocks a second, were the ones no rule here counted.
 pub(crate) fn is_gross_air_fly(played: &Played, min_excess: f64) -> bool {
     const EXCLUDED: u8 = Played::GROUND
         | Played::WATER
@@ -846,9 +850,8 @@ pub(crate) fn is_gross_air_fly(played: &Played, min_excess: f64) -> bool {
     let replay_h = (played.client[0] - played.off[0]).hypot(played.client[2] - played.off[2]);
     let off_h = played.off[0].hypot(played.off[2]);
     let horiz_excess = (min_excess + 0.35).max(0.60);
-    let horiz_fly = client_h <= 3.5 && client_h - replay_h >= horiz_excess && off_h >= 0.55;
-    let vertical_fly =
-        played.client[1] >= 0.65 && played.client[1] <= 3.5 && played.off[1] >= 0.55;
+    let horiz_fly = client_h - replay_h >= horiz_excess && off_h >= 0.55;
+    let vertical_fly = played.client[1] >= 0.65 && played.off[1] >= 0.55;
     horiz_fly || vertical_fly
 }
 
@@ -1733,15 +1736,52 @@ mod tests {
             0.25
         ));
         assert!(!is_gross_ground_speed(&Played { input: 0, ..base }, 0.25));
-        // Single-tick teleport spike > 1.5 blocks/tick is excluded.
-        assert!(!is_gross_ground_speed(
-            &Played {
-                client: [2.0, 0.0, 0.0],
-                off: [1.8, 0.0, 0.0],
-                ..base
-            },
-            0.25
-        ));
+    }
+
+    /// No speed is too fast to be gross. The rules stopped at 1.5 blocks a tick on the ground and
+    /// 3.5 in the air, and the live server's log holds what flew past them: 2687 lines of flight at
+    /// 5.025 blocks a tick across (or 5 across and 2 up) from 11 players, and runs at 3 to 5 on the
+    /// ground, none of them counted. These are ticks of that log.
+    #[test]
+    fn no_speed_is_too_fast_to_be_gross() {
+        let tick = |off: [f64; 3], client: [f64; 3], state: u8, input: u8| Played {
+            offset: (off[0] * off[0] + off[1] * off[1] + off[2] * off[2]).sqrt(),
+            candidate: 0,
+            ground: true,
+            off,
+            moved: (client[0] * client[0] + client[1] * client[1] + client[2] * client[2]).sqrt(),
+            client,
+            state,
+            input,
+            at: [0.0, 70.0, 0.0],
+            velocity: [0.0, -0.078, 0.0],
+        };
+        // "off -0.727 +0.970 +4.953, moved 5.025, client -0.730 +0.000 +4.972, air, keys forward"
+        let level = tick([-0.727, 0.970, 4.953], [-0.730, 0.0, 4.972], 0, 1);
+        assert!(is_gross_air_fly(&level, 0.25));
+        // "off +0.645 +2.445 +4.964, moved 5.409, client +0.648 +2.000 +4.984, air, keys forward jump"
+        let climbing = tick([0.645, 2.445, 4.964], [0.648, 2.0, 4.984], 0, 1 | 16);
+        assert!(is_gross_air_fly(&climbing, 0.25));
+        // "off -0.038 +3.587 -0.008, moved 3.752, client -0.020 +3.752 -0.004, air, keys jump"
+        let up = tick([-0.038, 3.587, -0.008], [-0.020, 3.752, -0.004], 0, 16);
+        assert!(is_gross_air_fly(&up, 0.25));
+        // "off -1.069 +0.177 -1.948, moved 3.000, client -1.437 +0.000 -2.633, ground sprinting, keys forward"
+        let run = tick(
+            [-1.069, 0.177, -1.948],
+            [-1.437, 0.0, -2.633],
+            Played::GROUND | Played::SPRINTING,
+            1,
+        );
+        assert!(is_gross_ground_speed(&run, 0.25));
+        // As far as a move goes before the server's own limit refuses it.
+        let far = tick([9.5, 0.0, 0.0], [9.9, 0.0, 0.0], Played::GROUND, 1);
+        assert!(is_gross_ground_speed(&far, 0.25));
+        assert!(is_gross_air_fly(&Played { state: 0, ..far }, 0.25));
+        // A tick that fast which the replay plays too (a glide's landing, a blast it heard of)
+        // stays clean.
+        let agreed = tick([0.01, 0.0, 0.0], [3.9, 0.0, 0.0], Played::GROUND, 1);
+        assert!(!is_gross_ground_speed(&agreed, 0.25));
+        assert!(!is_gross_air_fly(&Played { state: 0, ..agreed }, 0.25));
     }
 
     #[test]
