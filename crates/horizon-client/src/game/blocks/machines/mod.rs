@@ -992,6 +992,16 @@ impl Game<'_> {
         } else {
             None
         };
+        // Quarantine keeps a held stack as it is: nothing merges into it.
+        let c = self.containers();
+        let held = match &pot {
+            Some((_, item)) => item.as_ref(),
+            None => c.get(view, slot),
+        }
+        .is_some_and(|current| self.quarantine_holds(current));
+        if held {
+            return (Some(stack), false);
+        }
         let target = if let Some((_, item)) = &mut pot {
             item
         } else {
@@ -1081,6 +1091,14 @@ impl Game<'_> {
         if view.kind == Kind::Pot {
             return self.pot_take_one(view.parts[0].0);
         }
+        // Quarantine keeps a held stack as it is: automation takes nothing from it.
+        if self
+            .containers()
+            .get(view, slot)
+            .is_some_and(|stack| self.quarantine_holds(stack))
+        {
+            return None;
+        }
         let target = self.slot_mut_at(view, slot)?;
         let current = target.as_mut().filter(|s| s.count > 0)?;
         let mut one = current.clone();
@@ -1098,7 +1116,7 @@ impl Game<'_> {
     fn pot_take_one(&mut self, pos: Pos) -> Option<ItemStack> {
         let mut tag = spill::saved_entity(&self.world, [pos.0, pos.1, pos.2])?;
         let mut item = self.pot_item_for_transfer(&tag)?;
-        if item.count == 0 {
+        if item.count == 0 || self.quarantine_holds(&item) {
             return None;
         }
         let mut one = item.clone();
@@ -1314,7 +1332,7 @@ impl Game<'_> {
             changed = self.hopper_eject(pos, &view);
         }
         let mut taken = false;
-        if !self.hopper_is_stacked(&view) {
+        if !self.hopper_is_stacked(&view) && !self.quarantine_holds(&self.dropped[i].stack) {
             let stack = self.dropped[i].stack.clone();
             let allowed = self.with_level(|_, level, _| {
                 level.allow_hopper_pickup_item(
@@ -1924,7 +1942,7 @@ impl Game<'_> {
                 && hi.y > min[1]
                 && lo.z < max[2]
                 && hi.z > min[2];
-            if inside {
+            if inside && !self.quarantine_holds(&self.dropped[i].stack) {
                 let stack = self.dropped[i].stack.clone();
                 let allowed = hopper_pos.is_none_or(|pos| {
                     self.with_level(|_, level, _| {
@@ -2073,6 +2091,10 @@ impl Game<'_> {
         let Some(stack) = self.containers().get(&view, slot).cloned() else {
             return Ok(());
         };
+        if self.quarantine_holds(&stack) {
+            self.dispenser_event(1001, key, 0);
+            return Ok(());
+        }
         let target = offset(key, facing);
         let remaining = if dropper {
             let side = facing.opposite();
@@ -3693,6 +3715,115 @@ mod tests {
             let mut alerts = Vec::new();
             sink.alerts(&mut alerts);
             assert!(alerts.is_empty(), "{alerts:?}");
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn provenance_quarantine_automation_leaves_a_held_stack_as_it_is() {
+        use crate::game::native_guest_turn_tests::with_guests;
+        use horizon_core::provenance::{
+            Actor, Loaded, Location, MintSource, Minted, Query, StackId,
+        };
+        with_guests(|game| {
+            let dir = tempfile::tempdir().unwrap();
+            let Loaded::Active(sink) = horizon_antidupe::load_from_server_toml(
+                "[antidupe]\nenabled=true\ntrack='all'\nmode='quarantine'\nlog=''",
+                dir.path(),
+            ) else {
+                panic!("ledger did not open");
+            };
+            let hub = &mut game.lan.as_mut().unwrap().hub;
+            hub.set_provenance(Some(sink.clone()));
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
+            // The hopper takes from the chest above it and gives to the one below; the
+            // catcher has only an item entity over it.
+            let (above, hopper, below) = ((2, 66, 2), (2, 65, 2), (2, 64, 2));
+            let (dropper, catcher) = ((5, 64, 2), (8, 65, 2));
+            let registry = game.pack.assets.registry;
+            for (pos, block) in [
+                (above, "minecraft:chest"),
+                (hopper, "minecraft:hopper"),
+                (below, "minecraft:chest"),
+                (dropper, "minecraft:dropper"),
+                (catcher, "minecraft:hopper"),
+            ] {
+                game.world
+                    .set(pos.0, pos.1, pos.2, registry.default_state(block).unwrap())
+                    .unwrap();
+                game.world
+                    .block_entities
+                    .insert(pos, BlockEntity::for_block(block).unwrap());
+            }
+            let diamonds = |pos: (i32, i32, i32)| {
+                let mut stack = ItemStack::new("minecraft:diamond", 4);
+                stack.stack_id = StackId::from_raw(sink.reserve(1).start);
+                sink.minted(&Minted {
+                    tick: 0,
+                    id: stack.stack_id,
+                    item: stack.item.clone(),
+                    count: stack.count,
+                    actor: Actor::Server,
+                    source: MintSource::Command,
+                    at: Location::Block {
+                        dim: 0,
+                        pos: [pos.0, pos.1, pos.2],
+                        slot: 0,
+                    },
+                });
+                stack
+            };
+            let held = [above, hopper, below, dropper, catcher].map(diamonds);
+            for (pos, stack) in [above, hopper, below, dropper].into_iter().zip(&held) {
+                game.world.block_entities.get_mut(&pos).unwrap().slots_mut()[0] =
+                    Some(stack.clone());
+            }
+            // Loose diamonds the hopper is free to pass on, beside the held ones.
+            game.world
+                .block_entities
+                .get_mut(&hopper)
+                .unwrap()
+                .slots_mut()[1] = Some(ItemStack::new("minecraft:diamond", 2));
+            game.spawn_item(held[4].clone(), [8.5, 66.2, 2.5], [0.0; 3], 0)
+                .unwrap();
+            let standing = |game: &mut Game<'_>, query: fn(StackId) -> Query, answer: &str| {
+                for stack in &held {
+                    let report = sink.query_as(0, &query(stack.stack_id), 1, Actor::Server);
+                    assert!(report.lines[0].ends_with(answer), "{:?}", report.lines);
+                }
+                game.lan.as_mut().unwrap().hub.drain_provenance_alerts();
+            };
+            let count = |game: &Game<'_>, pos, slot: usize| {
+                let slots = game.world.block_entities[&pos].slots();
+                slots[slot].as_ref().map_or(0, |stack| stack.count)
+            };
+            let run = |game: &mut Game<'_>| {
+                for _ in 0..9 {
+                    game.world.game_time += 1;
+                    game.tick_hopper(hopper);
+                    game.tick_hopper(catcher);
+                }
+                let state = game.world.block(dropper.0, dropper.1, dropper.2);
+                game.dispense_from(BlockPos::new(dropper.0, dropper.1, dropper.2), state)
+                    .unwrap();
+                [above, hopper, below, dropper].map(|pos| count(game, pos, 0))
+            };
+
+            standing(game, Query::Quarantine, " held.");
+            assert_eq!(run(game), [4, 4, 4, 4]);
+            // A loose diamond went past the held stacks into the chest's next slot.
+            assert!(count(game, hopper, 1) < 2 && count(game, below, 1) > 0);
+            assert_eq!(game.dropped.len(), 1);
+            assert_eq!(game.dropped[0].stack.count, 4);
+            assert_eq!(count(game, catcher, 0), 0);
+
+            standing(game, Query::Release, "released.");
+            let [above, _, below, dropper] = run(game);
+            assert!(above < 4 && below > 4);
+            assert_eq!(dropper, 3);
+            assert_eq!(count(game, catcher, 0), 4);
         });
     }
 

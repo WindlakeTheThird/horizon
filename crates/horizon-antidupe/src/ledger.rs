@@ -406,6 +406,13 @@ struct Inner {
     stopped: bool,
 }
 
+#[cfg(test)]
+impl Ledger {
+    pub(crate) fn with_state<R>(&self, read: impl FnOnce(&State) -> R) -> R {
+        read(&self.inner.lock().unwrap().state)
+    }
+}
+
 impl Ledger {
     pub(crate) fn open(config: Config, world: &Path) -> io::Result<Self> {
         let (state, allocator, writer, post_crash) =

@@ -32,4 +32,6 @@ pub fn load_from_server_toml(server_toml: &str, world_dir: &Path) -> Loaded {
 }
 
 #[cfg(test)]
+mod fuzz;
+#[cfg(test)]
 mod tests;

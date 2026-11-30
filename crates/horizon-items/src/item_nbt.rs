@@ -251,6 +251,10 @@ impl TryFrom<Tag> for crate::item_data::StackData {
 }
 
 #[cfg(test)]
+#[path = "item_nbt_provenance_fuzz.rs"]
+mod provenance_fuzz;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

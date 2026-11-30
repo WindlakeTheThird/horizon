@@ -728,6 +728,7 @@ mod tests {
 
     include!("item_stack_damage_tests.rs");
     include!("item_stack_component_tests.rs");
+    include!("item_stack_provenance_fuzz_tests.rs");
 
     #[test]
     fn provenance_saved_nbt_round_trips_nested_ids_without_changing_value() {

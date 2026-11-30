@@ -17,6 +17,11 @@ horizon-client game::commands::provenance::tests::provenance_quarantine_refuses_
 horizon-client game::commands::provenance::tests::provenance_quarantine_refuses_placement_pot_and_bundle_use_and_pauses_furnace lib daily resources
 horizon-client game::lan_mount_menu::tests::provenance_quarantine_external_mount_throw_resends_an_unchanged_window lib daily resources
 horizon-client game::lan_actions::hub_click::quarantine_tests::provenance_quarantine_chest_blocks_held_pickup_collect_and_drag lib daily resources
+horizon-client game::lan_actions::hub_click::quarantine_tests::provenance_quarantine_refuses_bundle_clicks_that_change_a_held_stack lib daily resources
+horizon-client game::lan_actions::hub_click::quarantine_tests::provenance_quarantine_refuses_clicks_that_split_or_merge_a_held_stack lib daily resources
+horizon-client game::lan_actions::hub_click::quarantine_tests::provenance_quarantine_keeps_a_held_cursor_on_a_shift_click_outside lib daily resources
+horizon-client game::lan_actions::provenance_fuzz::provenance_fuzz_real_play_keeps_custody_and_raises_no_false_alert lib daily resources
 horizon-client game::machines::crafter::tests::provenance_quarantine_redstone_crafter_waits_for_release lib daily resources
+horizon-client game::machines::tests::provenance_quarantine_automation_leaves_a_held_stack_as_it_is lib daily resources
 horizon-client game::native_inventories::tests::provenance_quarantine_native_transfers_cannot_merge_a_held_stack lib daily resources
 horizon-client game::lan_stations::quarantine_tests::provenance_quarantine_full_inventory_keeps_closed_station_and_beacon_inputs lib daily resources
