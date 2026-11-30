@@ -586,6 +586,8 @@ impl Replay {
             // `sync` takes them every tick, but for the flight of a player that may fly, which the
             // client takes as sent (ClientPacketListener.handlePlayerAbilities).
             Change::Abilities => body.flying = server.flying,
+            // Never kept (`Record::changed`).
+            Change::Teleport => {}
         }
     }
 
@@ -1161,6 +1163,112 @@ mod tests {
             });
         }
         Some(played)
+    }
+
+    /// A stone floor with its top at y 5 and air over it.
+    fn floor(fixture: &crate::test_fixtures::Vanilla) -> World {
+        let assets = &fixture.assets;
+        let mut scene = World::test_scene(assets, &fixture.render, 2).unwrap();
+        let stone = assets.registry.default_state("minecraft:stone").unwrap();
+        let air = assets.registry.default_state("minecraft:air").unwrap();
+        for x in 10..=30 {
+            for z in 10..=40 {
+                scene.set(x, 4, z, stone).unwrap();
+                for y in 5..=12 {
+                    scene.set(x, y, z, air).unwrap();
+                }
+            }
+        }
+        scene
+    }
+
+    /// `f` on `player` in `scene`: one tick of the client's body, or of the replay's.
+    fn within<R>(
+        fixture: &crate::test_fixtures::Vanilla,
+        scene: &mut World,
+        player: &mut PlayerMotion,
+        f: impl FnOnce(&mut MotionWorld) -> R,
+    ) -> R {
+        let resources = &fixture.motion;
+        f(&mut MotionWorld {
+            entities: &[],
+            player,
+            scene,
+            assets: &fixture.assets,
+            collision_binding: &fixture.collision,
+            resources,
+            health: &resources.health,
+            tag_items: None,
+            block_registries: None,
+            loop_context: crate::test_resources::server_loop_context(),
+            damage_hooks: &crate::health::DamageHooks::NONE,
+        })
+    }
+
+    /// A knockback the server sent after a teleport and before it heard the client accept it (an
+    /// explosion right after a setback or a `/home`): the client takes the teleport first, then the
+    /// knockback, and flies from where the teleport put it. The replay does the same.
+    #[test]
+    fn a_knockback_sent_before_a_teleports_accept_is_played_after_it() {
+        let Some(fixture) = crate::test_fixtures::vanilla() else {
+            return;
+        };
+        let mut scene = floor(fixture);
+        let start = Vec3::new(20.5, 5.0, 12.5);
+        let mut client = PlayerMotion::new(&fixture.motion, start).unwrap();
+        client.client_side = true;
+        let server = PlayerMotion::new(&fixture.motion, start).unwrap();
+        let mut record = Record::default();
+        record.teleported([start.x, start.y, start.z], false);
+        let mut replay = Replay::new(&server, &record.take_restart().unwrap());
+        let (to, knockback) = (Vec3::new(20.5, 5.0, 30.5), [0.9, 0.5, -0.4]);
+        let mut highest = 0.0_f64;
+        for tick in 0..30u64 {
+            // The server: the teleport on tick 10, the knockback on tick 11.
+            if tick == 10 {
+                record.changed(tick, Change::Teleport);
+            }
+            if tick == 11 {
+                record.changed(tick, Change::Knockback(knockback));
+            }
+            record.pinged(tick);
+            // The client handles a server tick three ticks after it: the server hears it accept the
+            // teleport on tick 13, after it sent the knockback.
+            if let Some(handled) = tick.checked_sub(3) {
+                if handled == 10 {
+                    (client.position, client.velocity) = (to, Vec3::ZERO);
+                    record.teleported([to.x, to.y, to.z], false);
+                    let restart = record.take_restart().unwrap();
+                    assert!(
+                        replay.finish(&record, &server, &restart, |b, keys, sprinting| {
+                            within(fixture, &mut scene, b, |w| w.replayed_tick(keys, sprinting))
+                        })
+                    );
+                    replay.restart(&restart);
+                }
+                if handled == 11 {
+                    let knockback = Vec3::new(knockback[0], knockback[1], knockback[2]);
+                    client.velocity = client.velocity.add_vector(knockback);
+                }
+                assert!(record.pong(handled, tick));
+            }
+            within(fixture, &mut scene, &mut client, |w| {
+                w.controlled_simulation_tick(keys(1)).unwrap()
+            });
+            let p = client.position;
+            highest = highest.max(p.y - to.y);
+            let ground = u8::from(client.ground.on_ground);
+            record.moved(Some([p.x, p.y, p.z]), Some((0.0, 0.0)), ground);
+            record.tick_end(1, client.sprinting);
+            let over = replay
+                .catch_up(&record, &server, 0.03, |b, keys, sprinting| {
+                    within(fixture, &mut scene, b, |w| w.replayed_tick(keys, sprinting))
+                })
+                .unwrap();
+            let played = replay.ticks.back().unwrap().describe();
+            assert_eq!(over, Over::default(), "tick {tick}: {played}");
+        }
+        assert!(highest > 0.5, "the knockback threw the client {highest} up");
     }
 
     /// A client still loading the level (#5849) neither moves nor sends a move, while the replay

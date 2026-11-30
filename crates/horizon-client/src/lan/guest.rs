@@ -1075,6 +1075,8 @@ impl Guest {
             // The chest slot (InventoryMenu's slot 6): a glider.
             C::ContainerSetSlot(p) if p.container == 0 && p.slot == 6 => Change::Abilities,
             C::ContainerSetContent(p) if p.container == 0 => Change::Abilities,
+            // What the server sends after a teleport, the client takes where it put it.
+            C::PlayerPosition(_) => Change::Teleport,
             _ => return,
         };
         self.changes

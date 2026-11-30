@@ -60,6 +60,10 @@ pub enum Change {
     /// slot (a glider put on or taken off): the replay takes these from the server every tick, so a
     /// tick played before the client had them may be off.
     Abilities,
+    /// ClientboundPlayerPositionPacket: a teleport. Nothing for the replay to apply: it parts what
+    /// the server sent before it, which the client had when it accepted it, from what it sent
+    /// after, which the client takes where the teleport put it ([`Record::teleported`]).
+    Teleport,
 }
 
 /// A teleport the client accepted: the replay starts again from it.
@@ -69,7 +73,8 @@ pub struct Restart {
     pub at: [f64; 3],
     /// It kept the player's motion (an End gateway's).
     pub kept_motion: bool,
-    /// Client ticks ended and changes heard before it: the ones after are the replay's.
+    /// Client ticks ended before the client accepted it, and changes the server sent before it sent
+    /// the teleport: the ones after are the replay's.
     pub ended: u64,
     pub changed: u64,
 }
@@ -116,6 +121,8 @@ pub struct Record {
     changes: VecDeque<(u64, Change)>,
     /// Changes heard since the record began.
     changed: u64,
+    /// Changes heard before the last teleport sent ([`Change::Teleport`]), until one is accepted.
+    teleport: Option<u64>,
     /// The blocks the server changed near the player (None: an entity it stopped showing the player
     /// from near it, which counts wherever the player has gone since), with the server tick that sent
     /// each, until every kept tick has seen them.
@@ -218,8 +225,13 @@ impl Record {
         Some(self.ticks.iter().skip(self.ticks.len() - new))
     }
 
-    /// `change`, sent during server tick `server_tick` (before that tick's ping).
+    /// `change`, sent during server tick `server_tick` (before that tick's ping). A
+    /// [`Change::Teleport`] is kept as its place among the others, not as one of them.
     pub fn changed(&mut self, server_tick: u64, change: Change) {
+        if change == Change::Teleport {
+            self.teleport = Some(self.changed);
+            return;
+        }
         if self.changes.len() == CHANGES_KEPT {
             self.changes.pop_front();
         }
@@ -282,11 +294,15 @@ impl Record {
     /// before stay, for a replay that hasn't played them yet; the one under way starts again.
     pub fn teleported(&mut self, at: [f64; 3], kept_motion: bool) {
         self.restart_tick();
+        // What the server sent after the teleport, before it heard this accept, reaches the client
+        // after the teleport: a knockback among it moves the client from where the teleport put it,
+        // so it stays for the replay to apply.
+        let changed = self.teleport.take().unwrap_or(self.changed);
         self.restart = Some(Restart {
             at,
             kept_motion,
             ended: self.ended,
-            changed: self.changed,
+            changed,
         });
     }
 
@@ -462,6 +478,26 @@ mod tests {
         let positions: Vec<_> = r.since(3).unwrap().map(|t| t.position).collect();
         assert_eq!(positions, [Some([8.0, 0.0, 0.0]), None]);
         assert_eq!(r.take_restart(), None);
+    }
+
+    /// A knockback sent after a teleport, before the client's accept is heard: the client takes it
+    /// after the teleport, so it is not among the changes the teleport leaves behind.
+    #[test]
+    fn a_change_sent_after_a_teleport_stays_for_the_replay_after_its_accept() {
+        let mut r = Record::default();
+        r.changed(3, Change::Velocity([0.0, 0.4, 0.0]));
+        r.changed(3, Change::Teleport);
+        r.changed(4, Change::Knockback([0.9, 0.5, 0.0]));
+        assert_eq!(r.changes(), 2, "the teleport is not a change of its own");
+        r.teleported([5.0, 6.0, 7.0], false);
+        let restart = r.take_restart().unwrap();
+        assert_eq!(restart.changed, 1);
+        let after: Vec<_> = r.changes_since(restart.changed).unwrap().copied().collect();
+        assert_eq!(after, [(4, Change::Knockback([0.9, 0.5, 0.0]))]);
+        // An accept with no teleport heard of since the last one (the record's start, a teleport
+        // sent in the tick under way): every change so far is behind it.
+        r.teleported([5.0, 6.0, 7.0], false);
+        assert_eq!(r.take_restart().unwrap().changed, 2);
     }
 
     #[test]
