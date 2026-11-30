@@ -1296,12 +1296,25 @@ impl MotionWorld<'_, '_, '_> {
         self.player.replaying = true;
         let result = match self.try_fast_stationary_replayed_tick(keys, sprinting) {
             Ok(true) => Ok(()),
-            Ok(false) => self.local_tick(keys, false, |world, _, _| {
-                if world.player.sprinting == sprinting {
-                    Ok(())
-                } else {
-                    world.player.set_sprinting(sprinting)
+            Ok(false) => self.local_tick(keys, false, |world, keys, in_water| {
+                if world.player.sprinting != sprinting {
+                    return world.player.set_sprinting(sprinting);
                 }
+                // LocalPlayer.aiStep with the sprint key held: a client that may start a sprint
+                // does, and one that must stop it (against a wall) stops it again in the same
+                // tick. It says nothing of either, but the stop takes the movement speed's sprint
+                // modifier, which the server's attributes may have left it with after its sprint
+                // ended (ClientPacketListener.handleUpdateAttributes takes them as sent).
+                if !sprinting && keys.sprint && world.player.has_sprint_modifier() {
+                    let under_water = world.eyes_in_swimmable_fluid();
+                    let conditions = world
+                        .player
+                        .sprint_conditions_for_swim(in_water, under_water);
+                    if conditions.can_start(keys.direction()[1] > 1.0e-5) {
+                        world.player.set_sprint_modifier(false)?;
+                    }
+                }
+                Ok(())
             }),
             Err(err) => Err(err),
         };

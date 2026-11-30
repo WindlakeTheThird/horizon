@@ -2376,6 +2376,36 @@ mod tests {
         }
     }
 
+    /// A walk along a wall with the sprint key held: every tick the client starts a sprint and
+    /// stops it again (LocalPlayer.aiStep: it may start one, and must stop one against a wall),
+    /// and tells the server neither. Attributes that come with the sprint modifier then (sent
+    /// while the server still had the player sprinting) lose it in the client's next tick. The
+    /// replay kept it, and slid along the wall faster than the client until the next attributes
+    /// came (the fuzzer's seeds 3 and 8 at 50000 steps: a tick or two counted, 0.03 to 0.04 off).
+    #[test]
+    fn a_sprint_modifier_sent_to_a_client_at_a_wall_goes_in_its_next_tick() {
+        let mut run = Run::walk();
+        // Forward and sprint, half toward the wall.
+        run.script = vec![(65, -45.0); 40];
+        run.blocks = (15..=35)
+            .flat_map(|z| [5, 6].map(|y| ([22, y, z], "minecraft:stone")))
+            .collect();
+        run.attributes = Some((20, Some(true)));
+        let Some(steps) = steps_in(run, |_, _, to| to, None) else {
+            return;
+        };
+        let slid = steps[39].said[2] - steps[20].said[2];
+        assert!(slid > 1.0, "the client slid {slid} along the wall");
+        for (i, step) in steps.iter().enumerate() {
+            let played = step.played;
+            assert!(
+                step.over == Over::default() && played.offset <= EXACT,
+                "tick {i}: {}",
+                played.describe()
+            );
+        }
+    }
+
     /// A knockback (ClientboundSetEntityMotionPacket) mid-walk: the replay applies it on the first
     /// client tick that had seen the server tick that sent it.
     #[test]
