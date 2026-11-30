@@ -259,6 +259,9 @@ pub struct Replay {
     applied: u64,
     /// No tick played since the start: whether the client stood on something is unknown.
     fresh: bool,
+    /// The body played the client's ticks up to the teleport it starts again at: it stands or falls
+    /// as the client did, which keeps both through a teleport ([`Replay::finish`]).
+    kept: bool,
     /// The server's item-use slowdown at the last tick played.
     using: Option<f32>,
     /// The one it had before its last change, and the ticks left in which the client may still be
@@ -306,6 +309,7 @@ impl Replay {
             played: restart.ended,
             applied: restart.changed,
             fresh: true,
+            kept: false,
             using: server.item_use_speed,
             used: server.item_use_speed,
             use_window: 0,
@@ -346,7 +350,11 @@ impl Replay {
         let at = Vec3::new(restart.at[0], restart.at[1], restart.at[2]);
         let body = &mut self.body;
         (body.position, body.old_position, body.velocity) = (at, at, Vec3::ZERO);
-        body.fall_distance = 0.0;
+        // A client keeps what it has fallen through a teleport (powder snow holds a fall of 2.5
+        // blocks up, and a sneak stops at no edge after one): the body that played it has it.
+        if !self.kept {
+            body.fall_distance = 0.0;
+        }
         (self.said, self.agreed, self.drift) = (at, at, 0);
         (self.played, self.applied, self.fresh) = (restart.ended, restart.changed, true);
         self.steady = STEADY;
@@ -422,6 +430,7 @@ impl Replay {
             self.apply(change, server);
             self.applied += 1;
         }
+        self.kept = true;
         true
     }
 
@@ -625,9 +634,11 @@ impl Replay {
         self.body.head_yaw = tick.yaw;
         self.body.pitch = tick.pitch;
         // The first tick after a start guesses the ground from the client's move; the replay finds
-        // it after that.
+        // it after that. A body that played the ticks before a teleport stands as the client did,
+        // which is the better guess where the tick lands the same either way (no keys held): the
+        // ground it started on slows the tick after it.
         let fresh = std::mem::take(&mut self.fresh);
-        if fresh {
+        if fresh && !std::mem::take(&mut self.kept) {
             self.body.ground.on_ground = tick.flags.is_some_and(|f| f & 1 != 0);
         }
         let using = std::mem::replace(&mut self.using, server.item_use_speed);
@@ -1281,6 +1292,114 @@ mod tests {
             assert_eq!(over, Over::default(), "tick {tick}: {played}");
         }
         assert!(highest > 0.5, "the knockback threw the client {highest} up");
+    }
+
+    /// The teleports of `teleport` (the tick, where to, and a knockback sent right after it) on a
+    /// client that holds no key: each tick's `Over`, and the client at each tick's end.
+    fn teleported_about(
+        fixture: &crate::test_fixtures::Vanilla,
+        scene: &mut World,
+        start: Vec3,
+        teleport: impl Fn(u64, &PlayerMotion) -> Option<(Vec3, Option<[f64; 3]>)>,
+    ) -> Vec<(Over, PlayerMotion)> {
+        let mut client = PlayerMotion::new(&fixture.motion, start).unwrap();
+        client.client_side = true;
+        let server = PlayerMotion::new(&fixture.motion, start).unwrap();
+        let mut record = Record::default();
+        record.teleported([start.x, start.y, start.z], false);
+        let mut replay = Replay::new(&server, &record.take_restart().unwrap());
+        let mut ticks = Vec::new();
+        for tick in 0..60u64 {
+            let teleport = teleport(tick, &client);
+            if let Some((_, knockback)) = teleport {
+                record.changed(tick, Change::Teleport);
+                if let Some(knockback) = knockback {
+                    record.changed(tick, Change::Knockback(knockback));
+                }
+            }
+            record.pinged(tick);
+            if let Some((to, knockback)) = teleport {
+                // The client keeps where it stood and what it fell (handleMovePlayer moves it only).
+                let k = knockback.unwrap_or_default();
+                (client.position, client.velocity) = (to, Vec3::new(k[0], k[1], k[2]));
+                record.teleported([to.x, to.y, to.z], false);
+            }
+            assert!(record.pong(tick, tick));
+            within(fixture, scene, &mut client, |w| {
+                w.controlled_simulation_tick(keys(0)).unwrap()
+            });
+            let p = client.position;
+            let ground = u8::from(client.ground.on_ground);
+            record.moved(Some([p.x, p.y, p.z]), Some((0.0, 0.0)), ground);
+            record.tick_end(0, false);
+            let mut run = |b: &mut PlayerMotion, keys, sprinting| {
+                within(fixture, scene, b, |w| w.replayed_tick(keys, sprinting))
+            };
+            if let Some(restart) = record.take_restart() {
+                // As the game starts the replay again at a teleport (Game::guest_replay).
+                assert!(replay.finish(&record, &server, &restart, &mut run));
+                replay.restart(&restart);
+            }
+            let over = replay.catch_up(&record, &server, 0.03, &mut run).unwrap();
+            ticks.push((over, client.clone()));
+        }
+        ticks
+    }
+
+    /// A client that fell 2.5 blocks or more lands on powder snow, and it keeps what it fell through
+    /// a teleport: teleported over powder snow in a fall, it lands on it where one that hadn't
+    /// fallen sinks in.
+    #[test]
+    fn a_fall_kept_through_a_teleport_lands_on_the_powder_snow_under_it() {
+        let Some(fixture) = crate::test_fixtures::vanilla() else {
+            return;
+        };
+        let mut scene = floor(fixture);
+        let snow = fixture
+            .assets
+            .registry
+            .default_state("minecraft:powder_snow");
+        for x in 19..=21 {
+            for z in 29..=31 {
+                scene.set(x, 5, z, snow.unwrap()).unwrap();
+            }
+        }
+        let over = Vec3::new(20.5, 6.2, 30.5);
+        let ticks = teleported_about(fixture, &mut scene, Vec3::new(20.5, 11.5, 12.5), |_, c| {
+            (c.fall_distance > 3.0 && c.position.z < 20.0).then_some((over, None))
+        });
+        for (tick, (over, client)) in ticks.iter().enumerate() {
+            assert_eq!(*over, Over::default(), "tick {tick}: {:?}", client.position);
+        }
+        let landed = |(_, c): &(Over, PlayerMotion)| c.ground.on_ground && c.position.y > 5.89;
+        assert!(
+            ticks.iter().any(landed),
+            "the client never stood on the snow"
+        );
+    }
+
+    /// A client keeps the ground it stood on through a teleport. Thrown by a knockback that came
+    /// with the teleport, with no key held, its first tick lands the same from the ground or not:
+    /// the ground's friction on what it was thrown with shows in the tick after.
+    #[test]
+    fn the_ground_kept_through_a_teleport_slows_a_throw_that_came_with_it() {
+        let Some(fixture) = crate::test_fixtures::vanilla() else {
+            return;
+        };
+        let mut scene = floor(fixture);
+        let to = Vec3::new(20.5, 5.0, 30.5);
+        let ticks = teleported_about(
+            fixture,
+            &mut scene,
+            Vec3::new(20.5, 5.0, 12.5),
+            |tick, _| (tick == 8).then_some((to, Some([0.6, 0.4, 0.0]))),
+        );
+        for (tick, (over, client)) in ticks.iter().enumerate() {
+            assert_eq!(*over, Over::default(), "tick {tick}: {:?}", client.position);
+        }
+        // The throw of 0.6 a tick, after the ground's friction (0.6 by 0.91) and not the air's.
+        let moved = ticks[9].1.position.x - ticks[8].1.position.x;
+        assert!((moved - 0.6 * 0.6 * 0.91).abs() < 0.01, "moved {moved}");
     }
 
     /// A teleport accepted in a stall longer than the record keeps: the ticks before it can't be
