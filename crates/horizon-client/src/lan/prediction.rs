@@ -281,6 +281,9 @@ pub struct Replay {
     missed: Vec3,
     /// The next tick also tries this velocity added ([`Replay::meet`]).
     meeting: Option<Vec3>,
+    /// What the body has fallen after the last tick if it moved as the client did: the body's own
+    /// fall where the two agreed, else its fall before the tick and the client's drop in it.
+    fell: f64,
     /// Client position immediately before the current `Check::Blatant` streak started.
     gross_from: Option<Vec3>,
     /// Ticks since the last gross ground-speed tick (clears `gross_from` at 20).
@@ -319,6 +322,7 @@ impl Replay {
             steady: STEADY,
             missed: Vec3::ZERO,
             meeting: None,
+            fell: 0.0,
             gross_from: None,
             gross_quiet: 0,
             ticks: VecDeque::new(),
@@ -355,6 +359,7 @@ impl Replay {
         if !self.kept {
             body.fall_distance = 0.0;
         }
+        self.fell = body.fall_distance;
         (self.said, self.agreed, self.drift) = (at, at, 0);
         (self.played, self.applied, self.fresh) = (restart.ended, restart.changed, true);
         self.steady = STEADY;
@@ -546,6 +551,10 @@ impl Replay {
     /// nothing, and neither do the ones after until the moves agree again (at most [`DRIFT`]).
     pub fn excuse(&mut self) {
         (self.agreed, self.drift, self.jump_unsure) = (self.said, DRIFT, DRIFT);
+        // The client's fall is as long as its own moves made it, not the ones the replay played
+        // instead: where the two differ a landing does too (powder snow holds a fall of more than
+        // 2.5 blocks, and lets a shorter one through).
+        self.body.fall_distance = self.fell;
         self.gross_from = None;
         self.gross_quiet = 0;
     }
@@ -673,6 +682,7 @@ impl Replay {
             None => (body.position.distance(last) - UNSENT).max(0.0),
         };
         let meeting = self.meeting.take();
+        let fallen = self.body.fall_distance;
         let jump_unsure = self.jump_unsure > 0 && keys.jump;
         self.jump_unsure = self.jump_unsure.saturating_sub(1);
         let unknown = |candidate: u8| {
@@ -786,9 +796,17 @@ impl Replay {
         // Under an excuse the client's velocity is off by about what its move was: take it, and the
         // replay meets the client again within a few ticks. A client that sent no move stayed
         // where it last said (on a boat, say, which the replay doesn't stand on).
+        self.fell = if offset <= EXACT {
+            body.fall_distance
+        } else if tick.flags.is_some_and(|f| f & 1 != 0) {
+            0.0
+        } else {
+            fallen + (last.y - end.y).max(0.0)
+        };
         if self.drift > 0 && offset > 0.0 {
             let p = said.unwrap_or(last);
             body.velocity = body.velocity.add_vector(p.subtract(body.position));
+            body.fall_distance = self.fell;
         }
         match said {
             Some(p) => {
@@ -1694,6 +1712,39 @@ mod tests {
         };
         for (i, step) in steps.iter().enumerate() {
             assert_eq!((step.over.ticks, step.over.gross), (0, 0), "step {i}: {:?}", step.over);
+        }
+    }
+
+    /// A push the server never sent (a riptide, excused) takes a falling client up while the replay
+    /// falls on for that tick: the replay's fall was then longer than the client's, and where the
+    /// client's fall onto powder snow ended just short of the 2.5 blocks the snow holds, the replay
+    /// stood on the snow and the client was in it (the fuzzer's seed 21 at 50000 steps). Whatever
+    /// the push, nothing counts after it.
+    #[test]
+    fn a_fall_after_an_excused_push_is_as_long_as_the_clients() {
+        let snow = (24..=26).flat_map(|x| (15..=34).map(move |z| ([x, 5, z], "minecraft:powder_snow")));
+        for up in (40..=80).map(|v| f64::from(v) / 100.0) {
+            let mut script = vec![(1 | 16, 0.0)];
+            script.resize(60, (1, 0.0));
+            let run = Run {
+                start: Vec3::new(25.5, 5.0, 12.5),
+                script,
+                blocks: snow.clone().collect(),
+                ..Run::walk()
+            };
+            let push = Push {
+                tick: 9,
+                velocity: [0.0, up, 0.2],
+                heard: false,
+                excused: true,
+                taken: true,
+            };
+            let Some(steps) = steps_in(run, |_, _, honest| honest, Some(push)) else {
+                return;
+            };
+            for (i, step) in steps.iter().enumerate().filter(|&(i, _)| i != 9) {
+                assert_eq!(step.over.ticks, 0, "a push of {up} up, tick {i}: {:?}", step.played);
+            }
         }
     }
 
