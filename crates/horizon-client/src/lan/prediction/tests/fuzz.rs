@@ -477,6 +477,86 @@ pub(super) struct Flown {
     pub(super) up: f64,
 }
 
+/// What a player has on it for a whole flight: a beacon's or a potion's effects, and its boots.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Kit {
+    /// Speed's and Slowness's levels.
+    speed: u8,
+    slowness: u8,
+    /// Jump Boost's and Levitation's amplifiers (1: level II).
+    jump_boost: Option<i32>,
+    levitation: Option<i32>,
+    slow_falling: bool,
+    dolphins_grace: bool,
+    weaving: bool,
+    /// Depth Strider's level.
+    depth_strider: u8,
+}
+
+impl Kit {
+    /// Some of it, any of it together: Speed II on blue ice, Jump Boost II under a low ceiling,
+    /// Dolphin's Grace with Depth Strider III in a bubble column.
+    fn some(rng: &mut Rng) -> Self {
+        let mut level = |chance: f64, most: u64| {
+            if rng.chance(chance) {
+                1 + rng.below(most) as u8
+            } else {
+                0
+            }
+        };
+        let (speed, slowness, depth_strider) = (level(0.4, 2), level(0.15, 2), level(0.3, 3));
+        let (jump_boost, levitation) = (level(0.35, 2), level(0.08, 2));
+        Self {
+            speed,
+            slowness,
+            jump_boost: jump_boost.checked_sub(1).map(i32::from),
+            levitation: levitation.checked_sub(1).map(i32::from),
+            slow_falling: rng.chance(0.25),
+            dolphins_grace: rng.chance(0.25),
+            weaving: rng.chance(0.15),
+            depth_strider,
+        }
+    }
+
+    /// On a body: the effects' flags, and the attribute modifiers as the game gives them
+    /// (`MobEffect.addAttributeModifier`: the amount times the level; the enchantment's by level).
+    fn put_on(&self, player: &mut PlayerMotion) {
+        player.status.jump_boost = self.jump_boost;
+        player.status.levitation = self.levitation;
+        player.status.slow_falling = self.slow_falling;
+        player.status.dolphins_grace = self.dolphins_grace;
+        player.status.weaving = self.weaving;
+        let speed = "minecraft:movement_speed";
+        for (attribute, id, amount, operation, level) in [
+            (
+                speed,
+                "minecraft:effect.speed",
+                f64::from(0.2_f32),
+                "add_multiplied_total",
+                self.speed,
+            ),
+            (
+                speed,
+                "minecraft:effect.slowness",
+                f64::from(-0.15_f32),
+                "add_multiplied_total",
+                self.slowness,
+            ),
+            (
+                "minecraft:water_movement_efficiency",
+                "minecraft:enchantment.depth_strider/feet",
+                f64::from(0.333_333_34_f32),
+                "add_value",
+                self.depth_strider,
+            ),
+        ] {
+            player
+                .set_modifier(attribute, id, amount * f64::from(level), operation, level > 0)
+                .unwrap();
+        }
+    }
+}
+
 /// The server's side of one client: its record, replay and levels.
 struct Server {
     record: Record,
@@ -504,6 +584,8 @@ pub(super) struct Flight {
     pub(super) told: Option<u8>,
     /// The blatant check's `kick` and `decay`, where they aren't [`live`]'s.
     pub(super) kick: Option<(f32, f32)>,
+    /// What the player has on it, on the client and on the server alike.
+    kit: Kit,
 }
 
 impl Flight {
@@ -518,6 +600,7 @@ impl Flight {
             cheat,
             told: None,
             kick: None,
+            kit: Kit::default(),
         }
     }
 }
@@ -533,6 +616,7 @@ pub(super) fn fly(sim: &mut Sim<'_>, rng: &mut Rng, flight: &Flight) -> Flown {
         cheat,
         told,
         kick,
+        kit,
     } = *flight;
     let fixture = sim.f;
     let resources = &fixture.motion;
@@ -542,6 +626,7 @@ pub(super) fn fly(sim: &mut Sim<'_>, rng: &mut Rng, flight: &Flight) -> Flown {
         (player.client_side, player.invulnerable, player.glider) = (client_side, true, glider);
         // A server's client ends no glide of its own: the server's flag does.
         player.server_owns_glide = client_side;
+        kit.put_on(&mut player);
         player
     };
     let (mut client, body) = (new(start, true), new(start, false));
@@ -607,6 +692,12 @@ pub(super) fn fly(sim: &mut Sim<'_>, rng: &mut Rng, flight: &Flight) -> Flown {
     // it hears the first of them and last as long. `started` is a start the server hasn't heard.
     let (mut using, mut server_using) = (0..0usize, 0..0usize);
     let mut started: Option<usize> = None;
+    // The use key tapped: the short uses still to come, the tick the next one starts, and whether
+    // the use under way is one the client lets go of itself (ServerboundPlayerActionPacket
+    // RELEASE_USE_ITEM), which ends for the server when it hears that.
+    let (mut taps, mut tap_at, mut let_go) = (0usize, 0usize, false);
+    // A tap started among ticks the server hasn't heard yet.
+    let mut tapped_unheard = false;
     // A use the server heard start late ends late for it too, and the ten ticks the replay is
     // unsure of a use after its end start at a burst's first tick, wherever in it the use ended:
     // until the use is over on both sides and ten ticks after, its ticks may be off.
@@ -746,6 +837,14 @@ pub(super) fn fly(sim: &mut Sim<'_>, rng: &mut Rng, flight: &Flight) -> Flown {
                 client = new(to, true);
                 (server_glide, glide_end, glide_started) = (false, None, false);
             }
+            // A glide the client started before it accepted, the server heard before the accept
+            // (the burst ends here): the replay that starts from the server's copy has it.
+            if std::mem::take(&mut glide_started) && !server_glide {
+                server_glide = true;
+                server.record.changed(tick, Change::Gliding(true));
+                sent.push_back((tick, Change::Gliding(true)));
+            }
+            server.body.fall_flying = server_glide;
             (client.position, client.velocity) = (to, Vec3::ZERO);
             server.body.ticks_frozen = client.ticks_frozen;
             server.record.teleported([to.x, to.y, to.z], false);
@@ -799,18 +898,37 @@ pub(super) fn fly(sim: &mut Sim<'_>, rng: &mut Rng, flight: &Flight) -> Flown {
         }
         let (input, yaw, pitch) = pilot.next(rng, i);
         (client.yaw, client.pitch) = (yaw, pitch);
-        if cheat.is_none() && using.end.max(server_using.end) <= i && rng.chance(chance / 4.0) {
-            // The client's use goes on a few ticks after the server's ends.
-            let length = 5 + rng.below(30) as usize;
-            using = i..i + length + rng.below(7) as usize;
-            started = Some(length);
+        let idle = cheat.is_none() && using.end.max(server_using.end) <= i;
+        if idle && taps == 0 && rng.chance(chance / 4.0) {
+            if rng.chance(0.3) {
+                taps = 2 + rng.below(8) as usize;
+                tap_at = i;
+            } else {
+                // The client's use goes on a few ticks after the server's ends.
+                let length = 5 + rng.below(30) as usize;
+                using = i..i + length + rng.below(7) as usize;
+                (started, let_go) = (Some(length), false);
+                server.record.used();
+                note(
+                    &mut trail,
+                    format!(
+                        "tick {i}: item used for {length}, by the client until {}",
+                        using.end
+                    ),
+                );
+            }
+        }
+        if idle && taps > 0 && i >= tap_at {
+            taps -= 1;
+            let length = 1 + rng.below(4) as usize;
+            using = i..i + length;
+            tap_at = using.end + rng.below(3) as usize;
+            (started, let_go) = (Some(length), true);
+            tapped_unheard |= unheard > 0;
             server.record.used();
             note(
                 &mut trail,
-                format!(
-                    "tick {i}: item used for {length}, by the client until {}",
-                    using.end
-                ),
+                format!("tick {i}: item used for {length} and let go"),
             );
         }
         client.item_use_speed = using.contains(&i).then_some(0.2);
@@ -905,13 +1023,25 @@ pub(super) fn fly(sim: &mut Sim<'_>, rng: &mut Rng, flight: &Flight) -> Flown {
         if server_glide && client.ground.on_ground {
             (server_glide, glide_end) = (false, Some(tick + 1));
         }
+        // The server's own copy of the player glides while its flag says so: a replay that starts
+        // again from it (ticks no longer kept) glides on, as the client does.
+        body.fall_flying = server_glide;
         if let Some(length) = started.take() {
-            server_using = i..i + length;
-            if i > using.start {
-                // The client's use ends when the server says so (LivingEntity.updateUsingItem
-                // completes none on a client), so as much later as the server heard it start.
-                using.end += i - using.start;
-                late_until = server_using.end + 10;
+            if let_go {
+                // Both ends are the client's own: the server's use lasts from when it hears the
+                // start to when it hears the end, and not at all when it hears both together.
+                server_using = i..using.end.max(i);
+                if i > using.start {
+                    late_until = late_until.max(server_using.end + 10);
+                }
+            } else {
+                server_using = i..i + length;
+                if i > using.start {
+                    // The client's use ends when the server says so (LivingEntity.updateUsingItem
+                    // completes none on a client), so as much later as the server heard it start.
+                    using.end += i - using.start;
+                    late_until = server_using.end + 10;
+                }
             }
         }
         // The burst's ticks, and the ten before them the replay is unsure of a use for.
@@ -919,7 +1049,8 @@ pub(super) fn fly(sim: &mut Sim<'_>, rng: &mut Rng, flight: &Flight) -> Flown {
         let within = |r: &std::ops::Range<usize>| {
             !r.is_empty() && r.start < burst.end && burst.start < r.end
         };
-        let in_burst = unplayed > 1 && (within(&using) || within(&server_using));
+        let tapped = std::mem::take(&mut tapped_unheard);
+        let in_burst = unplayed > 1 && (within(&using) || within(&server_using) || tapped);
         if in_burst {
             late_until = late_until.max(using.end.max(server_using.end) + 10);
         }
@@ -970,6 +1101,18 @@ pub(super) fn fly(sim: &mut Sim<'_>, rng: &mut Rng, flight: &Flight) -> Flown {
             replay.excuse();
             continue;
         }
+        // The game excuses a player whose glide the server has, and ticks that aren't gross where
+        // the replay glides (Game::guest_replay). Before the two below, as the game knows nothing
+        // of them.
+        let glides = over.gross == 0
+            && over
+                .at_worst
+                .is_some_and(|p| p.state & Played::GLIDING != 0);
+        if server_glide || glides {
+            flown.glide += over.ticks;
+            replay.excuse();
+            continue;
+        }
         // The game excuses neither of these two: the ticks after them count as any other.
         if late_use && over.gross == 0 {
             flown.late_use += over.ticks;
@@ -984,18 +1127,6 @@ pub(super) fn fly(sim: &mut Sim<'_>, rng: &mut Rng, flight: &Flight) -> Flown {
             flown.lost += over.ticks;
             let level = noise.flag(config, Check::Prediction, over.weight, tick);
             flown.noise = flown.noise.max(level.vl);
-            continue;
-        }
-        // The game excuses a player whose glide the server has, and ticks that aren't gross where
-        // the replay glides (Game::guest_replay). A glide the replay doesn't have needs it: one
-        // under way when the replay starts again (ticks no longer kept, a dismount).
-        let glides = over.gross == 0
-            && over
-                .at_worst
-                .is_some_and(|p| p.state & Played::GLIDING != 0);
-        if server_glide || glides {
-            flown.glide += over.ticks;
-            replay.excuse();
             continue;
         }
         flown.over += over.ticks;
@@ -1068,6 +1199,11 @@ fn an_honest_client_is_never_flagged_wherever_it_goes() {
                 if glider {
                     at.y = f64::from(ROOF - 4);
                 }
+                let kit = if rng.chance(0.5) {
+                    Kit::some(&mut rng)
+                } else {
+                    Kit::default()
+                };
                 let flight = Flight {
                     start: at,
                     ticks: length,
@@ -1077,6 +1213,7 @@ fn an_honest_client_is_never_flagged_wherever_it_goes() {
                     cheat: None,
                     told: None,
                     kick: None,
+                    kit,
                 };
                 let flown = fly(&mut sim, &mut rng, &flight);
                 flights += 1;
@@ -1090,7 +1227,7 @@ fn an_honest_client_is_never_flagged_wherever_it_goes() {
                 noisiest = noisiest.max(flown.noise);
                 if flown.over > 0 || flown.gross > 0 {
                     failed.push(format!(
-                        "seed {seed}, {terrain:?}, flight {flights} from {at:?}: {} ticks over (worst {:.3}), {} gross, blatant VL {}, prediction VL {}, {} setbacks, kicked {:?}\n{}",
+                        "seed {seed}, {terrain:?}, flight {flights} from {at:?} with {kit:?}: {} ticks over (worst {:.3}), {} gross, blatant VL {}, prediction VL {}, {} setbacks, kicked {:?}\n{}",
                         flown.over,
                         flown.worst,
                         flown.gross,
@@ -1232,6 +1369,7 @@ fn a_lying_client_is_sent_back_then_kicked() {
                     cheat: Some(cheat),
                     told: None,
                     kick: None,
+                    kit: Kit::default(),
                 };
                 let flown = fly(scene, &mut rng, &flight);
                 flown_all += 1;
