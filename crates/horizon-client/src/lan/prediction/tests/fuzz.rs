@@ -406,6 +406,9 @@ enum Event {
     /// A ride (boat, minecart, mount) for this many ticks: the hub plays none of it, and the
     /// dismount is a teleport.
     Ride(usize),
+    /// A potion drunk or run out, a beacon's reach entered or left, other boots: what the player
+    /// has on it from now on, sent as its effects and the attributes their modifiers are on.
+    Kit(Kit),
 }
 
 /// A lie a client tells about where its tick ended.
@@ -521,11 +524,7 @@ impl Kit {
     /// On a body: the effects' flags, and the attribute modifiers as the game gives them
     /// (`MobEffect.addAttributeModifier`: the amount times the level; the enchantment's by level).
     fn put_on(&self, player: &mut PlayerMotion) {
-        player.status.jump_boost = self.jump_boost;
-        player.status.levitation = self.levitation;
-        player.status.slow_falling = self.slow_falling;
-        player.status.dolphins_grace = self.dolphins_grace;
-        player.status.weaving = self.weaving;
+        self.effects_on(player);
         let speed = "minecraft:movement_speed";
         for (attribute, id, amount, operation, level) in [
             (
@@ -554,6 +553,26 @@ impl Kit {
                 .set_modifier(attribute, id, amount * f64::from(level), operation, level > 0)
                 .unwrap();
         }
+    }
+}
+
+impl Kit {
+    /// The effects' flags alone (ClientboundUpdateMobEffectPacket, ClientboundRemoveMobEffectPacket).
+    fn effects_on(&self, player: &mut PlayerMotion) {
+        player.status.jump_boost = self.jump_boost;
+        player.status.levitation = self.levitation;
+        player.status.slow_falling = self.slow_falling;
+        player.status.dolphins_grace = self.dolphins_grace;
+        player.status.weaving = self.weaving;
+    }
+}
+
+/// What `change` carries, as the hub takes it when the packet goes out (`Guest::note_change`).
+fn carried(change: Change, body: &PlayerMotion) -> Option<Worn> {
+    match change {
+        Change::Attributes { .. } => Some(Worn::Attributes(Box::new(body.attributes.clone()))),
+        Change::Effects => Some(Worn::Effects(body.status.clone())),
+        _ => None,
     }
 }
 
@@ -657,6 +676,17 @@ pub(super) fn fly(sim: &mut Sim<'_>, rng: &mut Rng, flight: &Flight) -> Flown {
     }
     // The attributes the server sends: its copy's, which no sprint or frost of the client's is in.
     let attributes = server.body.attributes.clone();
+    // As the hub does at a tick's ping (`Hub::anticheat_ping`).
+    for change in [Change::Attributes { sprint: None }, Change::Effects] {
+        server.record.start(carried(change, &server.body).unwrap());
+    }
+    // Each change of what the player has on it: the server tick that sent it, the kit and the
+    // server's attributes from then on. The client takes a change as it was sent.
+    let (mut worn, mut kits) = (kit, Vec::new());
+    // Whether the server has the player sprinting: as the client last said, or stopped since.
+    let (mut heard_sprint, mut server_sprint) = (false, false);
+    // A sprint change the server heard, until its next tick sends the movement speed back.
+    let mut echo = None::<bool>;
     let mut pilot = Pilot::new(rng, steep);
     // The way a cheat walks along z, turned around before the scene's walls.
     let mut heading = 1.0_f64;
@@ -718,7 +748,7 @@ pub(super) fn fly(sim: &mut Sim<'_>, rng: &mut Rng, flight: &Flight) -> Flown {
         flown.ticks = i + 1;
         let tick = i as u64;
         // What the server does this tick.
-        let event = (cheat.is_none() && rng.chance(chance)).then(|| match rng.below(12) {
+        let event = (cheat.is_none() && rng.chance(chance)).then(|| match rng.below(14) {
             0..=2 => Event::Push([
                 rng.range(-0.6, 0.6),
                 rng.range(0.1, 0.5),
@@ -740,7 +770,12 @@ pub(super) fn fly(sim: &mut Sim<'_>, rng: &mut Rng, flight: &Flight) -> Flown {
                 let speed = rng.range(1.0, 3.0);
                 Event::Launch([-yaw.sin() * speed, rng.range(0.0, 1.2), yaw.cos() * speed])
             }
-            _ => Event::Ride(5 + rng.below(40) as usize),
+            11 => Event::Ride(5 + rng.below(40) as usize),
+            _ => Event::Kit(if rng.chance(0.3) {
+                Kit::default()
+            } else {
+                Kit::some(rng)
+            }),
         });
         if let Some(event) = &event {
             note(&mut trail, format!("tick {i}: {event:?}"));
@@ -749,6 +784,22 @@ pub(super) fn fly(sim: &mut Sim<'_>, rng: &mut Rng, flight: &Flight) -> Flown {
             glide_end = None;
             server.record.changed(tick, Change::Gliding(false));
             sent.push_back((tick, Change::Gliding(false)));
+        }
+        // The sprint the server heard changed its own copy of the player (ServerPlayer.setSprinting:
+        // the shared flag and the movement speed's modifier), and both go back to the client with
+        // the tick's others (ServerEntity.sendDirtyEntityData). They reach it ticks later: a
+        // client that has ended the sprint since has it back until the next ones come.
+        for change in echo.take().into_iter().flat_map(|sprint| {
+            let sprint_modifier = Change::Attributes {
+                sprint: Some(sprint),
+            };
+            [Change::Sprinting(sprint), sprint_modifier]
+        }) {
+            server.record.changed(tick, change);
+            if let Some(worn) = carried(change, &server.body) {
+                server.record.wore(worn);
+            }
+            sent.push_back((tick, change));
         }
         match event {
             Some(Event::Push(v)) => {
@@ -760,7 +811,29 @@ pub(super) fn fly(sim: &mut Sim<'_>, rng: &mut Rng, flight: &Flight) -> Flown {
                 server.record.changed(tick, Change::Knockback(k));
                 sent.push_back((tick, Change::Knockback(k)));
             }
+            Some(Event::Kit(new)) => {
+                let old = std::mem::replace(&mut worn, new);
+                new.put_on(&mut server.body);
+                kits.push((tick, new, server.body.attributes.clone()));
+                // The attributes go out when a modifier changed: with the movement speed's, the
+                // sprint modifier as the server has it.
+                let speed = (old.speed, old.slowness) != (new.speed, new.slowness);
+                let mut changes = vec![Change::Effects];
+                if speed || old.depth_strider != new.depth_strider {
+                    changes.push(Change::Attributes {
+                        sprint: speed.then_some(server_sprint),
+                    });
+                }
+                for change in changes {
+                    server.record.changed(tick, change);
+                    if let Some(worn) = carried(change, &server.body) {
+                        server.record.wore(worn);
+                    }
+                    sent.push_back((tick, change));
+                }
+            }
             Some(Event::SprintStopped) => {
+                server_sprint = false;
                 for change in [
                     Change::Sprinting(false),
                     Change::Attributes {
@@ -768,6 +841,9 @@ pub(super) fn fly(sim: &mut Sim<'_>, rng: &mut Rng, flight: &Flight) -> Flown {
                     },
                 ] {
                     server.record.changed(tick, change);
+                    if let Some(worn) = carried(change, &server.body) {
+                        server.record.wore(worn);
+                    }
                     sent.push_back((tick, change));
                 }
             }
@@ -815,11 +891,21 @@ pub(super) fn fly(sim: &mut Sim<'_>, rng: &mut Rng, flight: &Flight) -> Flown {
                         // for its own: a slowdown it gave itself (powder snow's frost) is gone
                         // until its tick gives it again.
                         let sprint = sprint.unwrap_or_else(|| client.has_sprint_modifier());
-                        client.attributes = attributes.clone();
+                        client.attributes = kits
+                            .iter()
+                            .rev()
+                            .find(|kit| kit.0 <= at)
+                            .map_or(&attributes, |kit| &kit.2)
+                            .clone();
                         client.set_sprint_modifier(sprint).unwrap();
                     }
                     Change::Gliding(gliding) => client.fall_flying = gliding,
-                    Change::Effects | Change::Abilities | Change::Teleport => {}
+                    Change::Effects => {
+                        if let Some(kit) = kits.iter().rev().find(|kit| kit.0 <= at) {
+                            kit.1.effects_on(client);
+                        }
+                    }
+                    Change::Abilities | Change::Teleport => {}
                 }
             }
         };
@@ -836,6 +922,11 @@ pub(super) fn fly(sim: &mut Sim<'_>, rng: &mut Rng, flight: &Flight) -> Flown {
             if dismounted {
                 client = new(to, true);
                 (server_glide, glide_end, glide_started) = (false, None, false);
+                // What it had on it when the teleport was sent, it still has.
+                if let Some(kit) = kits.iter().rev().find(|kit| kit.0 <= at) {
+                    kit.1.effects_on(&mut client);
+                    client.attributes = kit.2.clone();
+                }
             }
             // A glide the client started before it accepted, the server heard before the accept
             // (the burst ends here): the replay that starts from the server's copy has it.
@@ -862,7 +953,7 @@ pub(super) fn fly(sim: &mut Sim<'_>, rng: &mut Rng, flight: &Flight) -> Flown {
                 });
             let excused = !dismounted && replay.excused();
             if !finished {
-                *replay = Replay::new(body, &restart);
+                *replay = Replay::new(body, &restart).dressed(record);
             }
             replay.restart(&restart);
             if excused {
@@ -999,6 +1090,10 @@ pub(super) fn fly(sim: &mut Sim<'_>, rng: &mut Rng, flight: &Flight) -> Flown {
         flown.up = flown.up.max(p.y - start.y);
         server.record.tick_end(said, sprinting);
         unplayed += 1;
+        if sprinting != heard_sprint {
+            (heard_sprint, server_sprint) = (sprinting, sprinting);
+            echo = Some(sprinting);
+        }
         // The server hears the tick now, or later with others.
         if unheard > 0 {
             unheard -= 1;
