@@ -1120,21 +1120,40 @@ fn attacks_as_a_vanilla_client_sends_them_are_never_flagged() {
 }
 
 /// What `combat` makes of the attacks no vanilla client sends: an attack without its swing is
-/// flagged when its tick ends, and a second entity in one tick at once, however the packets are
-/// ordered or batched. From its setback on, the attacks are dropped.
+/// flagged when its tick ends, or when the next attack comes in a tick that never ends
+/// (ServerboundClientTickEndPacket withheld, which was never counted), and a second entity in one
+/// tick at once, however the packets are ordered or batched. From its setback on, the attacks are
+/// dropped.
 #[test]
 fn attacks_no_vanilla_client_sends_are_flagged_and_then_dropped() {
     let Some(f) = fixture() else {
         return;
     };
-    for aura in ["no swing", "two targets", "two targets, swings last"] {
+    for aura in [
+        "no swing",
+        "no swing, ticks never ended",
+        "two targets",
+        "two targets, swings last",
+    ] {
         let mut world = scene(f, Yard::Bare, &mut Rng::new(0));
         let mut bench = Bench::new(f, &mut world, Vec3::new(20.5, 5.0, 20.5));
         let (mut hits, mut flagged_by) = (0u32, None);
         for i in 0..60u64 {
-            let (packets, _) = bench.step(0, i as f32, Claim::Honest, 0);
+            let (mut packets, _) = bench.step(0, i as f32, Claim::Honest, 0);
             let mut stream = match aura {
                 "no swing" => vec![S::Attack(play::Attack { id: 7 })],
+                // Turning on the spot: a position without a tick's end between is refused.
+                "no swing, ticks never ended" => {
+                    packets.clear();
+                    vec![
+                        S::Attack(play::Attack { id: 7 }),
+                        S::MovePlayerRot(play::MovePlayerRot {
+                            yaw: i as f32,
+                            pitch: 0.0,
+                            flags: 1,
+                        }),
+                    ]
+                }
                 "two targets" => vec![
                     S::Attack(play::Attack { id: 7 }),
                     S::Punch(Empty),
@@ -1205,4 +1224,28 @@ fn drain_attacks(bench: &mut Bench) -> u32 {
         }
     }
     attacks
+}
+
+/// A client that never ends its ticks (ServerboundClientTickEndPacket withheld: the timer's balance,
+/// the replay's record and the swing count all go by it) cannot move: its second position is
+/// refused as vanilla refuses two in one tick, with a kick.
+#[test]
+fn a_client_that_never_ends_its_ticks_cannot_move() {
+    let Some(f) = fixture() else {
+        return;
+    };
+    let mut world = scene(f, Yard::Bare, &mut Rng::new(0));
+    let start = Vec3::new(20.5, 5.0, 20.5);
+    let mut bench = Bench::new(f, &mut world, start);
+    bench.hub.set_anticheat(recording());
+    let mut ticks = 0;
+    while bench.kicked().is_none() && ticks < 10 {
+        let (mut packets, _) = bench.step(FORWARD | SPRINT, 0.0, Claim::Honest, 0);
+        packets.retain(|packet| !matches!(packet, S::ClientTickEnd(_)));
+        bench.serve(packets);
+        ticks += 1;
+    }
+    assert_eq!(ticks, 2, "kicked: {:?}", bench.kicked());
+    let moved = bench.hub.guests[0].position[2] - start.z;
+    assert!((0.0..0.3).contains(&moved), "moved {moved}");
 }
