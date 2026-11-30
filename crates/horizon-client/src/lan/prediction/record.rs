@@ -13,6 +13,8 @@
 //! the last server tick it had handled: every change of that server tick or an earlier one was in effect
 //! during the client tick, none of a later one.
 
+use crate::effects::StatusFlags;
+use horizon_world::attributes::live::{Identities, LiveAttributes};
 use std::collections::VecDeque;
 
 /// Client ticks kept: two seconds at 20 a second.
@@ -41,8 +43,8 @@ pub enum Change {
     Velocity([f64; 3]),
     /// ClientboundExplodePacket's player knockback, added to the velocity.
     Knockback([f64; 3]),
-    /// ClientboundUpdateAttributesPacket for the player itself: the server's attributes as they
-    /// are when the replay reaches it, but for the movement speed's sprint modifier, which the
+    /// ClientboundUpdateAttributesPacket for the player itself: the server's attributes as the
+    /// packet left them ([`Worn`]), but for the movement speed's sprint modifier, which the
     /// client's sprinting decides: `sprint` is whether the packet had it when it carried the
     /// movement speed (the client takes the modifiers as sent, so a sprint modifier the packet
     /// lacks is gone while the client sprints), None when it didn't (the client keeps its own).
@@ -57,8 +59,8 @@ pub enum Change {
     /// along the ground, without the ground's friction, until the server's flag reaches it.
     Gliding(bool),
     /// ClientboundUpdateMobEffectPacket or ClientboundRemoveMobEffectPacket for the player itself:
-    /// the server's effects, as they are when the replay reaches it. (Their attribute modifiers
-    /// are the server's: they reach the client as attributes.)
+    /// the server's effects as they were with it ([`Worn`]). (Their attribute modifiers are the
+    /// server's: they reach the client as attributes.)
     Effects,
     /// ClientboundPlayerAbilitiesPacket (a game mode, flight given or taken), or the player's chest
     /// slot (a glider put on or taken off): the replay takes these from the server every tick, so a
@@ -68,6 +70,33 @@ pub enum Change {
     /// the server sent before it, which the client had when it accepted it, from what it sent
     /// after, which the client takes where the teleport put it ([`Record::teleported`]).
     Teleport,
+}
+
+/// What a change left the client with. The server's own copy of the player goes on changing, and
+/// the client may be ticks from handling the change: with two of them on the way to it, the
+/// server's copy has the later one's where the client still has the earlier one's.
+#[derive(Clone)]
+pub enum Worn {
+    /// [`Change::Attributes`]: the player's attributes when the packet went out.
+    Attributes(Box<LiveAttributes<Box<dyn Identities>>>),
+    /// [`Change::Effects`]: the flags of the player's effects with it.
+    Effects(StatusFlags),
+}
+
+impl Worn {
+    /// Its place in [`Record::had`].
+    fn kind(&self) -> usize {
+        usize::from(matches!(self, Self::Effects(_)))
+    }
+}
+
+impl std::fmt::Debug for Worn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Attributes(_) => "Attributes",
+            Self::Effects(_) => "Effects",
+        })
+    }
 }
 
 /// A teleport the client accepted: the replay starts again from it.
@@ -129,6 +158,11 @@ pub struct Record {
     changed: u64,
     /// Changes heard before the last teleport sent ([`Change::Teleport`]), until one is accepted.
     teleport: Option<u64>,
+    /// What the changes carried, each with the changes heard before its own and the server tick
+    /// that sent it, oldest first, until every kept tick has seen it.
+    worn: VecDeque<(u64, u64, Worn)>,
+    /// What the client had on before those: its attributes, and its effects.
+    had: [Option<Worn>; 2],
     /// The blocks the server changed near the player (None: an entity it stopped showing the player
     /// from near it, which counts wherever the player has gone since), with the server tick that sent
     /// each, until every kept tick has seen them.
@@ -201,6 +235,9 @@ impl Record {
             while self.near.front().is_some_and(|&(sent, _)| sent <= seen) {
                 self.near.pop_front();
             }
+            while self.worn.front().is_some_and(|worn| worn.1 <= seen) {
+                self.drop_worn();
+            }
             self.near_dropped = self.near_dropped.filter(|&sent| sent > seen);
         }
         self.ticks.back().expect("just pushed")
@@ -255,6 +292,74 @@ impl Record {
         }
         self.changes.push_back((server_tick, change));
         self.changed += 1;
+    }
+
+    /// What the change last heard carried.
+    pub fn wore(&mut self, worn: Worn) {
+        let (Some(change), Some(&(sent, _))) = (self.changed.checked_sub(1), self.changes.back())
+        else {
+            return;
+        };
+        // No more of them than changes.
+        if self.worn.len() == CHANGES_KEPT {
+            self.drop_worn();
+        }
+        self.worn.push_back((change, sent, worn));
+    }
+
+    /// The oldest of what the changes carried is what the client had before the rest.
+    fn drop_worn(&mut self) {
+        if let Some((_, _, old)) = self.worn.pop_front() {
+            let kind = old.kind();
+            self.had[kind] = Some(old);
+        }
+    }
+
+    /// Whether what the client had on before the changes kept is known, of both kinds.
+    pub fn started(&self) -> bool {
+        self.had.iter().all(Option::is_some)
+    }
+
+    /// What the client has on with no change on its way to it, where that isn't known yet: the
+    /// server's own.
+    pub fn start(&mut self, worn: Worn) {
+        let kind = worn.kind();
+        self.had[kind].get_or_insert(worn);
+    }
+
+    /// What `change`, heard after `before` others, carried, where that is known. One no longer
+    /// kept: the last of its kind that isn't, which every kept tick had seen.
+    pub fn worn(&self, before: u64, change: Change) -> Option<&Worn> {
+        let kind = match change {
+            Change::Attributes { .. } => 0,
+            Change::Effects => 1,
+            _ => return None,
+        };
+        match self.worn.binary_search_by_key(&before, |worn| worn.0) {
+            Ok(found) => Some(&self.worn[found].2),
+            Err(0) => self.had[kind].as_ref(),
+            Err(_) => None,
+        }
+    }
+
+    /// What a client that had handled the first `changed` changes still had on, where a later
+    /// change is to give it something else: of each kind a later one carried, what the last one
+    /// before them did, where that is known.
+    pub fn worn_at(&self, changed: u64) -> impl Iterator<Item = &Worn> {
+        let later = self.worn.partition_point(|worn| worn.0 < changed);
+        (0..2).filter_map(move |kind| {
+            let of_kind = |worn: &&(u64, u64, Worn)| worn.2.kind() == kind;
+            self.worn.range(later..).find(of_kind)?;
+            let last = self.worn.range(..later).rev().find(of_kind);
+            last.map(|worn| &worn.2).or(self.had[kind].as_ref())
+        })
+    }
+
+    /// The client makes its player anew (a respawn after a death): it has nothing on of what the
+    /// changes so far carried.
+    pub fn made_anew(&mut self) {
+        self.worn.clear();
+        self.had = [None, None];
     }
 
     /// Changes heard since the record began.
@@ -550,6 +655,65 @@ mod tests {
         assert!(r.pong(5, 6));
         r.tick_end(0, false);
         assert_eq!(r.changes_seen(), 3);
+    }
+
+    /// A client two changes of its effects behind: each is found by its place among the changes,
+    /// and one that starts between them still has the first one's.
+    #[test]
+    fn what_a_change_carried_is_kept_with_its_place() {
+        let effects = |slow_falling| {
+            Worn::Effects(StatusFlags {
+                slow_falling,
+                ..StatusFlags::default()
+            })
+        };
+        let slow = |worn: Option<&Worn>| match worn {
+            Some(Worn::Effects(status)) => Some(status.slow_falling),
+            _ => None,
+        };
+        let mut r = Record::default();
+        r.wore(effects(true));
+        assert!(r.worn(0, Change::Effects).is_none(), "no change heard yet");
+        r.changed(3, Change::Effects);
+        r.wore(effects(true));
+        r.changed(4, Change::Velocity([0.0, 0.4, 0.0]));
+        r.changed(5, Change::Effects);
+        r.wore(effects(false));
+        assert_eq!(
+            [0, 1, 2, 3].map(|n| slow(r.worn(n, Change::Effects))),
+            [Some(true), None, Some(false), None]
+        );
+        assert!(r.worn(0, Change::Velocity([0.0; 3])).is_none());
+        // Handled none: what it had before the first is unknown, until it is told. One or two:
+        // the first one's, the third still to come. All three: it has what the server has.
+        assert_eq!(r.worn_at(0).count(), 0);
+        assert_eq!(slow(r.worn_at(1).next()), Some(true));
+        assert_eq!(slow(r.worn_at(2).next()), Some(true));
+        assert_eq!(r.worn_at(3).count(), 0);
+        assert!(!r.started());
+        r.start(effects(false));
+        r.start(effects(true));
+        assert_eq!(slow(r.worn_at(0).next()), Some(false));
+        assert_eq!(r.worn_at(3).count(), 0);
+        r.made_anew();
+        assert!(r.worn(0, Change::Effects).is_none() && r.worn_at(2).count() == 0);
+        // Kept until every kept tick has seen it: then it is what the client had before the rest,
+        // and a replay that hasn't applied it yet still finds it.
+        r.changed(6, Change::Effects);
+        r.wore(effects(true));
+        r.changed(8, Change::Effects);
+        r.wore(effects(false));
+        assert!(r.pong(6, 8));
+        r.tick_end(0, false);
+        assert_eq!(slow(r.worn(3, Change::Effects)), Some(true));
+        assert_eq!(slow(r.worn(4, Change::Effects)), Some(false));
+        assert_eq!(slow(r.worn_at(4).next()), Some(true));
+        assert!(r.pong(8, 8));
+        for _ in 0..=KEPT {
+            r.tick_end(0, false);
+        }
+        assert_eq!(slow(r.worn(4, Change::Effects)), Some(false));
+        assert_eq!(r.worn_at(4).count(), 0);
     }
 
     #[test]

@@ -116,7 +116,7 @@ impl Game<'_> {
                             excused |= replay.excused();
                             finished.then_some(replay)
                         })
-                        .unwrap_or_else(|| Box::new(Replay::new(server, &restart)));
+                        .unwrap_or_else(|| Box::new(Replay::new(server, &restart).dressed(record)));
                     replay.restart(&restart);
                     if excused {
                         replay.excuse();

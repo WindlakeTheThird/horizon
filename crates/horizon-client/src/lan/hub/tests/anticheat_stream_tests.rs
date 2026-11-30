@@ -557,7 +557,7 @@ impl<'a> Bench<'a> {
                         excused |= replay.excused();
                         finished.then_some(replay)
                     })
-                    .unwrap_or_else(|| Box::new(Replay::new(server, &restart)));
+                    .unwrap_or_else(|| Box::new(Replay::new(server, &restart).dressed(record)));
                 replay.restart(&restart);
                 if excused {
                     replay.excuse();
@@ -1248,4 +1248,70 @@ fn a_client_that_never_ends_its_ticks_cannot_move() {
     assert_eq!(ticks, 2, "kicked: {:?}", bench.kicked());
     let moved = bench.hub.guests[0].position[2] - start.z;
     assert!((0.0..0.3).contains(&moved), "moved {moved}");
+}
+
+/// The packets that change a player's effects and attributes go into its record with what each
+/// left the client with. The server's copy of the player has moved on by the time the replay
+/// reaches them (here by the tick's ping: the effect gone again, the modifier off).
+#[test]
+fn effects_and_attributes_are_recorded_as_their_packets_left_them() {
+    use crate::lan::prediction::record::{Change, Worn};
+    let Some(f) = fixture() else {
+        return;
+    };
+    let mut world = scene(f, Yard::Bare, &mut Rng::new(0));
+    let start = Vec3::new(20.5, 5.0, 20.5);
+    let mut bench = Bench::new(f, &mut world, start);
+    bench.hub.set_anticheat(recording());
+    let (speed, modifier) = ("minecraft:movement_speed", "minecraft:effect.speed");
+    bench.hub.guests.update(0, |g| {
+        g.record.get_or_insert_default();
+        let id = g.entity_id;
+        g.effects
+            .add(crate::effects::EffectInstance::new("slow_falling", 100, 0));
+        g.send(&C::UpdateMobEffect(play::UpdateMobEffect {
+            id,
+            effect: 0,
+            amplifier: 0,
+            duration: 100,
+            flags: 0,
+        }));
+        g.effects.list.clear();
+        g.send(&C::RemoveMobEffect(play::RemoveMobEffect { id, effect: 0 }));
+        let mut body = Box::new(PlayerMotion::new(&f.motion, start).unwrap());
+        body.set_modifier(speed, modifier, 0.4, "add_multiplied_total", true)
+            .unwrap();
+        g.motion = Some(body);
+        g.send(&C::UpdateAttributes(play::UpdateAttributes {
+            id,
+            values: Vec::new(),
+        }));
+        let body = g.motion.as_mut().unwrap();
+        body.set_modifier(speed, modifier, 0.4, "add_multiplied_total", false)
+            .unwrap();
+    });
+    bench.hub.anticheat_ping();
+    let record = bench.hub.guests[0].record.as_deref().unwrap();
+    let last = record.changes();
+    let slow = |change| match record.worn(change, Change::Effects) {
+        Some(Worn::Effects(status)) => Some(status.slow_falling),
+        _ => None,
+    };
+    assert_eq!([slow(last - 3), slow(last - 2)], [Some(true), Some(false)]);
+    let attributes = Change::Attributes { sprint: None };
+    let Some(Worn::Attributes(sent)) = record.worn(last - 1, attributes) else {
+        panic!("the attributes' packet carried nothing");
+    };
+    let (mut sent, key) = ((**sent).clone(), sent.key(speed));
+    assert!(sent.has_modifier(key, modifier).unwrap());
+    // A dead player's client makes its player anew when it respawns: what the packets so far
+    // left it with is gone, and the record starts over with the body the server gives it.
+    assert!(record.started());
+    bench.hub.guests.update(0, |g| g.dead = true);
+    bench.hub.anticheat_ping();
+    let record = bench.hub.guests[0].record.as_deref().unwrap();
+    assert!(record.worn(last - 1, attributes).is_none() && !record.started());
+    bench.hub.guests.update(0, |g| g.dead = false);
+    bench.hub.anticheat_ping();
+    assert!(bench.hub.guests[0].record.as_deref().unwrap().started());
 }

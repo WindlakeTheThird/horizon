@@ -1,7 +1,7 @@
 //! A remote player: connection, position, chunk and entity views, and the
 //! player state (inventory, health, game mode) that the host's gameplay code
 //! operates on when it acts for them.
-use super::prediction::record::{Change, Record};
+use super::prediction::record::{Change, Record, Worn};
 use super::{Joined, PlayerSender, entity::Tracker};
 use crate::{
     items::ItemStack,
@@ -351,8 +351,9 @@ pub struct Guest {
     pub client_sprinting: bool,
     /// The movement prediction's replay of the client's own moves (only while it runs).
     pub replay: Option<Box<super::prediction::Replay>>,
-    /// What the server sent this tick that changes how the client moves (only while it records).
-    pub changes: std::sync::Mutex<Vec<Change>>,
+    /// What the server sent this tick that changes how the client moves, each with what it left
+    /// the client with (only while it records).
+    pub changes: std::sync::Mutex<Vec<(Change, Option<Worn>)>>,
     /// The pings sent to it that its client has not answered (`player_pong` hears only those).
     pub pings: std::sync::Mutex<super::ping_ledger::PingLedger>,
     /// It accepted a move since the last entity range checks
@@ -1069,7 +1070,7 @@ impl Guest {
                     self.changes
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .push(Change::Gliding(flags < 0));
+                        .push((Change::Gliding(flags < 0), None));
                     Change::Sprinting(flags & 0x08 != 0)
                 }
                 _ => return,
@@ -1084,10 +1085,26 @@ impl Guest {
             C::PlayerPosition(_) => Change::Teleport,
             _ => return,
         };
+        // As the packet has them: the body's attributes were just sent from, and the effects are
+        // the ones the packet is one of (the body's flags follow on the player's next turn).
+        let worn = match change {
+            Change::Attributes { .. } => self
+                .motion
+                .as_ref()
+                .map(|m| Worn::Attributes(Box::new(m.attributes.clone()))),
+            Change::Effects => Some(Worn::Effects(crate::effects::StatusFlags {
+                protection: self
+                    .motion
+                    .as_ref()
+                    .map_or_else(Vec::new, |m| m.status.protection.clone()),
+                ..self.effects.status()
+            })),
+            _ => None,
+        };
         self.changes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(change);
+            .push((change, worn));
     }
     /// `Entity.stopRiding`: out of the vehicle it rode.
     pub fn stop_riding(&mut self) {

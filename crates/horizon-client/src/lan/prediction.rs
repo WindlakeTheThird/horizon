@@ -24,7 +24,7 @@ use std::collections::VecDeque;
 pub mod record;
 
 use horizon_core::geometry::Vec3;
-use record::{Change, ClientTick, KEPT, Record, Restart};
+use record::{Change, ClientTick, KEPT, Record, Restart, Worn};
 
 use super::guest::Guest;
 use crate::motion::PlayerMotion;
@@ -354,9 +354,40 @@ impl Replay {
             // among it moves the client after the replay's moves agree with it again.
             changed: record.changes_seen(),
         };
-        let mut replay = Self::new(server, &restart);
+        let mut replay = Self::new(server, &restart).dressed(record);
         replay.excuse();
         replay
+    }
+
+    /// A replay made from the server's copy of the player has on what the server has by now. The
+    /// client had what it had handled, with changes sent since still to reach it (a teleport is
+    /// accepted ticks after it was sent): the replay takes what the last change before those
+    /// carried, and they are applied as they reach the client. Played with the later one's from
+    /// the start, a potion drunk as a ride ended had the replay ahead of the client on every tick
+    /// until the client had it too.
+    #[must_use]
+    pub fn dressed(mut self, record: &Record) -> Self {
+        for worn in record.worn_at(self.applied) {
+            self.wear(worn, None);
+        }
+        self
+    }
+
+    /// What a change carried, on the body. ClientPacketListener.handleUpdateAttributes: the client
+    /// takes the modifiers of the attributes sent, the sprint modifier included (`sprint`: whether
+    /// the packet had it, None when it left the movement speed out), and goes on sprinting or not
+    /// as it was (a sprint modifier gone while it sprints stays gone until it stops); an attribute
+    /// not sent keeps its own.
+    fn wear(&mut self, worn: &Worn, sprint: Option<bool>) {
+        let body = &mut self.body;
+        match worn {
+            Worn::Attributes(attributes) => {
+                let sprint = sprint.unwrap_or_else(|| body.has_sprint_modifier());
+                body.attributes = (**attributes).clone();
+                let _ = body.set_sprint_modifier(sprint);
+            }
+            Worn::Effects(status) => body.status = status.clone(),
+        }
     }
 
     /// Goes on from another teleport the client accepted: what the client keeps through it (its jump
@@ -443,7 +474,7 @@ impl Replay {
         };
         let left = usize::try_from(restart.changed.saturating_sub(self.applied)).unwrap_or(0);
         for &(_, change) in changes.take(left) {
-            self.apply(change, server);
+            self.apply(change, record.worn(self.applied, change), server);
             self.applied += 1;
         }
         self.kept = true;
@@ -469,7 +500,7 @@ impl Replay {
             while let Some(&&(sent, change)) = changes.peek()
                 && tick.seen.is_some_and(|seen| sent <= seen)
             {
-                self.apply(change, server);
+                self.apply(change, record.worn(self.applied, change), server);
                 self.applied += 1;
                 changes.next();
             }
@@ -599,18 +630,24 @@ impl Replay {
         [self.agreed.x, self.agreed.y, self.agreed.z]
     }
 
-    /// The client handling a change the server sent.
-    fn apply(&mut self, change: Change, server: &PlayerMotion) {
+    /// The client handling a change the server sent, with what it carried (`worn`): the server's
+    /// own by now where that isn't kept. Two changes of the player's effects two ticks apart,
+    /// both on their way to the client, each gave the replay the later one's: Slow Falling the
+    /// client didn't have yet, a landing a tick late and the jump from it missed, which is gross.
+    fn apply(&mut self, change: Change, worn: Option<&Worn>, server: &PlayerMotion) {
+        match (change, worn) {
+            (Change::Attributes { sprint }, Some(worn @ Worn::Attributes(_))) => {
+                return self.wear(worn, sprint);
+            }
+            (Change::Effects, Some(worn @ Worn::Effects(_))) => return self.wear(worn, None),
+            _ => {}
+        }
         let body = &mut self.body;
         let vector = |v: [f64; 3]| Vec3::new(v[0], v[1], v[2]);
         match change {
             Change::Velocity(v) => body.velocity = vector(v),
             Change::Knockback(k) => body.velocity = body.velocity.add_vector(vector(k)),
             Change::Attributes { sprint } => {
-                // ClientPacketListener.handleUpdateAttributes: the client takes the modifiers of
-                // the attributes sent, the sprint modifier included, and goes on sprinting or not
-                // as it was (a sprint modifier gone while it sprints stays gone until it stops);
-                // an attribute not sent keeps its own.
                 let sprint = sprint.unwrap_or_else(|| body.has_sprint_modifier());
                 body.attributes = server.attributes.clone();
                 let _ = body.set_sprint_modifier(sprint);
@@ -1381,6 +1418,140 @@ mod tests {
             assert_eq!(over, Over::default(), "tick {tick}: {played}");
         }
         assert!(highest > 0.5, "the knockback threw the client {highest} up");
+    }
+
+    /// Jump Boost given and taken away again two server ticks later, with the client three ticks
+    /// behind: it jumps with the effect on the two ticks between its handling of the two. The
+    /// replay took the server's effects as they were by then, without it, and jumped lower than
+    /// the client (the fuzzer's seed 55 at 50000 steps: Slow Falling a tick early, a landing late
+    /// and a jump missed, 0.41 off and gross). Whenever the two come, every tick is exact.
+    #[test]
+    fn effects_changed_twice_on_the_way_to_the_client_are_each_played_as_sent() {
+        let Some(fixture) = crate::test_fixtures::vanilla() else {
+            return;
+        };
+        for given in 8..22u64 {
+            let mut scene = floor(fixture);
+            let start = Vec3::new(20.5, 5.0, 12.5);
+            let mut client = PlayerMotion::new(&fixture.motion, start).unwrap();
+            client.client_side = true;
+            let mut server = PlayerMotion::new(&fixture.motion, start).unwrap();
+            let mut record = Record::default();
+            record.teleported([start.x, start.y, start.z], false);
+            let mut replay = Replay::new(&server, &record.take_restart().unwrap());
+            for tick in 0..40u64 {
+                for (at, boost) in [(given, Some(1)), (given + 2, None)] {
+                    if tick == at {
+                        server.status.jump_boost = boost;
+                        record.changed(tick, Change::Effects);
+                        record.wore(Worn::Effects(server.status.clone()));
+                    }
+                    if tick == at + 3 {
+                        client.status.jump_boost = boost;
+                    }
+                }
+                record.pinged(tick);
+                if let Some(handled) = tick.checked_sub(3) {
+                    assert!(record.pong(handled, tick));
+                }
+                // Forward and jump held.
+                within(fixture, &mut scene, &mut client, |w| {
+                    w.controlled_simulation_tick(keys(17)).unwrap()
+                });
+                let p = client.position;
+                let ground = u8::from(client.ground.on_ground);
+                record.moved(Some([p.x, p.y, p.z]), Some((0.0, 0.0)), ground);
+                record.tick_end(17, client.sprinting);
+                let over = replay
+                    .catch_up(&record, &server, 0.03, |b, keys, sprinting| {
+                        within(fixture, &mut scene, b, |w| w.replayed_tick(keys, sprinting))
+                    })
+                    .unwrap();
+                let played = replay.ticks.back().unwrap();
+                assert!(
+                    over == Over::default() && played.offset <= EXACT,
+                    "given on tick {given}, tick {tick}: {}",
+                    played.describe()
+                );
+            }
+        }
+    }
+
+    /// A potion drunk as a ride ends: the dismount's teleport goes out on tick 10 and Speed II's
+    /// modifier on tick 12; the client, three ticks behind, accepts the teleport on tick 13 and
+    /// has the speed from tick 15. The game keeps no replay through a ride and makes one at the
+    /// accept from the server's copy of the player, which has the speed by then: it walked the two
+    /// ticks between faster than the client did, and they counted.
+    #[test]
+    fn attributes_sent_before_a_teleports_accept_are_played_once_the_client_has_them() {
+        let Some(fixture) = crate::test_fixtures::vanilla() else {
+            return;
+        };
+        let mut scene = floor(fixture);
+        let (start, to) = (Vec3::new(20.5, 5.0, 12.5), Vec3::new(20.5, 5.0, 20.5));
+        let mut client = PlayerMotion::new(&fixture.motion, start).unwrap();
+        client.client_side = true;
+        let mut server = PlayerMotion::new(&fixture.motion, start).unwrap();
+        let mut record = Record::default();
+        record.start(Worn::Attributes(Box::new(server.attributes.clone())));
+        let mut replay = None::<Replay>;
+        for tick in 0..30u64 {
+            // The server: the teleport on tick 10, the attributes with Speed II's modifier on
+            // tick 12.
+            if tick == 10 {
+                record.changed(tick, Change::Teleport);
+            }
+            if tick == 12 {
+                let (speed, id) = ("minecraft:movement_speed", "minecraft:effect.speed");
+                server
+                    .set_modifier(speed, id, 0.4, "add_multiplied_total", true)
+                    .unwrap();
+                let sprint = Some(false);
+                record.changed(tick, Change::Attributes { sprint });
+                record.wore(Worn::Attributes(Box::new(server.attributes.clone())));
+            }
+            record.pinged(tick);
+            if let Some(handled) = tick.checked_sub(3) {
+                if handled == 10 {
+                    (client.position, client.velocity) = (to, Vec3::ZERO);
+                    record.teleported([to.x, to.y, to.z], false);
+                    let restart = record.take_restart().unwrap();
+                    // As the game makes the replay at a teleport it kept none up to
+                    // (Game::guest_replay).
+                    let mut new = Replay::new(&server, &restart).dressed(&record);
+                    new.restart(&restart);
+                    replay = Some(new);
+                }
+                if handled == 12 {
+                    client.attributes = server.attributes.clone();
+                }
+                assert!(record.pong(handled, tick));
+            }
+            // It walks on from where the teleport put it.
+            let input = u8::from(replay.is_some());
+            within(fixture, &mut scene, &mut client, |w| {
+                w.controlled_simulation_tick(keys(input)).unwrap()
+            });
+            let p = client.position;
+            let ground = u8::from(client.ground.on_ground);
+            record.moved(Some([p.x, p.y, p.z]), Some((0.0, 0.0)), ground);
+            record.tick_end(input, client.sprinting);
+            let Some(replay) = replay.as_mut() else {
+                continue;
+            };
+            let over = replay
+                .catch_up(&record, &server, 0.03, |b, keys, sprinting| {
+                    within(fixture, &mut scene, b, |w| w.replayed_tick(keys, sprinting))
+                })
+                .unwrap();
+            let played = replay.ticks.back().unwrap();
+            assert!(
+                over == Over::default() && played.offset <= EXACT,
+                "tick {tick}: {}",
+                played.describe()
+            );
+        }
+        assert!(client.position.z > to.z + 2.0, "the client walked on");
     }
 
     /// The teleports of `teleport` (the tick, where to, and a knockback sent right after it) on a
