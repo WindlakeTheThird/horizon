@@ -667,7 +667,8 @@ impl Replay {
         // which is the better guess where the tick lands the same either way (no keys held): the
         // ground it started on slows the tick after it.
         let fresh = std::mem::take(&mut self.fresh);
-        if fresh && !std::mem::take(&mut self.kept) {
+        let kept = fresh && std::mem::take(&mut self.kept);
+        if fresh && !kept {
             self.body.ground.on_ground = tick.flags.is_some_and(|f| f & 1 != 0);
         }
         let server_use = server
@@ -711,7 +712,14 @@ impl Replay {
         } else {
             let mut best: Option<(f64, u8, Box<PlayerMotion>)> = None;
             let mut last_won: Option<(f64, u8)> = None;
+            // The first to land exactly is taken, and two can: on the ground and using an item,
+            // a client starts to walk by as much as one in the air that uses none (a tenth of a
+            // block a tick, slowed to a fifth, is the air's 0.02), and only the tick after tells
+            // them apart, by the ground's friction. A body that played the ticks before the
+            // teleport stands as the client did: the guesses that keep its ground come first.
             let mut candidates = (0..16u8)
+                .filter(|c| !kept || c & 1 == 0)
+                .chain((0..16u8).filter(|c| kept && c & 1 != 0))
                 .filter(|&c| c == 0 || [1, 2, 4, 8].into_iter().all(|b| c & b == 0 || unknown(b)))
                 .peekable();
             while let Some(candidate) = candidates.next() {
@@ -1782,6 +1790,34 @@ mod tests {
             };
             for (i, step) in steps.iter().enumerate().filter(|&(i, _)| i != 9) {
                 assert_eq!(step.over.ticks, 0, "a push of {up} up, tick {i}: {:?}", step.played);
+            }
+        }
+    }
+
+    /// A teleport accepted while the client uses an item the server's use of has just ended: the
+    /// tick after it, the client starts to walk on the ground, slowed by the use, by exactly as
+    /// much as it would in the air without one. The replay took the air, the first of the two it
+    /// tried, and was a hundredth of a block off on the ticks after, without the ground's
+    /// friction; with a sprint or a jump begun then, a tenth and more, which counted (the
+    /// fuzzer's seeds 1, 34 and 55 at 50000 steps). Whenever the use ends, every tick is exact.
+    #[test]
+    fn a_use_through_a_teleport_is_played_on_the_ground() {
+        for end in 22..=26 {
+            let run = Run {
+                script: vec![(1 | 64, 0.0); 45],
+                item_use: Some((10..end, 10..21)),
+                teleport: Some((18, 21)),
+                ..Run::walk()
+            };
+            let Some(steps) = steps_in(run, |_, _, honest| honest, None) else {
+                return;
+            };
+            for (i, step) in steps.iter().enumerate() {
+                assert!(
+                    step.played.offset <= EXACT,
+                    "a use until {end}, step {i}: {:?}",
+                    step.played
+                );
             }
         }
     }
