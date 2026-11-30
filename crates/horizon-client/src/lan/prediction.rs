@@ -457,7 +457,8 @@ impl Replay {
                 self.applied += 1;
                 changes.next();
             }
-            let played = self.play(tick, server, &mut run)?;
+            let before_use = record.before_use(self.played);
+            let played = self.play(tick, server, before_use, &mut run)?;
             let offset = played.offset;
             // A tick that agrees only with the velocity the last one left: that tick lied, or slipped
             // (Replay::meet), and the setback point stays before it.
@@ -622,10 +623,16 @@ impl Replay {
     /// Plays `tick` again. `server` is the server's copy of the player, for what the server decides
     /// (abilities, effects, attributes); `run` moves a body one client tick with these keys and
     /// sprinting (`MotionWorld::replayed_tick`). None when no candidate could be played.
+    ///
+    /// `before_use`: the tick ended before the client's last use of an item. The server hears the
+    /// ticks of a burst together and starts the use before any of them is played: the ones from
+    /// before the use weren't slowed by it. Played slowed, a sprint's ticks all landed off, the
+    /// fastest of them grossly.
     fn play(
         &mut self,
         tick: &ClientTick,
         server: &PlayerMotion,
+        before_use: bool,
         run: &mut impl FnMut(&mut PlayerMotion, Keys, bool) -> crate::Result<()>,
     ) -> Option<Played> {
         self.played += 1;
@@ -641,15 +648,21 @@ impl Replay {
         if fresh && !std::mem::take(&mut self.kept) {
             self.body.ground.on_ground = tick.flags.is_some_and(|f| f & 1 != 0);
         }
-        let using = std::mem::replace(&mut self.using, server.item_use_speed);
-        if using != server.item_use_speed {
+        let server_use = server
+            .item_use_speed
+            .filter(|_| self.using.is_some() || !before_use);
+        if server_use.is_none() {
+            (self.body.item_use_speed, self.body.item_use_slows_sprint) = (None, false);
+        }
+        let using = std::mem::replace(&mut self.using, server_use);
+        if using != server_use {
             (self.used, self.use_window) = (using, USE_WINDOW);
         } else {
             self.use_window = self.use_window.saturating_sub(1);
         }
         let used = self.used;
-        let use_unsure = using != server.item_use_speed
-            || self.use_window > 0 && server.item_use_speed.is_none() && used.is_some();
+        let use_unsure =
+            using != server_use || self.use_window > 0 && server_use.is_none() && used.is_some();
         let said = tick.position.map(|p| Vec3::new(p[0], p[1], p[2]));
         let keys = keys(tick.input);
         let sprinting = self.sprints(tick, keys);
@@ -769,7 +782,7 @@ impl Replay {
         .filter(|&(on, _)| on)
         .fold(0, |bits, (_, bit)| bits | bit);
         body.events.clear();
-        body.item_use_speed = server.item_use_speed;
+        body.item_use_speed = server_use;
         // Under an excuse the client's velocity is off by about what its move was: take it, and the
         // replay meets the client again within a few ticks. A client that sent no move stayed
         // where it last said (on a boat, say, which the replay doesn't stand on).
@@ -986,7 +999,8 @@ mod tests {
         /// The first ticks the client is on its loading screen: it ends them without moving or
         /// sending a move.
         frozen: usize,
-        /// The ticks the client uses an item (slowed to 0.2), and those the server thinks it does.
+        /// The ticks the client uses an item (slowed to 0.2, no sprint), and those the server thinks
+        /// it does.
         item_use: Option<(std::ops::Range<usize>, std::ops::Range<usize>)>,
         /// The player may fly (creative, or flight given): its client toggles flight with a double
         /// jump and stops flying when it lands, and tells the server, which takes it with the tick.
@@ -1139,6 +1153,11 @@ mod tests {
                 let speed = |r: &std::ops::Range<usize>| r.contains(&i).then_some(0.2);
                 (client.item_use_speed, server.item_use_speed) =
                     (speed(on_client), speed(on_server));
+                (client.item_use_slows_sprint, server.item_use_slows_sprint) =
+                    (on_client.contains(&i), on_server.contains(&i));
+                if on_client.start == i {
+                    record.used();
+                }
             }
             if i >= run_frozen {
                 world(&mut client, &mut |w| {
@@ -1655,6 +1674,27 @@ mod tests {
         };
         let steps = steps_in(run, |_, _, honest| honest, None).unwrap();
         assert!(steps.iter().all(|s| s.over.ticks == 0));
+    }
+
+    /// A second of lag while sprint-jumping, and a meal started at its end: the server hears the
+    /// ticks together, the use with them, and starts it before the replay plays any. The ticks
+    /// from before the use weren't slowed by it. Played slowed, 23 of the 25 landed off, by up to
+    /// 0.235 blocks, and a faster one was gross (the fuzzer's: a landing at 0.34 blocks a tick).
+    #[test]
+    fn a_burst_that_ends_with_a_use_is_played_at_full_speed_before_it() {
+        let run = Run {
+            start: Vec3::new(25.5, 5.0, 11.5),
+            script: vec![(1 | 16 | 64, 0.0); 50],
+            burst: Some((10, 35)),
+            item_use: Some((35..50, 35..50)),
+            ..Run::walk()
+        };
+        let Some(steps) = steps_in(run, |_, _, honest| honest, None) else {
+            return;
+        };
+        for (i, step) in steps.iter().enumerate() {
+            assert_eq!((step.over.ticks, step.over.gross), (0, 0), "step {i}: {:?}", step.over);
+        }
     }
 
     /// A client that keeps walking at full speed through a use the server started (a no-slow) is

@@ -4666,6 +4666,11 @@ impl Hub {
                 // a later move must not overtake a throw before the game runs it.
                 S::UseItem(p) => {
                     events.push(HostEvent::Packet(conn, Box::new(S::UseItem(p))));
+                    self.guests.update(i, |g| {
+                        if let Some(record) = g.record.as_mut() {
+                            record.used();
+                        }
+                    });
                     *held = self.move_queued(i);
                 }
                 // handleUseItemOn is the game's too, and BlockItem.canPlace checks

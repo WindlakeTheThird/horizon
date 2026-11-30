@@ -119,6 +119,8 @@ pub struct Record {
     unanswered: u64,
     /// Client ticks ended since the record began.
     ended: u64,
+    /// The ticks ended before the client's last ServerboundUseItemPacket.
+    used: Option<u64>,
     /// Where an accepted teleport put the player, until the replay starts again from there.
     restart: Option<Restart>,
     /// What the server changed, with the server tick that sent it, oldest first.
@@ -217,6 +219,18 @@ impl Record {
     /// Client ticks ended since the record began.
     pub fn ended(&self) -> u64 {
         self.ended
+    }
+
+    /// ServerboundUseItemPacket: a use of an item the server starts for it starts in the tick being
+    /// heard, before its move.
+    pub fn used(&mut self) {
+        self.used = Some(self.ended);
+    }
+
+    /// Whether the tick that came after the first `played` ended before the client last used an
+    /// item: what the server started for that use didn't slow it.
+    pub fn before_use(&self, played: u64) -> bool {
+        self.used.is_some_and(|at| played < at)
     }
 
     /// The ticks ended after the first `played`, oldest first; None when some of them are no longer
