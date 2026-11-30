@@ -77,7 +77,7 @@ fn measure(
 ) -> Row {
     let mut row = Row::default();
     for seed in seeds(2) {
-        let mut rng = Rng::new(seed ^ 0x57EA_17);
+        let mut rng = Rng::new(seed ^ 0x0057_EA17);
         let mut sim = Sim {
             f,
             world: room(f, "minecraft:stone", low.then_some(2)),
