@@ -907,6 +907,7 @@ mod tests {
     use super::*;
     use crate::{motion::MotionWorld, world::World};
 
+    mod corpus;
     mod fuzz;
 
     /// Keys for each tick: 20 walking, 12 sprint-jumping, 12 strafing while turning, 6 still.
