@@ -480,3 +480,55 @@ fn the_balance_stays_a_number_at_the_edges() {
         }
     }
 }
+
+/// A client a few percent faster than the clock (a timer cheat that stays small), with the
+/// thresholds the check gets once trusted (`setback = 2`, `alert = 5`, `kick = 20`) and the hub's
+/// count of one flag per ten seconds, weighing 2: counted once it is `tolerance_ms` and a tick
+/// ahead, sent back at once, and kicked within eight minutes from 3% up: a level rises by 2 for
+/// each ten seconds with a flag and decays by 1 in them, however many flags the ten seconds held,
+/// so 15% takes as long as 3%. Below 2% the level never rises. Printed with `--nocapture`.
+#[test]
+fn a_slightly_sped_up_client_is_sent_back_within_seconds_and_kicked_within_minutes() {
+    let mut config = Config::default();
+    (config.timer.setback, config.timer.alert, config.timer.kick) = (2.0, 5.0, 20.0);
+    for factor in [1.01, 1.02, 1.03, 1.05, 1.10, 1.15] {
+        let mut b = Balance::default();
+        let mut player = Player::default();
+        let (mut owed, mut flags, mut counted) = (0.0, 0u32, 0u32);
+        let (mut first, mut kicked, mut peak) = (None, None, 0.0_f32);
+        for tick in 0..20 * 1200u64 {
+            b.elapse(50.0, &config.timer);
+            owed += factor;
+            while owed >= 1.0 {
+                owed -= 1.0;
+                if b.tick_end(20.0, &config.timer).is_none() {
+                    continue;
+                }
+                flags += 1;
+                if !b.take_flag_window() {
+                    continue;
+                }
+                counted += 1;
+                let verdict = player.flag(&config, Check::Timer, 2.0, tick);
+                peak = peak.max(verdict.vl);
+                first.get_or_insert((tick, verdict.setback));
+                if verdict.kick {
+                    kicked.get_or_insert(tick);
+                }
+            }
+            if kicked.is_some() {
+                break;
+            }
+        }
+        let seconds = |tick: u64| tick as f64 / 20.0;
+        println!(
+            "timer {factor}: first counted at {:?} s, {flags} flags, {counted} counted, level {peak:.1} at most, kicked at {:?} s",
+            first.map(|(tick, _)| seconds(tick)),
+            kicked.map(seconds)
+        );
+        let (at, sent_back) = first.expect("counted");
+        let due = (config.timer.tolerance_ms + 50.0) / (factor - 1.0) / 1000.0;
+        assert!(sent_back && seconds(at) <= due + 1.0, "{factor}: {} s", seconds(at));
+        assert_eq!(kicked.is_some_and(|tick| seconds(tick) <= 480.0), factor >= 1.03, "{factor}");
+    }
+}
