@@ -72,6 +72,13 @@ pub struct Over {
     pub gross_worst: Option<Played>,
 }
 
+/// The blocks a player may go faster than the replay on the ground with no direction key told
+/// before such ticks are gross, and how much of that comes back each tick (a block a second). The
+/// live server's log has honest players sliding so for up to seven ticks in a row, 0.7 blocks a
+/// tick at most; a speed cheat that tells no keys goes on.
+pub(crate) const SLIDE: f64 = 6.0;
+pub(crate) const SLIDE_BACK: f64 = 0.05;
+
 /// Ticks within the tolerance in a row after which a replay that lands off takes the client's
 /// velocity ([`Replay::meet`]): half a second.
 const STEADY: u8 = 10;
@@ -284,6 +291,9 @@ pub struct Replay {
     /// What the body has fallen after the last tick if it moved as the client did: the body's own
     /// fall where the two agreed, else its fall before the tick and the client's drop in it.
     fell: f64,
+    /// How far the client has slid: gone faster than the replay on the ground with no direction
+    /// key told ([`is_slide`]), less what came back since.
+    slid: f64,
     /// Client position immediately before the current `Check::Blatant` streak started.
     gross_from: Option<Vec3>,
     /// Ticks since the last gross ground-speed tick (clears `gross_from` at 20).
@@ -323,6 +333,7 @@ impl Replay {
             missed: Vec3::ZERO,
             meeting: None,
             fell: 0.0,
+            slid: 0.0,
             gross_from: None,
             gross_quiet: 0,
             ticks: VecDeque::new(),
@@ -517,8 +528,10 @@ impl Replay {
                 }
             }
             // Evaluate Blatant independently of `tolerance` (still respecting shared exemptions).
-            let gross_ground =
-                blatant_speed.is_finite() && is_gross_ground_speed(&played, blatant_speed);
+            self.slid = (self.slid - SLIDE_BACK).max(0.0);
+            let gross_ground = blatant_speed.is_finite()
+                && is_gross_ground_speed(&played, blatant_speed)
+                && !is_slide(&played, &mut self.slid);
             let gross_air =
                 !gross_ground && blatant_speed.is_finite() && is_gross_air_fly(&played, blatant_speed);
             if !exempted
@@ -841,8 +854,9 @@ impl Replay {
 }
 
 /// Whether `played` is a gross ground-speed excess over the replay (`Check::Blatant`):
-/// horizontal move exceeding replay by `min_excess`, horizontal offset at least 0.22, direction
-/// key held, on ground, not in water/gliding/swimming/flying/riding. However fast: the rule
+/// horizontal move exceeding replay by `min_excess`, horizontal offset at least 0.22, on ground,
+/// not in water/gliding/swimming/flying/riding. With no direction key told it counts once it is
+/// more than a slide ([`is_slide`]). However fast: the rule
 /// stopped at 1.5 blocks a tick, and nothing was left to count a run faster than that, up to the
 /// 10 blocks at which the server's own limit answers with a teleport (`moved too quickly`: while
 /// that one awaits its accept, no tick counts).
@@ -852,13 +866,24 @@ pub(crate) fn is_gross_ground_speed(played: &Played, min_excess: f64) -> bool {
     if played.state & EXCLUDED != 0 || played.state & Played::GROUND == 0 {
         return false;
     }
-    if played.input & 0b1111 == 0 {
-        return false;
-    }
     let client_h = played.client[0].hypot(played.client[2]);
     let replay_h = (played.client[0] - played.off[0]).hypot(played.client[2] - played.off[2]);
     let off_h = played.off[0].hypot(played.off[2]);
     client_h - replay_h >= min_excess && off_h >= 0.22
+}
+
+/// Whether a gross ground tick is a slide: no direction key told, and with what it went faster than
+/// the replay added to `slid`, no more than [`SLIDE`] blocks. Such ticks never counted at all: a
+/// client that told the server no keys (ServerboundPlayerInputPacket withheld) ran at any speed
+/// with no gross tick, up to the 10 blocks a tick the server's own limit refuses.
+pub(crate) fn is_slide(played: &Played, slid: &mut f64) -> bool {
+    if played.input & 0b1111 != 0 {
+        return false;
+    }
+    let client_h = played.client[0].hypot(played.client[2]);
+    let replay_h = (played.client[0] - played.off[0]).hypot(played.client[2] - played.off[2]);
+    *slid += client_h - replay_h;
+    *slid <= SLIDE
 }
 
 /// Whether `played` is gross non-gliding airborne flight over the replay (`Check::Blatant`):
@@ -1748,6 +1773,43 @@ mod tests {
         }
     }
 
+    /// A client that tells the server no keys (ServerboundPlayerInputPacket withheld) and runs half
+    /// a block a tick: gross on every tick once it has gone 6 blocks farther than the replay, within
+    /// a second. Six such ticks are a slide, and never gross.
+    #[test]
+    fn a_run_with_no_keys_told_is_gross_once_it_is_no_slide() {
+        for ticks in [40, 6] {
+            let run = Run {
+                start: Vec3::new(25.5, 5.0, 12.5),
+                script: vec![(0, 0.0); 50],
+                ..Run::walk()
+            };
+            let cheat = |i: usize, before: Vec3, honest: Vec3| {
+                if i < ticks {
+                    Vec3::new(honest.x, honest.y, before.z + 0.5)
+                } else {
+                    honest
+                }
+            };
+            let Some(steps) = steps_in(run, cheat, None) else {
+                return;
+            };
+            let counted: Vec<usize> = steps
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.over.gross > 0)
+                .map(|(i, _)| i)
+                .collect();
+            if ticks == 6 {
+                assert!(counted.is_empty(), "a slide: {counted:?}");
+                continue;
+            }
+            let first = counted.first().copied().unwrap_or(usize::MAX);
+            assert!((12..=20).contains(&first), "{counted:?}");
+            assert_eq!(counted, (first..ticks).collect::<Vec<_>>());
+        }
+    }
+
     /// A client that keeps walking at full speed through a use the server started (a no-slow) is
     /// caught once the window has passed.
     #[test]
@@ -1811,7 +1873,7 @@ mod tests {
             },
             0.25
         ));
-        // Water, gliding, or no direction key must not trigger.
+        // Water or gliding must not trigger.
         assert!(!is_gross_ground_speed(
             &Played {
                 state: Played::GROUND | Played::WATER,
@@ -1826,7 +1888,14 @@ mod tests {
             },
             0.25
         ));
-        assert!(!is_gross_ground_speed(&Played { input: 0, ..base }, 0.25));
+        // No direction key: a slide while the slides come to 6 blocks, then gross as any tick.
+        let keyless = Played { input: 0, ..base };
+        assert!(is_gross_ground_speed(&keyless, 0.25));
+        let mut slid = 0.0;
+        assert!(is_slide(&keyless, &mut slid) && (slid - 0.35).abs() < 1.0e-9);
+        slid = SLIDE;
+        assert!(!is_slide(&keyless, &mut slid));
+        assert!(!is_slide(&base, &mut slid));
     }
 
     /// No speed is too fast to be gross. The rules stopped at 1.5 blocks a tick on the ground and

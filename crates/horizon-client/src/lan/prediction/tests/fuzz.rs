@@ -1173,9 +1173,10 @@ fn a_lying_client_is_sent_back_then_kicked() {
 }
 
 /// The blatant rules on any tick at all: nothing in water, gliding, swimming, flying or riding is
-/// gross; a ground tick is gross only with a direction key and the replay on the ground, an air
-/// tick only with the replay in the air; a tick that agrees with the replay never is, however far
-/// it went; a lower `speed` never clears a tick; and no number breaks them.
+/// gross; a ground tick is gross only with the replay on the ground, and with no direction key told
+/// it is a slide until the slides come to more than 6 blocks; an air tick is gross only with the
+/// replay in the air; a tick that agrees with the replay never is, however far it went; a lower
+/// `speed` never clears a tick; and no number breaks them.
 #[test]
 fn the_blatant_rules_hold_on_any_tick() {
     let numbers = [
@@ -1246,7 +1247,17 @@ fn the_blatant_rules_hold_on_any_tick() {
                 assert!(!g && !a, "{at}");
             }
             let on_ground = played.state & Played::GROUND != 0;
-            assert!(!g || on_ground && played.input & 0b1111 != 0, "{at}");
+            assert!(!g || on_ground, "{at}");
+            if g {
+                let before = rng.range(0.0, 8.0);
+                let mut slid = before;
+                let slide = is_slide(&played, &mut slid);
+                if played.input & 0b1111 != 0 {
+                    assert!(!slide && slid == before, "{at}");
+                } else {
+                    assert!(slid >= before + speed && slide == (slid <= SLIDE), "{at}");
+                }
+            }
             assert!(!a || !on_ground, "{at}");
             // The same tick agreeing with the replay.
             let agreed = Played {

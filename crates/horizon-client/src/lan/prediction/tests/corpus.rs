@@ -15,21 +15,26 @@
 //! `ANTICHEAT_CORPUS_SINCE="2026-11-28 16:44:40"` leaves out the lines before a restart,
 //! `ANTICHEAT_CORPUS_WATCH=name,name` adds those players to the table whatever they did,
 //! `ANTICHEAT_CORPUS_CLEAN=name,name` fails the run when one of them is sent back or kicked,
-//! `ANTICHEAT_CORPUS_SHOW=name,name` lists the lines of those players the rules call gross, and
-//! `ANTICHEAT_CORPUS_REPORT=/path` also writes the report there.
+//! `ANTICHEAT_CORPUS_SHOW=name,name` lists the lines of those players the rules call gross,
+//! `ANTICHEAT_CORPUS_REPORT=/path` also writes the report there, and
+//! `ANTICHEAT_CORPUS_KICK=28 ANTICHEAT_CORPUS_DECAY=0.3` play the ticks under another build's
+//! `kick` and `decay` (the server's own lines then differ from the levels counted here).
 
 use super::*;
 use horizon_anticheat::{Check, Config, Player};
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 
-/// The season 2 server's `[anticheat.blatant]`.
+/// The season 2 server's `[anticheat.blatant]`, with the `kick` and `decay` asked for if any.
 fn live() -> Config {
+    let asked = |variable: &str, default: f32| {
+        std::env::var(variable).map_or(default, |v| v.parse().unwrap())
+    };
     let mut c = Config::default();
     c.blatant.setback = 12.0;
     c.blatant.alert = 12.0;
-    c.blatant.kick = 35.0;
-    c.blatant.decay = 1.0;
+    c.blatant.kick = asked("ANTICHEAT_CORPUS_KICK", 35.0);
+    c.blatant.decay = asked("ANTICHEAT_CORPUS_DECAY", 1.0);
     c.blatant.speed = 0.25;
     c
 }
@@ -213,6 +218,10 @@ struct Row {
     /// Ticks of those lines the rules compiled here call gross.
     gross_ground: u32,
     gross_air: u32,
+    /// The replay's count of how far the player has slid ([`is_slide`]), and the second of the
+    /// line it was last counted at.
+    slid: f64,
+    slid_at: Option<i64>,
     /// Those ticks through `Player::flag`, each weighing 1.
     again: Player,
     again_vl: f32,
@@ -287,7 +296,12 @@ fn a_live_log_played_through_the_blatant_rules() {
                 entry.0 += 1;
                 entry.1.insert(l.name);
                 entry.2.push(p.offset);
-                let ground = is_gross_ground_speed(&p, speed);
+                // The log holds the ticks that landed off, not the ones between them: what came
+                // back of a slide is counted by the seconds between two lines.
+                let since_slide = (l.seconds - row.slid_at.replace(l.seconds).unwrap_or(l.seconds))
+                    .max(0) as f64;
+                row.slid = (row.slid - since_slide * 20.0 * SLIDE_BACK).max(0.0);
+                let ground = is_gross_ground_speed(&p, speed) && !is_slide(&p, &mut row.slid);
                 let air = !ground && is_gross_air_fly(&p, speed);
                 row.gross_ground += u32::from(ground);
                 row.gross_air += u32::from(air);
