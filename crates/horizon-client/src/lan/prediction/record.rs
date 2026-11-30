@@ -52,6 +52,10 @@ pub enum Change {
     /// speed modifier and wasSprinting stay). A client whose sprint the server cleared this way
     /// starts it again in its next aiStep, which adds the modifier back, and says nothing.
     Sprinting(bool),
+    /// The same packet's gliding bit, which the client takes as sent too. A vanilla client never
+    /// ends a glide of its own (LocalPlayer leaves it to the server): one that lands glides on
+    /// along the ground, without the ground's friction, until the server's flag reaches it.
+    Gliding(bool),
     /// ClientboundUpdateMobEffectPacket or ClientboundRemoveMobEffectPacket for the player itself:
     /// the server's effects, as they are when the replay reaches it. (Their attribute modifiers
     /// are the server's: they reach the client as attributes.)

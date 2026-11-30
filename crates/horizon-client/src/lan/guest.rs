@@ -1065,6 +1065,11 @@ impl Guest {
             // Entity.DATA_SHARED_FLAGS_ID: its sprinting bit (0x08).
             C::SetEntityData(p) if own(p.id) => match p.values.iter().find(|v| v.0 == 0) {
                 Some(&(_, _, horizon_protocol::entity_data::Value::Byte(flags))) => {
+                    // Its gliding bit (0x80) is a change of its own.
+                    self.changes
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(Change::Gliding(flags < 0));
                     Change::Sprinting(flags & 0x08 != 0)
                 }
                 _ => return,

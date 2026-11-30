@@ -582,6 +582,8 @@ impl Replay {
             // with is then started again (`MotionWorld::replayed_tick`), its modifier with it, as
             // LocalPlayer.aiStep does when the sprint key is held ([`Replay::sprints`]).
             Change::Sprinting(sprinting) => body.sprinting = sprinting,
+            // The glide is the server's to end ([`sync`]): the body glides on until this.
+            Change::Gliding(gliding) => body.fall_flying = gliding,
             Change::Effects => body.status = server.status.clone(),
             // `sync` takes them every tick, but for the flight of a player that may fly, which the
             // client takes as sent (ClientPacketListener.handlePlayerAbilities).
@@ -876,6 +878,9 @@ fn sync(body: &mut PlayerMotion, server: &PlayerMotion) {
     // The keys already hold the client's auto-jump.
     (body.auto_jump_enabled, body.auto_jump_time) = (false, 0);
     (body.client_side, body.server_copy) = (true, false);
+    // A client of a server ends no glide of its own: the server's flag does ([`Change::Gliding`]),
+    // ticks after the landing that made the server end it.
+    body.server_owns_glide = true;
 }
 
 #[cfg(test)]
@@ -1269,6 +1274,71 @@ mod tests {
             assert_eq!(over, Over::default(), "tick {tick}: {played}");
         }
         assert!(highest > 0.5, "the knockback threw the client {highest} up");
+    }
+
+    /// A glide that lands: the server ends it when it hears the landing, and its flag reaches the
+    /// client some ticks later. Until then the client glides on along the ground, without the
+    /// ground's friction (a vanilla client ends no glide of its own), and so does the replay.
+    #[test]
+    fn a_landed_glide_goes_on_until_the_servers_flag_reaches_the_client() {
+        let Some(fixture) = crate::test_fixtures::vanilla() else {
+            return;
+        };
+        let mut scene = floor(fixture);
+        let start = Vec3::new(20.5, 10.0, 12.5);
+        let mut client = PlayerMotion::new(&fixture.motion, start).unwrap();
+        (client.client_side, client.server_owns_glide) = (true, true);
+        let mut server = PlayerMotion::new(&fixture.motion, start).unwrap();
+        (client.glider, server.glider) = (true, true);
+        client.pitch = 12.0;
+        let mut record = Record::default();
+        record.teleported([start.x, start.y, start.z], false);
+        let mut replay = Replay::new(&server, &record.take_restart().unwrap());
+        // The server's flag for the glide, the server tick it ended it on, and the ticks the client
+        // slid along the floor still gliding.
+        let (mut gliding, mut ended, mut slid) = (false, None::<u64>, 0);
+        for tick in 0..60u64 {
+            // The flag goes out with the data of the tick after the one that ended the glide.
+            if ended.is_some_and(|ended| tick == ended + 1) {
+                record.changed(tick, Change::Gliding(false));
+            }
+            record.pinged(tick);
+            // The client handles a server tick four ticks after it.
+            if let Some(handled) = tick.checked_sub(4) {
+                if ended.is_some_and(|ended| handled == ended + 1) {
+                    client.fall_flying = false;
+                }
+                assert!(record.pong(handled, tick));
+            }
+            // A jump in the fall starts the glide; forward all along.
+            let input = if tick == 2 { 1 | 16 } else { 1 };
+            let (before, landed) = (client.position, client.ground.on_ground);
+            within(fixture, &mut scene, &mut client, |w| {
+                w.controlled_simulation_tick(keys(input)).unwrap()
+            });
+            let p = client.position;
+            slid += u32::from(landed && client.fall_flying && p.z - before.z > 0.3);
+            let ground = u8::from(client.ground.on_ground);
+            record.moved(Some([p.x, p.y, p.z]), Some((0.0, client.pitch)), ground);
+            record.tick_end(input, client.sprinting);
+            // ServerboundPlayerCommandPacket START_FALL_FLYING, and Player.updateFallFlying.
+            if client.fall_flying && !gliding && ended.is_none() {
+                gliding = true;
+                record.changed(tick, Change::Gliding(true));
+            } else if gliding && client.ground.on_ground {
+                (gliding, ended) = (false, Some(tick));
+            }
+            server.fall_flying = gliding;
+            let over = replay
+                .catch_up(&record, &server, 0.03, |b, keys, sprinting| {
+                    within(fixture, &mut scene, b, |w| w.replayed_tick(keys, sprinting))
+                })
+                .unwrap();
+            let played = replay.ticks.back().unwrap().describe();
+            assert_eq!(over, Over::default(), "tick {tick}: {played}");
+        }
+        assert!(ended.is_some(), "the glide landed");
+        assert!(slid >= 3, "the client slid {slid} ticks along the floor");
     }
 
     /// A client still loading the level (#5849) neither moves nor sends a move, while the replay
