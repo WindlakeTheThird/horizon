@@ -818,7 +818,14 @@ impl Replay {
         };
         if self.drift > 0 && offset > 0.0 {
             let p = said.unwrap_or(last);
-            body.velocity = body.velocity.add_vector(p.subtract(body.position));
+            // A block that holds the body (a cobweb, a berry bush, powder snow) leaves it no
+            // velocity after its move, and the client none either: there is nothing to take. Taken
+            // all the same, the hold makes its own of it on the next move (powder snow half as
+            // much again, up and down), the other way: the replay then swung wider around the
+            // client on each tick and never met it.
+            if body.stuck_multiplier == Vec3::ZERO {
+                body.velocity = body.velocity.add_vector(p.subtract(body.position));
+            }
             body.fall_distance = self.fell;
         }
         match said {
@@ -1052,6 +1059,8 @@ mod tests {
         /// On this tick the server stops the player's flight (ClientboundPlayerAbilitiesPacket, a
         /// mod refusing it, say), which the client takes.
         grounded: Option<usize>,
+        /// Slow Falling on, for the client and the server alike.
+        slow_falling: bool,
     }
 
     impl Run {
@@ -1073,6 +1082,7 @@ mod tests {
                 item_use: None,
                 may_fly: false,
                 grounded: None,
+                slow_falling: false,
             }
         }
     }
@@ -1117,6 +1127,8 @@ mod tests {
         let mut server = PlayerMotion::new(resources, start).unwrap();
         (client.may_fly, server.may_fly) = (run.may_fly, run.may_fly);
         (client.glider, server.glider) = (run.glider, run.glider);
+        (client.status.slow_falling, server.status.slow_falling) =
+            (run.slow_falling, run.slow_falling);
         client.pitch = run.pitch;
         let mut world = |player: &mut PlayerMotion, f: &mut dyn FnMut(&mut MotionWorld)| {
             f(&mut MotionWorld {
@@ -1770,6 +1782,48 @@ mod tests {
             };
             for (i, step) in steps.iter().enumerate().filter(|&(i, _)| i != 9) {
                 assert_eq!(step.over.ticks, 0, "a push of {up} up, tick {i}: {:?}", step.played);
+            }
+        }
+    }
+
+    /// A push the server never sent (a riptide, excused) just above powder snow, under Slow
+    /// Falling: the client sinks into the snow with the replay still a little off, and for a
+    /// second or more (without the effect it is through the snow sooner). The replay took what
+    /// each move was off by for its velocity, which the snow's hold made half as much again of on
+    /// the next move, the other way: it swung wider around the client on every tick, never met it,
+    /// and its ticks counted once the excuse ran out (the fuzzer's seed 34 at 50000 steps, off by
+    /// up to a block; here from 8.685, a quarter of a block off at tick 50). From however high the
+    /// client comes, the replay is with it again within a few ticks of the push.
+    #[test]
+    fn an_excused_push_into_powder_snow_is_met_again() {
+        let snow = (24..=26).flat_map(|x| {
+            (12..=15).flat_map(move |z| (5..=7).map(move |y| ([x, y, z], "minecraft:powder_snow")))
+        });
+        for height in (0..=40).map(|k| 8.6 + f64::from(k) / 200.0) {
+            let run = Run {
+                start: Vec3::new(25.5, height, 13.5),
+                script: vec![(0, 0.0); 70],
+                blocks: snow.clone().collect(),
+                slow_falling: true,
+                ..Run::walk()
+            };
+            let push = Push {
+                tick: 9,
+                velocity: [0.05, 0.05, 0.02],
+                heard: false,
+                excused: true,
+                taken: true,
+            };
+            let Some(steps) = steps_in(run, |_, _, honest| honest, Some(push)) else {
+                return;
+            };
+            for (i, step) in steps.iter().enumerate().filter(|&(i, _)| i != 9) {
+                assert_eq!(step.over.ticks, 0, "from {height}, tick {i}: {:?}", step.played);
+                assert!(
+                    i < 14 || step.played.offset < 1.0e-4,
+                    "from {height}, tick {i}: {:?}",
+                    step.played
+                );
             }
         }
     }
