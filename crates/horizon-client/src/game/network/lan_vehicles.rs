@@ -630,7 +630,12 @@ impl Game<'_> {
         // around its box grown by 0.0625 and stretched 0.55 down (water holds a boat up). A flying or
         // no-gravity mount, and a server that allows flight, never float.
         let (gravity, no_gravity) = match mount {
-            Some(i) => (0.08, self.mobs[i].no_gravity),
+            Some(i) => (
+                0.08,
+                self.mobs[i].no_gravity
+                    || self.mobs[i].kind.flags.flying
+                    || self.mobs[i].has_effect("minecraft:levitation"),
+            ),
             None => (0.04, false),
         };
         let around = moved_box
@@ -645,6 +650,26 @@ impl Game<'_> {
             corner(true),
             &self.lan.as_ref().unwrap().hub.encoder,
         );
+        let v_min = corner(false);
+        let v_max = corner(true);
+        let vehicle_on_solid_mob = self.mobs.iter().enumerate().any(|(mi, m)| {
+            if mount == Some(mi) || !m.alive() {
+                return false;
+            }
+            let (half, top_lo, top_hi) = match m.species() {
+                horizon_client::mobs::Species::HappyGhast if !m.is_baby() => (2.0, 4.0, 4.0),
+                horizon_client::mobs::Species::Shulker => (0.5, 1.0, 1.5),
+                _ => return false,
+            };
+            let v_cx = (v_min[0] + v_max[0]) * 0.5;
+            let v_cz = (v_min[2] + v_max[2]) * 0.5;
+            let v_half = ((v_max[0] - v_min[0]) * 0.5).max((v_max[2] - v_min[2]) * 0.5);
+            let reach = v_half + half;
+            (v_cx - m.position.x).abs() <= reach
+                && (v_cz - m.position.z).abs() <= reach
+                && moved_box.min(Axis::Y) >= m.position.y + top_lo - 0.15
+                && moved_box.min(Axis::Y) <= m.position.y + top_hi + 0.55
+        });
         self.lan.as_mut().unwrap().hub.guests.update(gi, |g| {
             // `ServerChunkCache.move` after `absSnapTo` of the accepted move.
             g.release_tickets();
@@ -653,8 +678,12 @@ impl Game<'_> {
                 &mut g.vehicle_rests,
                 wanted.y < 0.0 && resolved.y != wanted.y,
             );
-            g.vehicle_floating =
-                wanted.y >= -0.03125 && !rested && !allow_flight && !no_gravity && no_blocks;
+            g.vehicle_floating = wanted.y >= -0.03125
+                && !rested
+                && !allow_flight
+                && !no_gravity
+                && no_blocks
+                && !vehicle_on_solid_mob;
             g.vehicle_gravity = gravity;
             // handleMoveVehicle's `handlePlayerKnownMovement(clientDeltaMovement)`:
             // a rider sends no position of its own, so the move it gave its vehicle

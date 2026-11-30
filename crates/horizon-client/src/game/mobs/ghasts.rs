@@ -99,7 +99,7 @@ impl Game<'_> {
         let harnessed = m.extra.body_id().is_some();
         // Equippable.equipOnInteract: a harness goes on a bare adult.
         if item.ends_with("_harness") && item.starts_with("minecraft:") && !harnessed {
-            let held = self.inventory[self.selected].clone().map(|mut stack| {
+            let held = self.held().cloned().map(|mut stack| {
                 stack.count = 1;
                 stack
             });
@@ -236,7 +236,10 @@ mod ghastling_hatch_tests {
                 !hatched.persistent,
                 "DriedGhastBlock.spawnGhastling must not mark hatched ghastlings persistent"
             );
-            assert!(hatched.is_baby(), "hatched ghastling should start as a baby");
+            assert!(
+                hatched.is_baby(),
+                "hatched ghastling should start as a baby"
+            );
         });
     }
 }

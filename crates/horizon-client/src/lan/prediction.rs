@@ -62,6 +62,14 @@ pub struct Over {
     pub at_worst: Option<Played>,
     /// One of them came with a move.
     pub moved: bool,
+    /// Gross speed/flight ticks in this catch-up (for `Check::Blatant`).
+    pub gross: u32,
+    /// Whether any gross tick in this catch-up was airborne flight (`is_gross_air_fly`).
+    pub gross_air: bool,
+    /// Where the client was just before the current gross streak began (setback target).
+    pub gross_from: Option<[f64; 3]>,
+    /// Worst gross tick in this catch-up, for logging.
+    pub gross_worst: Option<Played>,
 }
 
 /// Ticks within the tolerance in a row after which a replay that lands off takes the client's
@@ -163,6 +171,8 @@ pub struct Played {
     pub off: [f64; 3],
     /// How far the client said it went in the tick.
     pub moved: f64,
+    /// The client's displacement in this tick (`said - last`), in blocks.
+    pub client: [f64; 3],
     /// What the replayed body was doing when the tick ended ([`Played::state`]).
     pub state: u8,
     /// The tick's keys (ServerboundPlayerInputPacket's flags).
@@ -222,11 +232,11 @@ impl Played {
         } else {
             keys.join(" ")
         };
+        let [cx, cy, cz] = self.client;
         let [ax, ay, az] = self.at;
         let [vx, vy, vz] = self.velocity;
         format!(
-            "off {x:+.3} {y:+.3} {z:+.3}, moved {:.3}, {state}, keys {keys}, at {ax:.2} {ay:.2} \
-             {az:.2}, velocity {vx:+.3} {vy:+.3} {vz:+.3}",
+            "off {x:+.3} {y:+.3} {z:+.3}, moved {:.3}, client {cx:+.3} {cy:+.3} {cz:+.3}, {state}, keys {keys}, at {ax:.2} {ay:.2} {az:.2}, velocity {vx:+.3} {vy:+.3} {vz:+.3}",
             self.moved
         )
     }
@@ -268,6 +278,10 @@ pub struct Replay {
     missed: Vec3,
     /// The next tick also tries this velocity added ([`Replay::meet`]).
     meeting: Option<Vec3>,
+    /// Client position immediately before the current `Check::Blatant` streak started.
+    gross_from: Option<Vec3>,
+    /// Ticks since the last gross ground-speed tick (clears `gross_from` at 20).
+    gross_quiet: u8,
     /// The last ticks played, oldest first, at most [`KEPT`].
     pub ticks: VecDeque<Played>,
 }
@@ -301,6 +315,8 @@ impl Replay {
             steady: STEADY,
             missed: Vec3::ZERO,
             meeting: None,
+            gross_from: None,
+            gross_quiet: 0,
             ticks: VecDeque::new(),
         }
     }
@@ -332,6 +348,8 @@ impl Replay {
         (self.said, self.agreed, self.drift) = (at, at, 0);
         (self.played, self.applied, self.fresh) = (restart.ended, restart.changed, true);
         self.steady = STEADY;
+        self.gross_from = None;
+        self.gross_quiet = 0;
     }
 
     /// Plays the record's ticks it hasn't, each after what the server had changed by then (the
@@ -345,7 +363,25 @@ impl Replay {
         tolerance: f64,
         run: impl FnMut(&mut PlayerMotion, Keys, bool) -> crate::Result<()>,
     ) -> Option<Over> {
-        self.play_to(record, server, record.ended(), tolerance, run)
+        self.catch_up_with(record, server, tolerance, 0.25, run)
+    }
+
+    pub fn catch_up_with(
+        &mut self,
+        record: &Record,
+        server: &PlayerMotion,
+        tolerance: f64,
+        blatant_speed: f64,
+        run: impl FnMut(&mut PlayerMotion, Keys, bool) -> crate::Result<()>,
+    ) -> Option<Over> {
+        self.play_to(
+            record,
+            server,
+            record.ended(),
+            tolerance,
+            blatant_speed,
+            run,
+        )
     }
 
     /// Plays the ticks the client ended before it accepted a teleport, which the replay hasn't yet
@@ -361,7 +397,14 @@ impl Replay {
         run: impl FnMut(&mut PlayerMotion, Keys, bool) -> crate::Result<()>,
     ) -> bool {
         if self
-            .play_to(record, server, restart.ended, f64::INFINITY, run)
+            .play_to(
+                record,
+                server,
+                restart.ended,
+                f64::INFINITY,
+                f64::INFINITY,
+                run,
+            )
             .is_none()
         {
             return false;
@@ -383,6 +426,7 @@ impl Replay {
         server: &PlayerMotion,
         ended: u64,
         tolerance: f64,
+        blatant_speed: f64,
         mut run: impl FnMut(&mut PlayerMotion, Keys, bool) -> crate::Result<()>,
     ) -> Option<Over> {
         let mut over = Over::default();
@@ -421,6 +465,7 @@ impl Replay {
                     .any(|&(_, change)| change == Change::Abilities)
                     || record.unseen_near(tick.seen, |block| near(at, block, slack))
             };
+            let mut exempted = false;
             if offset <= AGREED {
                 if !counted && !met {
                     self.agreed = self.said;
@@ -433,9 +478,11 @@ impl Replay {
                 self.drift = self.drift.saturating_sub(1);
             } else if self.drift == 0 && unseen() {
                 self.excuse();
+                exempted = true;
             } else if self.drift > 0 {
                 self.drift -= 1;
                 self.agreed = self.said;
+                exempted = true;
             } else {
                 counted = true;
                 over.ticks += 1;
@@ -449,6 +496,33 @@ impl Replay {
                     self.meet();
                 }
             }
+            // Evaluate Blatant independently of `tolerance` (still respecting shared exemptions).
+            let gross_ground =
+                blatant_speed.is_finite() && is_gross_ground_speed(&played, blatant_speed);
+            let gross_air =
+                !gross_ground && blatant_speed.is_finite() && is_gross_air_fly(&played, blatant_speed);
+            if !exempted
+                && self.drift == 0
+                && tick.position.is_some()
+                && (gross_ground || gross_air)
+            {
+                if self.gross_from.is_none() {
+                    self.gross_from = Some(self.agreed);
+                }
+                self.gross_quiet = 0;
+                over.gross += 1;
+                over.gross_air |= gross_air;
+                over.moved = true;
+                over.gross_from = self.gross_from.map(|v| [v.x, v.y, v.z]);
+                if over.gross_worst.is_none_or(|w| offset > w.offset) {
+                    over.gross_worst = Some(played);
+                }
+            } else {
+                self.gross_quiet = self.gross_quiet.saturating_add(1);
+                if self.gross_quiet >= 20 {
+                    self.gross_from = None;
+                }
+            }
         }
         Some(over)
     }
@@ -457,6 +531,8 @@ impl Replay {
     /// nothing, and neither do the ones after until the moves agree again (at most [`DRIFT`]).
     pub fn excuse(&mut self) {
         (self.agreed, self.drift, self.jump_unsure) = (self.said, DRIFT, DRIFT);
+        self.gross_from = None;
+        self.gross_quiet = 0;
     }
 
     /// The first tick off after the moves agreed for a while: the next tick also tries the velocity
@@ -640,6 +716,7 @@ impl Replay {
             end.z - body.position.z,
         ];
         let moved = said.map_or(0.0, |p| p.distance(last));
+        let client = [end.x - last.x, end.y - last.y, end.z - last.z];
         // The velocity the client's tick left it with, less the replay's, across: the move it missed,
         // slowed as the replay's own move was each way (its drag or friction). Not up and down: there
         // the drag (0.98) is so slight that a client rising a little each tick on its own (a slow
@@ -696,6 +773,7 @@ impl Replay {
             ground,
             off,
             moved,
+            client,
             state,
             input: tick.input,
             at: [end.x, end.y, end.z],
@@ -707,6 +785,49 @@ impl Replay {
         self.ticks.push_back(played);
         Some(played)
     }
+}
+
+/// Whether `played` is a gross ground-speed excess over the replay (`Check::Blatant`):
+/// horizontal move at most 1.5 blocks/tick, exceeding replay by `min_excess`, horizontal
+/// offset at least 0.22, direction key held, on ground, not in water/gliding/swimming/flying/riding.
+pub(crate) fn is_gross_ground_speed(played: &Played, min_excess: f64) -> bool {
+    const EXCLUDED: u8 =
+        Played::WATER | Played::GLIDING | Played::SWIMMING | Played::FLYING | Played::RIDING;
+    if played.state & EXCLUDED != 0 || played.state & Played::GROUND == 0 {
+        return false;
+    }
+    if played.input & 0b1111 == 0 {
+        return false;
+    }
+    let client_h = played.client[0].hypot(played.client[2]);
+    let replay_h = (played.client[0] - played.off[0]).hypot(played.client[2] - played.off[2]);
+    let off_h = played.off[0].hypot(played.off[2]);
+    client_h <= 1.5 && client_h - replay_h >= min_excess && off_h >= 0.22
+}
+
+/// Whether `played` is gross non-gliding airborne flight over the replay (`Check::Blatant`):
+/// either horizontal air speed exceeding replay by `max(min_excess + 0.35, 0.60)` with horizontal
+/// offset at least 0.55, or upward air ascent `>= 0.65` blocks/tick with vertical offset `>= 0.55`
+/// (well above a normal `+0.42` jump). Excludes ground, water, gliding, swimming, creative flying,
+/// and riding.
+pub(crate) fn is_gross_air_fly(played: &Played, min_excess: f64) -> bool {
+    const EXCLUDED: u8 = Played::GROUND
+        | Played::WATER
+        | Played::GLIDING
+        | Played::SWIMMING
+        | Played::FLYING
+        | Played::RIDING;
+    if played.state & EXCLUDED != 0 {
+        return false;
+    }
+    let client_h = played.client[0].hypot(played.client[2]);
+    let replay_h = (played.client[0] - played.off[0]).hypot(played.client[2] - played.off[2]);
+    let off_h = played.off[0].hypot(played.off[2]);
+    let horiz_excess = (min_excess + 0.35).max(0.60);
+    let horiz_fly = client_h <= 3.5 && client_h - replay_h >= horiz_excess && off_h >= 0.55;
+    let vertical_fly =
+        played.client[1] >= 0.65 && played.client[1] <= 3.5 && played.off[1] >= 0.55;
+    horiz_fly || vertical_fly
 }
 
 /// ServerboundPlayerInputPacket's flags as keys.
@@ -1117,6 +1238,7 @@ mod tests {
             ground: true,
             off: [0.0, 0.1729, -0.001],
             moved: 0.2806,
+            client: [0.0, 0.125, -0.251],
             state: Played::SPRINTING | Played::WATER,
             input: 1 | 16 | 64,
             at: [12.3, 63.004, -5.5],
@@ -1124,9 +1246,107 @@ mod tests {
         };
         assert_eq!(
             played.describe(),
-            "off +0.000 +0.173 -0.001, moved 0.281, air water sprinting, keys forward jump sprint, \
-             at 12.30 63.00 -5.50, velocity +0.000 +0.041 -0.250"
+            "off +0.000 +0.173 -0.001, moved 0.281, client +0.000 +0.125 -0.251, air water sprinting, keys forward jump sprint, at 12.30 63.00 -5.50, velocity +0.000 +0.041 -0.250"
         );
+    }
+
+    #[test]
+    fn gross_ground_speed_distinguishes_speed_cheats_from_vertical_drift() {
+        let base = Played {
+            offset: 0.35,
+            candidate: 0,
+            ground: true,
+            off: [0.35, 0.0, 0.0],
+            moved: 0.55,
+            client: [0.55, 0.0, 0.0],
+            state: Played::GROUND,
+            input: 1, // forward
+            at: [0.0, 64.0, 0.0],
+            velocity: [0.2, 0.0, 0.0],
+        };
+        assert!(is_gross_ground_speed(&base, 0.25));
+        // Vertical fall-through drift in air must not trigger.
+        assert!(!is_gross_ground_speed(
+            &Played {
+                off: [0.0, 3.0, 0.0],
+                client: [0.22, 0.0, 0.0],
+                state: 0,
+                ..base
+            },
+            0.25
+        ));
+        // Water, gliding, or no direction key must not trigger.
+        assert!(!is_gross_ground_speed(
+            &Played {
+                state: Played::GROUND | Played::WATER,
+                ..base
+            },
+            0.25
+        ));
+        assert!(!is_gross_ground_speed(
+            &Played {
+                state: Played::GROUND | Played::GLIDING,
+                ..base
+            },
+            0.25
+        ));
+        assert!(!is_gross_ground_speed(&Played { input: 0, ..base }, 0.25));
+        // Single-tick teleport spike > 1.5 blocks/tick is excluded.
+        assert!(!is_gross_ground_speed(
+            &Played {
+                client: [2.0, 0.0, 0.0],
+                off: [1.8, 0.0, 0.0],
+                ..base
+            },
+            0.25
+        ));
+    }
+
+    #[test]
+    fn gross_air_fly_catches_midair_flight_but_ignores_normal_jumps_and_gliding() {
+        let air = Played {
+            offset: 2.0,
+            candidate: 0,
+            ground: false,
+            off: [1.96, 0.30, 0.0],
+            moved: 2.0,
+            client: [2.0, 0.0, 0.0],
+            state: 0,
+            input: 1,
+            at: [0.0, 90.0, 0.0],
+            velocity: [0.04, -0.08, 0.0],
+        };
+        assert!(is_gross_air_fly(&air, 0.25));
+        // Upward air fly (+1.0 b/t with +0.9 offset, even with no direction keys).
+        assert!(is_gross_air_fly(
+            &Played {
+                client: [0.0, 1.0, 0.0],
+                off: [0.0, 0.9, 0.0],
+                input: 0,
+                ..air
+            },
+            0.25
+        ));
+        // Normal +0.42 jump desync must NOT trigger upward fly.
+        assert!(!is_gross_air_fly(
+            &Played {
+                client: [0.0, 0.42, 0.0],
+                off: [0.0, 0.79, 0.0],
+                ..air
+            },
+            0.25
+        ));
+        // Ground, gliding, water, creative flying, and riding are excluded.
+        for bit in [
+            Played::GROUND,
+            Played::GLIDING,
+            Played::WATER,
+            Played::SWIMMING,
+            Played::FLYING,
+            Played::RIDING,
+        ] {
+            assert!(!is_gross_air_fly(&Played { state: bit, ..air }, 0.25));
+        }
     }
 
     #[test]

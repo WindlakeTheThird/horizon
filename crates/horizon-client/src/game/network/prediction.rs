@@ -17,11 +17,23 @@ impl Game<'_> {
         if !host.hub.recording() {
             return;
         }
-        let tolerance = host
-            .hub
-            .anticheat
-            .as_deref()
-            .map_or(f64::INFINITY, |ac| ac.config.prediction.tolerance);
+        let (tolerance, blatant_speed) =
+            host.hub
+                .anticheat
+                .as_deref()
+                .map_or((f64::INFINITY, f64::INFINITY), |ac| {
+                    let tol = if ac.config.runs(horizon_anticheat::Check::Prediction) {
+                        ac.config.prediction.tolerance
+                    } else {
+                        f64::INFINITY
+                    };
+                    let speed = if ac.config.runs(horizon_anticheat::Check::Blatant) {
+                        ac.config.blatant.speed
+                    } else {
+                        f64::INFINITY
+                    };
+                    (tol, speed)
+                });
         // The item the guest is using (eating, a bow, a shield): its client moves at the item's
         // `use_effects` speed (ItemUseModifier, 0.2 for most), and may not sprint. The server's copy
         // of a guest doesn't follow it (Game.sync_player_body is the window's player's), so the
@@ -117,11 +129,13 @@ impl Game<'_> {
                 }
                 let replay = g.replay.as_deref_mut()?;
                 // Rebase missing or unplayable history, excused until the moves agree.
-                let Some(over) = replay.catch_up(record, server, tolerance, &mut run) else {
+                let Some(over) =
+                    replay.catch_up_with(record, server, tolerance, blatant_speed, &mut run)
+                else {
                     g.replay = Some(Box::new(Replay::rebased(server, g.position, record)));
                     return None;
                 };
-                if over.ticks == 0 || waiting {
+                if (over.ticks == 0 && over.gross == 0) || waiting {
                     return None;
                 }
                 Some(over)
@@ -135,7 +149,13 @@ impl Game<'_> {
         // doesn't move (the server stopped waiting for it after 60 ticks): the replay falls or drifts
         // where it stands. Its first move counts as any other.
         let loading = g.loading && !over.moved;
-        if loading || excused(g, &self.world, host.states.as_slice(), &host.hub.guests) {
+        let firework = self.rockets.iter().any(|r| r.attached && r.guest == Some(conn));
+        let gliding = g.fall_flying
+            || (over.gross == 0
+                && over
+                    .at_worst
+                    .is_some_and(|p| p.state & horizon_client::lan::prediction::Played::GLIDING != 0));
+        if loading || firework || gliding || excused(g, &self.world, host.states.as_slice(), &host.hub.guests) {
             let _ = host.hub.update_guest(conn, |g| {
                 if let Some(replay) = g.replay.as_deref_mut() {
                     replay.excuse();
@@ -144,7 +164,8 @@ impl Game<'_> {
             return;
         }
         let agreed = g.replay.as_deref().expect("played above").agreed();
-        let events = host.hub.anticheat_prediction(conn, &over, agreed);
+        let dim = self.dim.id();
+        let events = host.hub.anticheat_prediction(conn, &over, agreed, dim);
         for event in events {
             self.lan_log_event(event);
         }
@@ -212,7 +233,15 @@ fn close(at: [f64; 3], slack: f64, p: [f64; 3]) -> bool {
 /// frames, markers, displays, interactions and leash knots. The list holds the player itself.
 fn entity_near(entities: &[EntityState], own: i32, at: [f64; 3], slack: f64) -> bool {
     entities.iter().any(|e| {
-        close(at, slack, e.position)
+        let near_box = if e.kind == "minecraft:happy_ghast" {
+            let r = 3.0 + slack;
+            (e.position[0] - at[0]).abs() <= r
+                && (e.position[2] - at[2]).abs() <= r
+                && (-4.5 - slack..=4.0 + slack).contains(&(e.position[1] - at[1]))
+        } else {
+            close(at, slack, e.position)
+        };
+        near_box
             && e.id != own
             && !matches!(
                 e.kind.as_str(),
@@ -436,5 +465,17 @@ mod tests {
                 "{moving} no longer excuses the moves beside it"
             );
         }
+    }
+
+    #[test]
+    fn standing_on_top_of_a_happy_ghast_is_excused() {
+        let at = [10.0, 68.0, -5.0];
+        let ghast = EntityState {
+            id: 7,
+            kind: "minecraft:happy_ghast".to_string(),
+            position: [10.0, 64.0, -5.0], // 4.0 blocks below player feet
+            ..Default::default()
+        };
+        assert!(entity_near(&[ghast], 1, at, 0.0));
     }
 }

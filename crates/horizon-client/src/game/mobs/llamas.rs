@@ -140,7 +140,7 @@ impl Game<'_> {
         let m = &self.mobs[index];
         let carpet = |i: &str| i.ends_with("_carpet") && i.starts_with("minecraft:");
         if !item.is_empty() && carpet(item) && m.extra.body_id().is_none() {
-            let held = self.inventory[self.selected].clone().map(|mut stack| {
+            let held = self.held().cloned().map(|mut stack| {
                 stack.count = 1;
                 stack
             });

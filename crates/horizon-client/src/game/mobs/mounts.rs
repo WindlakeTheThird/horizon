@@ -246,7 +246,7 @@ impl Game<'_> {
     }
     /// `Pig` / `Strider.mobInteract`: saddle an adult, or ride a saddled one.
     fn interact_steerable(&mut self, index: usize, item: &str) -> bool {
-        let held = self.inventory[self.selected].clone();
+        let held = self.held().cloned();
         let m = &mut self.mobs[index];
         if m.is_baby() || !m.alive() || Some(m.id) == self.riding {
             return false;
@@ -303,20 +303,25 @@ impl Game<'_> {
         if self.mobs[i].species() != species || !equine::boost(&mut self.mobs[i]) {
             return false;
         }
-        if let Some(stack) = self.inventory[self.selected].clone() {
+        if let Some(stack) = self.held().cloned() {
             let (updated, broken) = self.damage_stack(&stack, wear, true);
-            if self.inventory[self.selected].as_ref() == Some(&stack) {
-                self.inventory[self.selected] = updated;
+            if self.held() == Some(&stack) {
+                *self.held_mut() = updated;
                 if let Some(broken) = broken {
-                    self.player_equipment_broke(
-                        horizon_core::equipment_slot::EquipmentSlot::MainHand,
-                        &broken,
-                    );
+                    let slot = match self.hand {
+                        crate::game::Hand::Main => {
+                            horizon_core::equipment_slot::EquipmentSlot::MainHand
+                        }
+                        crate::game::Hand::Off => {
+                            horizon_core::equipment_slot::EquipmentSlot::OffHand
+                        }
+                    };
+                    self.player_equipment_broke(slot, &broken);
                     self.award_stat("broken", &broken.item, 1);
                     // hurtAndConvertOnBreak keeps the broken stick's components.
                     let mut rod = stack.transmute("minecraft:fishing_rod", 1);
                     rod.damage = 0;
-                    self.inventory[self.selected] = Some(rod);
+                    *self.held_mut() = Some(rod);
                 }
             }
         }

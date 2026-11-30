@@ -3646,3 +3646,26 @@ fn a_moves_turn_still_counts_while_a_teleport_awaits() {
     assert!(hub.guests[0].awaiting_teleport.is_some());
     assert!(hub.guests[0].left_reason.is_empty());
 }
+
+
+#[test]
+fn teleport_clears_floating_and_pauses_ticks_while_awaiting_confirm() {
+    let (mut hub, _rx) = hub_with_a_guest();
+    hub.guests.update(0, |g| {
+        g.client_is_floating = true;
+        g.above_ground_ticks = 79;
+    });
+    hub.teleport_command(0, [1000.5, 64.0, 1000.5], [false; 3]);
+    assert!(!hub.guests[0].client_is_floating);
+    assert_eq!(hub.guests[0].above_ground_ticks, 0);
+    assert!(hub.guests[0].awaiting_teleport.is_some());
+
+    // Even if floating were set while awaiting teleport confirmation, tick_floating must not kick.
+    hub.guests.update(0, |g| g.client_is_floating = true);
+    let mut events = Vec::new();
+    for _ in 0..100 {
+        hub.tick_floating(0, &mut events);
+    }
+    assert!(events.is_empty(), "must not kick while awaiting teleport");
+    assert_eq!(hub.guests[0].above_ground_ticks, 0);
+}

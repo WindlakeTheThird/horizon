@@ -9,7 +9,7 @@ impl Hub {
     pub fn recording(&self) -> bool {
         self.anticheat
             .as_deref()
-            .is_some_and(|ac| ac.config.runs(Check::Prediction))
+            .is_some_and(|ac| ac.config.runs(Check::Prediction) || ac.config.runs(Check::Blatant))
     }
 
     /// A move packet from guest `i`, as it came: the prediction's record of the client tick.

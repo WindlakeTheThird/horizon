@@ -172,9 +172,7 @@ impl Game<'_> {
                 return false;
             }
             self.eject_sulfur_block(index);
-            let held = self.inventory[self.selected]
-                .clone()
-                .map(|s| ItemStack { count: 1, ..s });
+            let held = self.held().cloned().map(|s| ItemStack { count: 1, ..s });
             self.mobs[index].extra.set_body_stack(held);
             self.consume_held_for_transfer();
             self.sulfur_sound(index, "entity.sulfur_cube.absorb");

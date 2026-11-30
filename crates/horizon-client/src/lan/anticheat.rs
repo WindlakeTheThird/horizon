@@ -10,10 +10,14 @@ use horizon_anticheat::{Check, Config, Strikes};
 use horizon_core::geometry::{Aabb, Vec3};
 use horizon_core::nbt::{JavaString, Tag};
 use std::{
+    collections::HashMap,
     io::{self, Write},
     path::Path,
-    time::Instant,
+    time::{Duration, Instant},
 };
+
+/// Window over which repeated anticheat kicks escalate a player's reconnect cooldown.
+const KICK_COOLDOWN_WINDOW: Duration = Duration::from_secs(30 * 60);
 
 pub struct Anticheat {
     pub config: Config,
@@ -21,6 +25,8 @@ pub struct Anticheat {
     log: Option<LogWriter>,
     /// The players' kicks by check, read from `strikes` at the first kick.
     strikes: Option<StrikeStore>,
+    /// Recent kicks per player UUID: `(kicks_in_window, last_kick, blocked_until)`.
+    kick_cooldowns: HashMap<u128, (u32, Instant, Instant)>,
     /// When the previous server tick started, for the timer's balance.
     last_tick: Option<Instant>,
     tick_rate: f32,
@@ -32,9 +38,42 @@ impl Anticheat {
             config,
             log: None,
             strikes: None,
+            kick_cooldowns: HashMap::new(),
             last_tick: None,
             tick_rate: 20.0,
         }
+    }
+
+    /// Records an anticheat kick for `uuid` and returns the reconnect cooldown to enforce
+    /// (0 on the 1st kick in 30m, then 1m, 5m, 15m on repeat kicks).
+    fn record_kick_cooldown(&mut self, uuid: u128, now: Instant) -> Duration {
+        let prev = self
+            .kick_cooldowns
+            .get(&uuid)
+            .copied()
+            .filter(|&(_, last, _)| now.saturating_duration_since(last) <= KICK_COOLDOWN_WINDOW)
+            .map_or(0, |(n, _, _)| n);
+        let kicks = prev.saturating_add(1);
+        let wait = match kicks {
+            0 | 1 => Duration::ZERO,
+            2 => Duration::from_secs(60),
+            3 => Duration::from_secs(300),
+            _ => Duration::from_secs(900),
+        };
+        self.kick_cooldowns.insert(uuid, (kicks, now, now + wait));
+        wait
+    }
+
+    /// Remaining reconnect cooldown for `uuid`, if any.
+    fn reconnect_wait(&mut self, uuid: u128, now: Instant) -> Option<Duration> {
+        let &(_, last, until) = self.kick_cooldowns.get(&uuid)?;
+        if until > now {
+            return Some(until.saturating_duration_since(now));
+        }
+        if now.saturating_duration_since(last) > KICK_COOLDOWN_WINDOW {
+            self.kick_cooldowns.remove(&uuid);
+        }
+        None
     }
 
     fn write_log(&mut self, line: &str) {
@@ -59,15 +98,7 @@ impl Anticheat {
             let Ok(thread) = std::thread::Builder::new()
                 .name("anticheat-log".into())
                 .spawn(move || {
-                    // The lines waiting are written together, flushed once none is left.
-                    let mut file = std::io::BufWriter::new(file);
-                    while let Ok(entry) = lines.recv() {
-                        let _ = file.write_all(entry.as_bytes());
-                        for entry in lines.try_iter() {
-                            let _ = file.write_all(entry.as_bytes());
-                        }
-                        let _ = file.flush();
-                    }
+                    write_log_loop(path, file, lines, ANTICHEAT_LOG_MAX_BYTES);
                 })
             else {
                 return;
@@ -259,7 +290,8 @@ impl Hub {
         let Some(ac) = self.anticheat.as_deref() else {
             return;
         };
-        if ac.config.runs(Check::Prediction) {
+        let runs_pred = ac.config.runs(Check::Prediction);
+        if runs_pred || ac.config.runs(Check::Blatant) {
             let overdue = self.guests.update(i, |g| {
                 let (input, sprinting) = (g.input, g.client_sprinting);
                 let record = g.record.get_or_insert_default();
@@ -270,7 +302,7 @@ impl Hub {
             });
             // A client that leaves the pings unanswered keeps the replay from knowing what it had
             // seen: once a second while it does, that counts as a tick as far off as one can weigh.
-            if let Some(pings) = overdue {
+            if runs_pred && let Some(pings) = overdue {
                 let detail = format!("left the server's last {pings} pings unanswered");
                 self.flag(i, Check::Prediction, 5.0, &detail, events);
             }
@@ -286,14 +318,21 @@ impl Hub {
             .guests
             .update(i, |g| g.anticheat.timer.tick_end(rate, config))
         {
+            // Count only the first timer flag per 10-second wall-clock window with weight 2,
+            // so lag-spike bursts do not stack onto clean connections.
+            if self
+                .guests
+                .update(i, |g| g.anticheat.timer.take_flag_window())
+            {
             self.flag(
                 i,
                 Check::Timer,
-                1.0,
+                    2.0,
                 &format!("{ahead:.0} ms ahead"),
                 events,
             );
         }
+    }
     }
 
     /// ServerboundAttackPacket on entity `target`: `combat`. Returns whether the attack is dropped:
@@ -515,14 +554,45 @@ impl Hub {
         conn: u32,
         over: &super::prediction::Over,
         agreed: [f64; 3],
+        dimension: &str,
     ) -> Vec<HostEvent> {
         let mut events = Vec::new();
         if let Some(i) = self.guests.iter().position(|g| g.conn == conn) {
+            let runs_blatant = self
+                .anticheat
+                .as_deref()
+                .is_some_and(|ac| ac.config.runs(Check::Blatant));
+            let runs_prediction = self
+                .anticheat
+                .as_deref()
+                .is_some_and(|ac| ac.config.runs(Check::Prediction));
+            // Evaluate Blatant first so its anchored `gross_from` setback takes precedence if both act.
+            if over.gross > 0 && runs_blatant {
+                let gticks = if over.gross == 1 { "tick" } else { "ticks" };
+                let gworst = over.gross_worst.map_or(String::new(), |p| {
+                    format!("; {}, dim {dimension}", p.describe())
+                });
+                let kind = if over.gross_air {
+                    "air flight exceeded replay"
+                } else {
+                    "ground speed exceeded replay"
+                };
+                let gdetail = format!("{kind} ({} {gticks}{gworst})", over.gross);
+                self.flag_to(
+                    i,
+                    Check::Blatant,
+                    over.gross as f32,
+                    &gdetail,
+                    &mut events,
+                    Some(over.gross_from.unwrap_or(agreed)),
+                );
+            }
+            if over.ticks > 0 && runs_prediction {
             let ticks = if over.ticks == 1 { "tick" } else { "ticks" };
             // The worst tick as played, so the log tells a lag, a glide or a ladder from a cheat.
-            let worst = over
-                .at_worst
-                .map_or(String::new(), |p| format!("; {}", p.describe()));
+                let worst = over.at_worst.map_or(String::new(), |p| {
+                    format!("; {}, dim {dimension}", p.describe())
+                });
             let detail = format!(
                 "moved up to {:.3} blocks off what its keys allow ({} {ticks}{worst})",
                 over.worst, over.ticks
@@ -536,6 +606,7 @@ impl Hub {
                 &mut events,
                 Some(agreed),
             );
+        }
         }
         events
     }
@@ -567,10 +638,16 @@ impl Hub {
             )
         });
         let ban_after = ac.config.actions(check).ban_after;
-        let (kicks, ban) = if v.kick {
-            ac.strike(uuid, check)
+        let (kicks, ban, cooldown) = if v.kick {
+            let (k, b) = ac.strike(uuid, check);
+            let wait = if b {
+                Duration::ZERO
         } else {
-            (0, false)
+                ac.record_kick_cooldown(uuid, Instant::now())
+            };
+            (k, b, wait)
+        } else {
+            (0, false, Duration::ZERO)
         };
         let warned;
         let action = if ban {
@@ -616,7 +693,7 @@ impl Hub {
                 reason: format!("Horizon anticheat: {}", check.name()),
             });
         } else if v.kick {
-            self.anticheat_kick(self.guests[i].conn);
+            self.anticheat_kick_with_wait(self.guests[i].conn, cooldown);
         } else if v.setback
             && !matches!(check, Check::Combat | Check::Ground)
             && self.guests[i].awaiting_teleport.is_none()
@@ -631,6 +708,102 @@ impl Hub {
     /// Disconnects `conn` for the anticheat.
     pub fn anticheat_kick(&mut self, conn: u32) {
         self.kick(conn, text("Kicked by the server's anticheat", "white"));
+    }
+
+    fn anticheat_kick_with_wait(&mut self, conn: u32, wait: Duration) {
+        if wait.is_zero() {
+            self.anticheat_kick(conn);
+        } else {
+            let msg = format!(
+                "Kicked by the server's anticheat. Try again in {}.",
+                format_cooldown(wait)
+            );
+            self.kick(conn, text(&msg, "white"));
+        }
+    }
+
+    /// Rejects a reconnecting `conn` if `uuid` is still inside its escalating anticheat kick
+    /// cooldown. Returns `true` when rejected.
+    pub fn anticheat_reject_cooldown(&mut self, conn: u32, uuid: u128) -> bool {
+        let Some(wait) = self
+            .anticheat
+            .as_deref_mut()
+            .and_then(|ac| ac.reconnect_wait(uuid, Instant::now()))
+        else {
+            return false;
+        };
+        let msg = format!(
+            "Kicked by the server's anticheat. Try again in {}.",
+            format_cooldown(wait)
+        );
+        self.kick(conn, text(&msg, "white"));
+        true
+    }
+}
+
+fn format_cooldown(wait: Duration) -> String {
+    let secs = wait.as_secs().max(1);
+    if secs >= 60 {
+        let mins = secs / 60;
+        let rem = secs % 60;
+        if rem == 0 {
+            format!("{mins}m")
+        } else {
+            format!("{mins}m {rem}s")
+        }
+    } else {
+        format!("{secs}s")
+    }
+}
+
+/// Maximum size of `anticheat.log` before rotating to `anticheat.log.1` (50 MiB).
+const ANTICHEAT_LOG_MAX_BYTES: u64 = 50 * 1024 * 1024;
+
+fn rotated_log_path(path: &Path) -> std::path::PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".1");
+    std::path::PathBuf::from(name)
+}
+
+fn write_log_loop(
+    path: std::path::PathBuf,
+    file: std::fs::File,
+    lines: std::sync::mpsc::Receiver<String>,
+    max_bytes: u64,
+) {
+    let mut written = file.metadata().map_or(0, |m| m.len());
+    let mut file = std::io::BufWriter::new(file);
+    let rotate_if_needed = |file: &mut std::io::BufWriter<std::fs::File>, written: &mut u64| {
+        if *written < max_bytes {
+            return;
+        }
+        let _ = file.flush();
+        let backup = rotated_log_path(&path);
+        let _ = std::fs::rename(&path, &backup);
+        if let Ok(fresh) = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&path)
+        {
+            *file = std::io::BufWriter::new(fresh);
+            *written = 0;
+        }
+    };
+    while let Ok(entry) = lines.recv() {
+        rotate_if_needed(&mut file, &mut written);
+        let bytes = entry.as_bytes();
+        if file.write_all(bytes).is_ok() {
+            written = written.saturating_add(bytes.len() as u64);
+        }
+        for entry in lines.try_iter() {
+            rotate_if_needed(&mut file, &mut written);
+            let bytes = entry.as_bytes();
+            if file.write_all(bytes).is_ok() {
+                written = written.saturating_add(bytes.len() as u64);
+            }
+        }
+        let _ = file.flush();
     }
 }
 
@@ -827,5 +1000,64 @@ mod tests {
             [0.0, 70.0, 0.0],
             [0.0, 80.0, 0.0]
         ));
+    }
+
+    #[test]
+    fn anticheat_log_rotates_once_it_reaches_the_size_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("anticheat.log");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(
+            "first-entry-over-cap
+"
+            .to_owned(),
+        )
+        .unwrap();
+        tx.send(
+            "second-entry-fresh
+"
+            .to_owned(),
+        )
+        .unwrap();
+        drop(tx);
+        write_log_loop(path.clone(), file, rx, 16);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "second-entry-fresh
+"
+        );
+        assert_eq!(
+            std::fs::read_to_string(rotated_log_path(&path)).unwrap(),
+            "first-entry-over-cap
+"
+        );
+    }
+
+    #[test]
+    fn escalating_kick_cooldown_blocks_repeat_kicks_and_resets_after_window() {
+        let mut ac = Anticheat::new(Config::default());
+        let t0 = Instant::now();
+        // 1st kick: no cooldown so an isolated lag kick is painless.
+        assert_eq!(ac.record_kick_cooldown(42, t0), Duration::ZERO);
+        assert!(ac.reconnect_wait(42, t0).is_none());
+        // 2nd, 3rd, 4th kicks within 30m escalate: 60s -> 300s -> 900s.
+        let t1 = t0 + Duration::from_secs(10);
+        assert_eq!(ac.record_kick_cooldown(42, t1), Duration::from_secs(60));
+        assert!(ac.reconnect_wait(42, t1 + Duration::from_secs(30)).is_some());
+        assert!(ac.reconnect_wait(42, t1 + Duration::from_secs(61)).is_none());
+
+        let t2 = t1 + Duration::from_secs(70);
+        assert_eq!(ac.record_kick_cooldown(42, t2), Duration::from_secs(300));
+        let t3 = t2 + Duration::from_secs(310);
+        assert_eq!(ac.record_kick_cooldown(42, t3), Duration::from_secs(900));
+
+        // After 30m clean window, resets back to 1st kick (0s).
+        let t4 = t3 + KICK_COOLDOWN_WINDOW + Duration::from_secs(1);
+        assert_eq!(ac.record_kick_cooldown(42, t4), Duration::ZERO);
     }
 }
