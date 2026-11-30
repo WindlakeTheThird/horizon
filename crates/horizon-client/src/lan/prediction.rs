@@ -907,6 +907,8 @@ mod tests {
     use super::*;
     use crate::{motion::MotionWorld, world::World};
 
+    mod fuzz;
+
     /// Keys for each tick: 20 walking, 12 sprint-jumping, 12 strafing while turning, 6 still.
     fn script() -> Vec<(u8, f32)> {
         let mut ticks = Vec::new();

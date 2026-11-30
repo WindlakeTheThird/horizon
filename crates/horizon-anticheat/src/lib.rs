@@ -24,6 +24,9 @@ use serde::{Deserialize, Serialize};
 pub mod combat;
 pub mod timer;
 
+#[cfg(test)]
+mod fuzz_tests;
+
 /// What one check's violation level leads to.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Actions {

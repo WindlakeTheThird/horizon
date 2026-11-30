@@ -811,6 +811,8 @@ fn write_log_loop(
 mod tests {
     use super::*;
 
+    mod fuzz;
+
     #[test]
     fn a_failed_strike_save_keeps_the_last_complete_history() {
         let dir = tempfile::tempdir().unwrap();
