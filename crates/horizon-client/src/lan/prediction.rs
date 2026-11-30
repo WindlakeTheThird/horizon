@@ -331,7 +331,9 @@ impl Replay {
             at,
             kept_motion: false,
             ended: record.ended(),
-            changed: record.changes(),
+            // What the server sent that the client hadn't handled yet still reaches it: a knockback
+            // among it moves the client after the replay's moves agree with it again.
+            changed: record.changes_seen(),
         };
         let mut replay = Self::new(server, &restart);
         replay.excuse();
@@ -1270,6 +1272,64 @@ mod tests {
                     within(fixture, &mut scene, b, |w| w.replayed_tick(keys, sprinting))
                 })
                 .unwrap();
+            let played = replay.ticks.back().unwrap().describe();
+            assert_eq!(over, Over::default(), "tick {tick}: {played}");
+        }
+        assert!(highest > 0.5, "the knockback threw the client {highest} up");
+    }
+
+    /// A stall longer than the record keeps: the replay starts again from the record's present. A
+    /// knockback the server sent just before, which the client hadn't handled yet, reaches it after
+    /// the replay's moves agree with it again, and the replay takes it then too.
+    #[test]
+    fn a_knockback_not_yet_handled_is_played_after_the_replay_starts_again() {
+        let Some(fixture) = crate::test_fixtures::vanilla() else {
+            return;
+        };
+        let mut scene = floor(fixture);
+        let start = Vec3::new(20.5, 5.0, 12.5);
+        let mut client = PlayerMotion::new(&fixture.motion, start).unwrap();
+        client.client_side = true;
+        let server = PlayerMotion::new(&fixture.motion, start).unwrap();
+        let mut record = Record::default();
+        record.teleported([start.x, start.y, start.z], false);
+        let mut replay = Replay::new(&server, &record.take_restart().unwrap());
+        let knockback = [0.9, 0.5, -0.4];
+        let mut highest = 0.0_f64;
+        for tick in 0..90u64 {
+            // The knockback goes out on the last tick of the stall.
+            if tick == 59 {
+                record.changed(tick, Change::Knockback(knockback));
+            }
+            record.pinged(tick);
+            // The client handles a server tick sixteen ticks after it.
+            if let Some(handled) = tick.checked_sub(16) {
+                if handled == 59 {
+                    let knockback = Vec3::new(knockback[0], knockback[1], knockback[2]);
+                    client.velocity = client.velocity.add_vector(knockback);
+                }
+                assert!(record.pong(handled, tick));
+            }
+            within(fixture, &mut scene, &mut client, |w| {
+                w.controlled_simulation_tick(keys(1)).unwrap()
+            });
+            let p = client.position;
+            highest = highest.max(p.y - start.y);
+            let ground = u8::from(client.ground.on_ground);
+            record.moved(Some([p.x, p.y, p.z]), Some((0.0, 0.0)), ground);
+            record.tick_end(1, client.sprinting);
+            // The stall: ticks 10 to 59 are heard together, more of them than the record keeps.
+            if (10..60).contains(&tick) {
+                continue;
+            }
+            let caught_up = replay.catch_up(&record, &server, 0.03, |b, keys, sprinting| {
+                within(fixture, &mut scene, b, |w| w.replayed_tick(keys, sprinting))
+            });
+            let Some(over) = caught_up else {
+                assert_eq!(tick, 60);
+                replay = Replay::rebased(&server, [p.x, p.y, p.z], &record);
+                continue;
+            };
             let played = replay.ticks.back().unwrap().describe();
             assert_eq!(over, Over::default(), "tick {tick}: {played}");
         }

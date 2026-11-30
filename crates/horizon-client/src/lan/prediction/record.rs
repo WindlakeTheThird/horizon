@@ -248,6 +248,19 @@ impl Record {
         self.changed
     }
 
+    /// The changes the client had handled when its last tick ended: what the server sent after the
+    /// server tick that tick had seen reaches it later.
+    pub fn changes_seen(&self) -> u64 {
+        let seen = self.ticks.back().map_or(self.seen, |tick| tick.seen);
+        let later = self
+            .changes
+            .iter()
+            .rev()
+            .take_while(|&&(sent, _)| seen.is_none_or(|seen| sent > seen))
+            .count();
+        self.changed - later as u64
+    }
+
     /// The changes after the first `applied`, oldest first; None when some of them are no longer kept.
     pub fn changes_since(
         &self,
@@ -502,6 +515,27 @@ mod tests {
         // sent in the tick under way): every change so far is behind it.
         r.teleported([5.0, 6.0, 7.0], false);
         assert_eq!(r.take_restart().unwrap().changed, 2);
+    }
+
+    /// A client three server ticks behind: what the server sent in those ticks isn't handled yet.
+    #[test]
+    fn the_changes_a_client_has_handled_end_at_what_its_last_tick_had_seen() {
+        let mut r = Record::default();
+        r.changed(1, Change::Effects);
+        assert_eq!(r.changes_seen(), 0, "nothing answered yet");
+        for tick in 1..=6 {
+            r.pinged(tick);
+        }
+        r.changed(3, Change::Velocity([0.0, 0.4, 0.0]));
+        r.changed(5, Change::Knockback([0.9, 0.5, 0.0]));
+        assert!(r.pong(3, 6));
+        // The answer counts from the tick it came in, once that tick has ended.
+        assert_eq!(r.changes_seen(), 2);
+        r.tick_end(0, false);
+        assert_eq!((r.changes(), r.changes_seen()), (3, 2));
+        assert!(r.pong(5, 6));
+        r.tick_end(0, false);
+        assert_eq!(r.changes_seen(), 3);
     }
 
     #[test]
