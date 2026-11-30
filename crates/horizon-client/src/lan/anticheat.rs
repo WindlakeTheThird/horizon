@@ -242,6 +242,17 @@ fn carries_player(kind: &str, at: [f64; 3], player: [f64; 3]) -> bool {
         && (-1.0..=4.5).contains(&up)
 }
 
+/// Whether a moving piston (piston/slime elevator or flying machine) is within reach of `player`,
+/// matching `game::network::prediction`'s `moving_pistons` excuse so `ground` doesn't judge a
+/// player standing on a block mid-transition.
+fn near_moving_piston<T>(pistons: &[([i32; 3], T)], player: [f64; 3]) -> bool {
+    pistons.iter().any(|(p, _)| {
+        (f64::from(p[0]) + 0.5 - player[0]).abs() <= 2.5
+            && (f64::from(p[2]) + 0.5 - player[2]).abs() <= 2.5
+            && (player[1] - (f64::from(p[1]) + 0.5)).abs() <= 2.5
+    })
+}
+
 fn text(s: &str, color: &str) -> Tag {
     Tag::compound([
         ("text", Tag::String(JavaString::from(s))),
@@ -510,6 +521,7 @@ impl Hub {
             .entities
             .iter()
             .any(|e| carries_player(&e.kind, e.position, to))
+            || near_moving_piston(&ctx.world.moving_pistons, to)
         {
             return None;
         }
@@ -1061,5 +1073,11 @@ mod tests {
         // After 30m clean window, resets back to 1st kick (0s).
         let t4 = t3 + KICK_COOLDOWN_WINDOW + Duration::from_secs(1);
         assert_eq!(ac.record_kick_cooldown(42, t4), Duration::ZERO);
+    }
+
+    #[test]
+    fn moving_piston_near_player_excuses_ground_claim() {
+        assert!(near_moving_piston(&[([10, 70, -5], ())], [10.5, 71.8, -4.5]));
+        assert!(!near_moving_piston(&[([10, 70, -5], ())], [20.5, 71.8, -4.5]));
     }
 }
