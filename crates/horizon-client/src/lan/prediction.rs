@@ -390,7 +390,8 @@ impl Replay {
     /// (a burst of them came with the accept): what they did to the body (its jump delay) goes on
     /// through the teleport. Then applies the changes the server sent before the teleport that those
     /// ticks hadn't seen: the client had them all when it accepted it. Nothing counts. False when the
-    /// record no longer keeps them.
+    /// record no longer keeps them: what the client keeps through the teleport is then unknown, and
+    /// the replay is excused, as the one that starts at the teleport must be ([`Replay::excused`]).
     pub fn finish(
         &mut self,
         record: &Record,
@@ -409,9 +410,11 @@ impl Replay {
             )
             .is_none()
         {
+            self.excuse();
             return false;
         }
         let Some(changes) = record.changes_since(self.applied) else {
+            self.excuse();
             return false;
         };
         let left = usize::try_from(restart.changed.saturating_sub(self.applied)).unwrap_or(0);
@@ -674,7 +677,9 @@ impl Replay {
                         body.item_use_speed = used;
                     }
                     if candidate & 4 != 0 {
-                        body.no_jump_delay = i32::from(body.no_jump_delay == 0);
+                        // The jump the other way. The wait is counted down before the jump, so a
+                        // wait of 1 holds no jump back: 2 does, for this tick.
+                        body.no_jump_delay = if body.no_jump_delay > 1 { 0 } else { 2 };
                     }
                     if let Some(met) = meeting.filter(|_| candidate & 8 != 0) {
                         body.velocity = body.velocity.add_vector(met);
@@ -1276,6 +1281,83 @@ mod tests {
             assert_eq!(over, Over::default(), "tick {tick}: {played}");
         }
         assert!(highest > 0.5, "the knockback threw the client {highest} up");
+    }
+
+    /// A teleport accepted in a stall longer than the record keeps: the ticks before it can't be
+    /// played, so the wait after the client's last jump, which it keeps through the teleport, isn't
+    /// known. A client holding the jump key waits it out on the ground; the replay that starts at the
+    /// teleport is excused, and tries the jump both ways.
+    #[test]
+    fn a_jump_wait_kept_through_a_teleport_in_a_long_stall_is_not_flagged() {
+        let Some(fixture) = crate::test_fixtures::vanilla() else {
+            return;
+        };
+        let mut scene = floor(fixture);
+        let start = Vec3::new(20.5, 5.0, 12.5);
+        let mut client = PlayerMotion::new(&fixture.motion, start).unwrap();
+        client.client_side = true;
+        let server = PlayerMotion::new(&fixture.motion, start).unwrap();
+        let mut record = Record::default();
+        record.teleported([start.x, start.y, start.z], false);
+        let mut replay = Replay::new(&server, &record.take_restart().unwrap());
+        let (mut teleported, mut waited, mut highest) = (false, 0, 0.0_f64);
+        for tick in 0..90u64 {
+            // Forward, and from the stall on the jump key too.
+            let input = if tick < 10 { 1 } else { 17 };
+            // Two ticks after a jump, the server's teleport brings the client back to the start.
+            let teleport = !teleported && tick >= 40 && client.no_jump_delay == 8;
+            if teleport {
+                record.changed(tick, Change::Teleport);
+            }
+            record.pinged(tick);
+            if teleport {
+                teleported = true;
+                (client.position, client.velocity) = (start, Vec3::ZERO);
+                record.teleported([start.x, start.y, start.z], false);
+            }
+            assert!(record.pong(tick, tick));
+            within(fixture, &mut scene, &mut client, |w| {
+                w.controlled_simulation_tick(keys(input)).unwrap()
+            });
+            let p = client.position;
+            if teleported {
+                waited += u32::from(client.ground.on_ground && client.no_jump_delay > 0);
+                highest = highest.max(p.y - start.y);
+            }
+            let ground = u8::from(client.ground.on_ground);
+            record.moved(Some([p.x, p.y, p.z]), Some((0.0, 0.0)), ground);
+            record.tick_end(input, client.sprinting);
+            // The stall: ticks 10 to 59 are heard together, more of them than the record keeps.
+            if (10..60).contains(&tick) {
+                continue;
+            }
+            if let Some(restart) = record.take_restart() {
+                // As the game starts the replay again at a teleport (Game::guest_replay).
+                let finished = replay.finish(&record, &server, &restart, |b, keys, sprinting| {
+                    within(fixture, &mut scene, b, |w| w.replayed_tick(keys, sprinting))
+                });
+                assert!(!finished, "the ticks before the teleport are still kept");
+                let excused = replay.excused();
+                replay = Replay::new(&server, &restart);
+                replay.restart(&restart);
+                if excused {
+                    replay.excuse();
+                }
+            }
+            let caught_up = replay.catch_up(&record, &server, 0.03, |b, keys, sprinting| {
+                within(fixture, &mut scene, b, |w| w.replayed_tick(keys, sprinting))
+            });
+            let played = replay.ticks.back().unwrap().describe();
+            assert_eq!(caught_up, Some(Over::default()), "tick {tick}: {played}");
+        }
+        assert!(
+            teleported && waited >= 3,
+            "the client waited {waited} ticks"
+        );
+        assert!(
+            highest > 1.0,
+            "the client jumped {highest} high after its wait"
+        );
     }
 
     /// A stall longer than the record keeps: the replay starts again from the record's present. A
