@@ -1,3 +1,4 @@
+mod anticheat_stream_tests;
 mod block_send_bench;
 mod bundle_sound_tests;
 mod cave_air_tests;

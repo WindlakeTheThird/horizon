@@ -492,7 +492,8 @@ impl Hub {
     /// Whether something at `to` can hold guest `i` up; None: not judged. Only blocks that can't hold
     /// anyone are judged: nothing but air and fluids around the feet, and no collision a tenth of a block
     /// below. Anything else (powder snow, scaffolding, a block the server doesn't have yet) and a boat,
-    /// minecart, shulker or happy ghast under the player: not judged.
+    /// minecart, shulker or happy ghast under the player: not judged. A block beside the feet that
+    /// goes on up past them (a wall, a shaft's side) is no ground: a fall along one is judged.
     fn ground_holds(&self, i: usize, to: [f64; 3], ctx: &TickCtx) -> Option<bool> {
         let g = &self.guests[i];
         // No fall damage to skip.
@@ -507,11 +508,24 @@ impl Hub {
         let lo =
             [to[0] - half - 0.0625, to[1] - 0.6, to[2] - half - 0.0625].map(|v| v.floor() as i32);
         let hi = [to[0] + half + 0.0625, to[1], to[2] + half + 0.0625].map(|v| v.floor() as i32);
+        let empty = |x: i32, y: i32, z: i32| {
+            let state = ctx.world.block(x, y, z).0;
+            self.encoder.is_air(state) || self.encoder.has_fluid(state)
+        };
+        // Whether the body is over the cell along an axis, by more than a move may enter a block
+        // (`Hub::collide` refuses 1.0E-5).
+        let over = |at: f64, cell: i32| {
+            at - half + 1.0e-4 < f64::from(cell + 1) && at + half - 1.0e-4 > f64::from(cell)
+        };
         for x in lo[0]..=hi[0] {
             for z in lo[2]..=hi[2] {
+                let beside = !(over(to[0], x) && over(to[2], z));
                 for y in lo[1]..=hi[1] {
-                    let state = ctx.world.block(x, y, z).0;
-                    if !self.encoder.is_air(state) && !self.encoder.has_fluid(state) {
+                    // A block under the body may hold it whatever its shape, and one beside it by
+                    // its top (an edge the body is a hair off). With a block on top of it, it is a
+                    // wall: every fall down a shaft or a cliff's face went unjudged for it, and a
+                    // no-fall's claims there stood.
+                    if !empty(x, y, z) && !(beside && !empty(x, y + 1, z)) {
                         return None;
                     }
                 }
