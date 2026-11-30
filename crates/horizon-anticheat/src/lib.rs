@@ -355,6 +355,9 @@ impl Player {
         let i = check as usize;
         let a = config.actions(check);
         let cap = MAX_VL.max(a.setback).max(a.alert).max(a.kick);
+        // A weight that measures nothing (NaN, below 0) raises nothing: `min` took a NaN level to
+        // the cap, which kicks, and a negative one left the level below 0.
+        let weight = if weight > 0.0 { weight } else { 0.0 };
         let vl = (self.vl_at(config, check, now) + weight).min(cap);
         self.vl[i] = vl;
         self.flagged[i] = now;
@@ -381,6 +384,30 @@ mod tests {
             enabled: true,
             ..Config::default()
         }
+    }
+
+    /// A weight that measures nothing (not a number, below 0) raises no level: a NaN one took the
+    /// level straight to its cap, which kicks, and a negative infinity left it below 0 for good.
+    #[test]
+    fn a_weight_that_is_not_a_number_from_0_up_flags_nothing() {
+        let mut c = Config::default();
+        c.blatant.setback = 12.0;
+        c.blatant.alert = 12.0;
+        c.blatant.kick = 35.0;
+        for weight in [f32::NAN, f32::NEG_INFINITY, -1.0, -0.0] {
+            let mut p = Player::default();
+            assert_eq!(p.flag(&c, Check::Blatant, 3.0, 10).vl, 3.0);
+            let v = p.flag(&c, Check::Blatant, weight, 10);
+            assert_eq!(
+                (v.vl, v.setback, v.alert, v.kick),
+                (3.0, false, false, false),
+                "{weight}"
+            );
+            assert_eq!(p.vl(&c, Check::Blatant, 10), 3.0, "{weight}");
+        }
+        // An infinite one is as heavy as a weight gets: the cap.
+        let v = Player::default().flag(&c, Check::Blatant, f32::INFINITY, 10);
+        assert_eq!((v.vl, v.kick), (MAX_VL, true));
     }
 
     #[test]
