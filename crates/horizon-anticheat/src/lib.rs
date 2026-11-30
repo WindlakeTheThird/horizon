@@ -179,8 +179,9 @@ checks! {
         tolerance: f64 = 0.03,
     }
 
-    /// Blatant: ground-speed movement far above what the replay allows (direction key held,
-    /// not in water/gliding/flying/riding). Logs only by default; tuned for setback/kick via
+    /// Blatant: ground-speed movement far above what the replay allows (not in
+    /// water/gliding/flying/riding; with no direction key told, once it is more than a slide),
+    /// or flight far faster across or up than it. Logs only by default; tuned for setback/kick via
     /// `server.toml` (`setback = 20`, `alert = 20`, `kick = 60`, `ban_after = 3`).
     blatant: Blatant => BlatantConfig [0.0, 0.0, 0.0, 1.0, 0] {
         /// Horizontal blocks/tick above the replay that count as a gross speed tick.
