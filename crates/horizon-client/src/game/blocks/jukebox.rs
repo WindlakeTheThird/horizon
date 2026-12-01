@@ -219,6 +219,10 @@ impl Game<'_> {
         };
         if matches!(branch, horizon_world::level::UseBranch::WithoutItem) {
             if has_record(state) {
+                // Quarantine keeps a held disc in the jukebox.
+                if self.quarantine_holds_in_block(pos) {
+                    return Some(Answer::Consume);
+                }
                 self.eject_record(pos);
                 return Some(Answer::Success);
             }
@@ -237,10 +241,7 @@ impl Game<'_> {
         let Some(song) = jukebox_playable(stack, self.res.items()) else {
             return Some(Answer::TryWithEmptyHand);
         };
-        let record = ItemStack {
-            count: 1,
-            ..stack.clone()
-        };
+        let record = self.one_from_hand(stack);
         if !self.creative {
             self.consume_held_for_transfer();
         }

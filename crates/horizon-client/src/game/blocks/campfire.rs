@@ -54,11 +54,9 @@ impl Game<'_> {
             return Ok(Some(true));
         }
         let key = (pos[0], pos[1], pos[2]);
+        let mut one = self.one_from_hand(&held);
         let placed = match self.world.block_entities.get_mut(&key) {
-            Some(BlockEntity::Campfire(c)) => {
-                let mut one = held.clone();
-                c.place_food(&mut one, time)
-            }
+            Some(BlockEntity::Campfire(c)) => c.place_food(&mut one, time),
             _ => false,
         };
         if placed {

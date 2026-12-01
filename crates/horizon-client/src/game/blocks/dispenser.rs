@@ -476,10 +476,7 @@ impl Game<'_> {
         facing: Direction,
         mut stack: ItemStack,
     ) -> Option<ItemStack> {
-        let one = ItemStack {
-            count: 1,
-            ..stack.clone()
-        };
+        let one = Self::one_of(&stack);
         stack.count -= 1;
         self.spawn_dispensed(pos, facing, one, 6);
         (stack.count > 0).then_some(stack)

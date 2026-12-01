@@ -758,11 +758,84 @@ impl Game<'_> {
             })
     }
 
+    /// Quarantine refuses a placement that would move a held stack out of the grid or the
+    /// furnace of window `container`, as it refuses a click on that stack.
+    fn quarantine_recipe_grid(&self, guest: &Guest, container: i32) -> bool {
+        let table = self.table_grid(guest.conn, container);
+        let block = (guest.menu.as_ref())
+            .filter(|menu| container != 0 && menu.window == container)
+            .and_then(|menu| match menu.slots {
+                Slots::Block(pos) => self.world.block_entities.get(&pos),
+                _ => None,
+            });
+        let grid = if container == 0 {
+            &guest.craft_grid[..]
+        } else {
+            &[]
+        };
+        (grid.iter().flatten())
+            .chain(table.iter().flatten().flatten())
+            .chain(block.into_iter().flat_map(|block| block.slots().iter().flatten()))
+            .any(|stack| self.quarantine_holds(stack))
+    }
+
+    /// The grid of the crafting table guest `conn` has open as window `container`.
+    fn table_grid(&self, conn: u32, container: i32) -> Option<[Option<ItemStack>; 9]> {
+        let table = self.lan.as_ref()?.menus.get(&conn)?.crafting.table.as_ref();
+        let (_, _, menu, _) = table.filter(|(window, ..)| *window == container)?;
+        Some(std::array::from_fn(|n| menu.slot(n + 1).cloned()))
+    }
+
+    /// `place`, which moves a recipe's ingredients into guest `conn`'s window `container`,
+    /// as the ledger sees a click there: a stack it splits between the inventory and the
+    /// grid or the furnace keeps its ID in one place only.
+    fn provenance_placement<R>(
+        &mut self,
+        conn: u32,
+        container: i32,
+        place: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let mut observation = self.provenance_window_before(conn, container);
+        if let Some(observation) = &mut observation
+            && let Some(mut grid) = self.table_grid(conn, container)
+        {
+            self.provenance_menu_input_before(observation, &mut grid);
+        }
+        let result = place(self);
+        if let Some(observation) = observation {
+            let mut grid = self.table_grid(conn, container).unwrap_or_default();
+            // The recipe book moves the stacks as shift-clicks would.
+            let cause = horizon_core::provenance::Cause::Click {
+                menu: container,
+                mode: 1,
+            };
+            self.provenance_menu_input_after_as(observation, cause, &mut grid);
+            let menus = self.lan.as_mut().and_then(|host| host.menus.get_mut(&conn));
+            if let Some((_, _, menu, _)) = menus
+                .and_then(|menus| menus.crafting.table.as_mut())
+                .filter(|(window, ..)| *window == container)
+            {
+                for (n, stack) in grid.into_iter().enumerate() {
+                    menu.load_slot(n + 1, stack);
+                }
+            }
+        }
+        result
+    }
+
     /// ServerGamePacketListenerImpl.handlePlaceRecipe: the guest's recipe
     /// book places a known recipe in their inventory grid, crafting table or furnace
     /// (`ServerPlaceRecipe`), and answers with a ghost recipe when the items
     /// are missing.
     pub(super) fn lan_place_recipe(
+        &mut self,
+        conn: u32,
+        p: &horizon_protocol::packets::recipes::PlaceRecipe,
+    ) {
+        self.provenance_placement(conn, p.container, |game| game.guest_place_recipe(conn, p));
+    }
+
+    fn guest_place_recipe(
         &mut self,
         conn: u32,
         p: &horizon_protocol::packets::recipes::PlaceRecipe,
@@ -790,6 +863,7 @@ impl Game<'_> {
         // An unknown or impossible recipe is refused outright.
         if !g.recipe_book.knows(&id)
             || self.quarantine_recipe_inputs(g, &id)
+            || self.quarantine_recipe_grid(g, p.container)
             || world_recipes!(self)
                 .placement(&id)
                 .is_none_or(|placement| placement.impossible())
@@ -939,7 +1013,7 @@ impl Game<'_> {
         else {
             return;
         };
-        if self.quarantine_recipe_inputs(g, &id) {
+        if self.quarantine_recipe_inputs(g, &id) || self.quarantine_recipe_grid(g, container) {
             return;
         }
         let blocked = container == 0 && (g.menu.is_some() || g.creative());
@@ -950,8 +1024,10 @@ impl Game<'_> {
         } else if blocked {
             Err(TransferError::Unavailable)
         } else {
-            self.lan_apply_recipe(gi, container, |menu, env| {
-                menu.transfer_recipe(env, &id, all)
+            self.provenance_placement(conn, container, |game| {
+                game.lan_apply_recipe(gi, container, |menu, env| {
+                    menu.transfer_recipe(env, &id, all)
+                })
             })
             .unwrap_or(Err(TransferError::Unavailable))
         };
@@ -2696,5 +2772,258 @@ mod empty_ingredient_placement_tests {
                 });
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod placement_provenance_tests {
+    use super::*;
+    use crate::game::native_guest_turn_tests::with_guests;
+    use horizon_core::provenance::{Actor, Cause, Loaded, Query, Sink, StackId};
+    use horizon_protocol::packets::recipes::PlaceRecipe;
+    use std::sync::Arc;
+
+    const FURNACE: (i32, i32, i32) = (4, 64, 5);
+
+    /// Guest 12 beside a furnace and a crafting table, with every recipe, and a ledger in
+    /// quarantine mode that tracks every stack.
+    fn with_stations(test: impl FnOnce(&mut Game<'_>, &dyn Sink)) {
+        let dir = tempfile::tempdir().unwrap();
+        with_guests(|game| {
+            game.build_registries();
+            game.set_allow_commands(true);
+            let Loaded::Active(sink) = horizon_antidupe::load_from_server_toml(
+                "[antidupe]\nenabled=true\ntrack='all'\nmode='quarantine'\nlog=''",
+                dir.path(),
+            ) else {
+                panic!("ledger did not open");
+            };
+            let hub = &mut game.lan.as_mut().unwrap().hub;
+            hub.set_provenance(Some(sink.clone()));
+            hub.update_guest(12, |guest| guest.place([3.0, 64.0, 5.0]))
+                .unwrap();
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
+            game.block_ticks
+                .add_empty_chunk(horizon_core::position::BlockPos::new(0, 0, 0).chunk())
+                .unwrap();
+            assert!(game.run_command("fill 0 63 0 9 63 9 stone"));
+            assert!(game.run_command("setblock 4 64 5 furnace"));
+            assert!(game.run_command("setblock 2 64 5 crafting_table"));
+            assert!(game.run_command("recipe give @a *"));
+            test(game, &*sink);
+            no_alert(&*sink);
+        });
+    }
+
+    fn no_alert(sink: &dyn Sink) {
+        let mut alerts = Vec::new();
+        sink.alerts(&mut alerts);
+        assert!(alerts.is_empty(), "{alerts:#?}");
+    }
+
+    /// Guest 12's stacks of `item`: the count and the ID of each.
+    fn carried(game: &Game<'_>, item: &str) -> Vec<(u32, u64)> {
+        let guest = game.lan.as_ref().unwrap().hub.guest(12).unwrap();
+        let stacks = guest.inventory.iter().flatten();
+        stacks
+            .filter(|stack| &*stack.item == item)
+            .map(|stack| (stack.count, stack.stack_id.raw()))
+            .collect()
+    }
+
+    /// `count` of `item` as guest 12's only stack, with the ID the ledger gives it.
+    fn carry(game: &mut Game<'_>, item: &str, count: u32) -> u64 {
+        let hub = &mut game.lan.as_mut().unwrap().hub;
+        hub.update_guest(12, |guest| {
+            guest.inventory.fill(None);
+            guest.inventory[0] = Some(ItemStack::new(item, count));
+        })
+        .unwrap();
+        game.provenance_player_action(12, Cause::Command, |_| ());
+        let id = carried(game, item)[0].1;
+        assert_ne!(id, 0);
+        id
+    }
+
+    fn place(game: &mut Game<'_>, container: i32, recipe: &str) {
+        let recipe = game.stations().recipe_index.first_display(recipe);
+        game.lan_guest_packet(
+            12,
+            play::Serverbound::PlaceRecipe(PlaceRecipe {
+                container,
+                recipe: recipe.unwrap(),
+                use_max: false,
+            }),
+        );
+    }
+
+    fn open_furnace(game: &mut Game<'_>) -> i32 {
+        assert!(game.lan_open_container(12, FURNACE));
+        let guest = game.lan.as_ref().unwrap().hub.guest(12).unwrap();
+        guest.menu.as_ref().unwrap().window
+    }
+
+    /// The furnace's input: its item, its count and its ID.
+    fn smelting(game: &Game<'_>) -> Option<(String, u32, u64)> {
+        let input = game.world.block_entities[&FURNACE].slots()[0].as_ref();
+        input.map(|stack| (stack.item.to_string(), stack.count, stack.stack_id.raw()))
+    }
+
+    fn open_table(game: &mut Game<'_>) -> i32 {
+        game.lan_open_crafting(12, [2, 64, 5]);
+        let table = game.lan.as_ref().unwrap().menus[&12].crafting.table.as_ref();
+        table.unwrap().0
+    }
+
+    /// The crafting table's grid: the item, the count and the ID of each stack.
+    fn table(game: &Game<'_>) -> Vec<(String, u32, u64)> {
+        let table = game.lan.as_ref().unwrap().menus[&12].crafting.table.as_ref();
+        let menu = &table.unwrap().2;
+        let grid = (1..10).filter_map(|slot| menu.slot(slot));
+        grid.map(|stack| (stack.item.to_string(), stack.count, stack.stack_id.raw()))
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn provenance_recipe_placement_splits_a_stack_without_copying_its_identity() {
+        with_stations(|game, _| {
+            // One of five into the furnace: the inventory keeps the ID.
+            let furnace = open_furnace(game);
+            let iron = carry(game, "minecraft:raw_iron", 5);
+            place(game, furnace, "minecraft:iron_ingot_from_smelting_raw_iron");
+            assert_eq!(carried(game, "minecraft:raw_iron"), [(4, iron)]);
+            let (item, count, smelted) = smelting(game).unwrap();
+            assert_eq!((&*item, count), ("minecraft:raw_iron", 1));
+            assert_ne!(smelted, iron);
+
+            // Nine of twenty onto the crafting table: nine IDs, none of them the inventory's.
+            let window = open_table(game);
+            let coal = carry(game, "minecraft:coal", 20);
+            place(game, window, "minecraft:coal_block");
+            assert_eq!(carried(game, "minecraft:coal"), [(11, coal)]);
+            let grid = table(game);
+            assert_eq!(grid.len(), 9);
+            let mut ids: Vec<u64> = grid.iter().map(|(_, _, id)| *id).collect();
+            ids.push(coal);
+            ids.retain(|id| *id != 0);
+            ids.sort_unstable();
+            let all = ids.len();
+            ids.dedup();
+            assert_eq!(ids.len(), all, "{grid:?}");
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn provenance_quarantine_keeps_a_held_stack_where_a_recipe_placement_would_clear_it() {
+        fn hold(game: &mut Game<'_>, sink: &dyn Sink, id: u64) {
+            assert_ne!(id, 0);
+            let query = Query::Quarantine(StackId::from_raw(id));
+            let report = sink.query_as(0, &query, 1, Actor::Server);
+            assert!(report.lines[0].ends_with("held."), "{:?}", report.lines);
+            no_alert(sink);
+            game.lan.as_mut().unwrap().hub.drain_provenance_alerts();
+        }
+        with_stations(|game, sink| {
+            // The inventory's own grid has a plank; a recipe for stone buttons would take it out.
+            let own = |game: &Game<'_>| -> Vec<u64> {
+                let guest = game.lan.as_ref().unwrap().hub.guest(12).unwrap();
+                let grid = guest.craft_grid.iter().flatten();
+                grid.map(|stack| stack.stack_id.raw()).collect()
+            };
+            let plank = carry(game, "minecraft:oak_planks", 1);
+            place(game, 0, "minecraft:oak_button");
+            assert_eq!(own(game), [plank]);
+            hold(game, sink, plank);
+            let stone = carry(game, "minecraft:stone", 1);
+            place(game, 0, "minecraft:stone_button");
+            assert_eq!(own(game), [plank]);
+            assert_eq!(carried(game, "minecraft:stone"), [(1, stone)]);
+
+            // The furnace smelts raw iron; a recipe for cobblestone would take it out.
+            let furnace = open_furnace(game);
+            carry(game, "minecraft:raw_iron", 1);
+            place(game, furnace, "minecraft:iron_ingot_from_smelting_raw_iron");
+            let smelted = smelting(game).unwrap();
+            assert_eq!(smelted.0, "minecraft:raw_iron");
+            hold(game, sink, smelted.2);
+            let cobblestone = carry(game, "minecraft:cobblestone", 3);
+            place(game, furnace, "minecraft:stone");
+            assert_eq!(carried(game, "minecraft:cobblestone"), [(3, cobblestone)]);
+            assert_eq!(smelting(game), Some(smelted));
+
+            // The crafting table has coal; a recipe for diamonds would take it out.
+            let window = open_table(game);
+            carry(game, "minecraft:coal", 9);
+            place(game, window, "minecraft:coal_block");
+            let grid = table(game);
+            assert_eq!(grid.len(), 9);
+            hold(game, sink, grid[4].2);
+            let diamonds = carry(game, "minecraft:diamond", 9);
+            place(game, window, "minecraft:diamond_block");
+            assert_eq!(carried(game, "minecraft:diamond"), [(9, diamonds)]);
+            assert_eq!(table(game), grid);
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn provenance_station_result_follows_its_input_to_a_new_identity() {
+        with_stations(|game, _| {
+            assert!(game.run_command("setblock 3 64 6 anvil"));
+            assert!(game.run_command("experience add guest12 30 levels"));
+            game.lan_guest_packet(
+                12,
+                play::Serverbound::UseItemOn(play::UseItemOn {
+                    hand: 0,
+                    pos: [3, 64, 6],
+                    face: 1,
+                    cursor: [0.5, 1.0, 0.5],
+                    inside: false,
+                    world_border: false,
+                    sequence: 1,
+                }),
+            );
+            let station = |game: &Game<'_>, slot| {
+                let station = game.lan.as_ref().unwrap().menus[&12].station.as_ref();
+                let stack = station.unwrap().menu.slot(slot);
+                stack.map(|stack| (stack.count, stack.stack_id.raw()))
+            };
+            let container = game.lan.as_ref().unwrap().menus[&12].station.as_ref();
+            let container = container.unwrap().window;
+            let diamonds = carry(game, "minecraft:diamond", 8);
+            let name = "a name".to_string();
+            game.lan_guest_packet(12, play::Serverbound::RenameItem(play::RenameItem { name }));
+            let click = |game: &mut Game<'_>, slot, button| {
+                game.lan_guest_packet(
+                    12,
+                    play::Serverbound::ContainerClick(play::ContainerClick {
+                        container,
+                        state: 0,
+                        slot,
+                        button,
+                        input: 0,
+                        changed: Vec::new(),
+                        carried: None,
+                    }),
+                );
+            };
+            // One of the eight on the cursor goes into the anvil with an ID of its own, and
+            // the renamed one the anvil offers is that one.
+            click(game, 30, 0);
+            click(game, 0, 1);
+            let (_, one) = station(game, 0).unwrap();
+            assert_ne!(one, diamonds);
+            assert_eq!(station(game, 2), Some((1, one)));
+            click(game, 30, 0);
+            click(game, 2, 0);
+            assert_eq!(carried(game, "minecraft:diamond"), [(7, diamonds)]);
+            let guest = game.lan.as_ref().unwrap().hub.guest(12).unwrap();
+            let taken = guest.carried.as_ref().unwrap();
+            assert_eq!((taken.count, taken.stack_id.raw()), (1, one));
+        });
     }
 }

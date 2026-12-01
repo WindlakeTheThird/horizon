@@ -888,6 +888,14 @@ fn torn_multi_record_batch_replays_none_of_its_records() {
 
 #[test]
 fn a_turn_that_loses_a_stack_keeps_the_id_live_for_a_later_transfer() {
+    for leaves in [true, false] {
+        lost_stack_returns_with_its_player(leaves);
+    }
+}
+
+/// A stack leaves its player for an entity that is saved and unloaded, then the player shows
+/// it again: back from a file after they left (`leaves`), or without having left.
+fn lost_stack_returns_with_its_player(leaves: bool) {
     let scratch = Scratch::new();
     let ledger = scratch.ledger();
     let id = ledger.reserve(1).start;
@@ -918,12 +926,19 @@ fn a_turn_that_loses_a_stack_keeps_the_id_live_for_a_later_transfer() {
         held: &entity,
     });
     assert!(drain(&*ledger).is_empty());
-    view(&*ledger, 5, Pass::Load, 1, &held);
-    assert!(
-        assert_alert(&*ledger, id, AlertKind::Resurrection)
-            .detail
-            .contains("after a save")
-    );
+    if leaves {
+        // The file the player comes back from is a stale copy.
+        view(&*ledger, 4, Pass::Save, 1, &[]);
+        view(&*ledger, 4, Pass::Unload, 1, &[]);
+        view(&*ledger, 5, Pass::Load, 1, &held);
+        let alert = assert_alert(&*ledger, id, AlertKind::Resurrection);
+        assert!(alert.detail.contains("after a save"), "{alert:?}");
+    } else {
+        // A player who never left has no file to come back from: the stack is in two places.
+        view(&*ledger, 5, Pass::Load, 1, &held);
+        let alert = assert_alert(&*ledger, id, AlertKind::LocationCollision);
+        assert!(alert.detail.contains("sealed home"), "{alert:?}");
+    }
 }
 
 #[test]
@@ -1680,4 +1695,268 @@ fn mod_copy_policy_rekeys_with_mod_attribution_and_alerts_only_when_configured()
         );
         assert!(standing(&*ledger).is_empty());
     }
+}
+
+fn copy_store(from: &std::path::Path, to: &std::path::Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_dir() {
+            copy_store(&entry.path(), &to.join(entry.file_name()));
+        } else {
+            fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+        }
+    }
+}
+
+const HOLDING: &str = "[antidupe]\nenabled=true\nmode='quarantine'\nlog=''\nflush_ms=60000";
+
+#[test]
+fn provenance_dirty_reopen_keeps_acknowledged_holds_and_releases() {
+    use horizon_core::provenance::{MintSource, Minted, Query};
+    let scratch = Scratch::new();
+    let ledger = scratch.configured(HOLDING);
+    let ids = ledger.reserve(3).start;
+    let stacks: Vec<Held> = (0..3).map(|n| totem(ids + n, slot(1, n as u16))).collect();
+    view(&*ledger, 1, Pass::Load, 1, &stacks);
+    let ask = |query: Query, tick: u64, answer: &str| {
+        let report = ledger.query_as(0, &query, tick, Actor::Server);
+        assert!(report.lines[0].contains(answer), "{:?}", report.lines);
+    };
+    ask(Query::Quarantine(stacks[0].id), 2, "held.");
+    ask(Query::Quarantine(stacks[1].id), 3, "held.");
+    ask(Query::Release(stacks[1].id), 4, "released.");
+    // A velocity window is open, and a move waits in the writer's buffer.
+    ledger.minted(&Minted {
+        tick: 5,
+        id: StackId::NONE,
+        item: "minecraft:diamond".into(),
+        count: 200,
+        source: MintSource::MobDrop,
+        actor: SURVIVAL,
+        at: slot(1, 9),
+    });
+    let moved = [at(&stacks[2], slot(1, 5))];
+    assert_eq!(
+        ledger.transaction(&transaction(6, &stacks[2..], &moved)),
+        Verdict::Allow
+    );
+    assert!(drain(&*ledger).is_empty());
+
+    // The crash: the files as they are, with nothing flushed for it.
+    let crashed = Scratch::new();
+    copy_store(&scratch.storage(), &crashed.storage());
+    let after = crashed.configured(HOLDING);
+    assert_eq!(standing(&*after), [(stacks[0].id.raw(), true)]);
+    assert!(after.reserve(1).start > ids + 2);
+    let now = [stacks[0].clone(), stacks[1].clone(), moved[0].clone()];
+    view(&*after, 7, Pass::Load, 1, &now);
+    let alerts = drain(&*after);
+    assert!(alerts.is_empty(), "{alerts:?}");
+    let status = after.query(0, &Query::Status).lines;
+    assert!(status[0].contains("degraded=false"), "{status:?}");
+    let report = after.query_as(0, &Query::Release(stacks[0].id), 8, Actor::Server);
+    assert!(report.lines[0].contains("released."), "{:?}", report.lines);
+}
+
+#[test]
+fn provenance_damage_before_an_acknowledged_hold_never_drops_it_silently() {
+    use horizon_core::provenance::Query;
+    let scratch = Scratch::new();
+    let ledger = scratch.configured(HOLDING);
+    let ids = ledger.reserve(4).start;
+    let stacks: Vec<Held> = (0..4).map(|n| totem(ids + n, slot(1, n as u16))).collect();
+    view(&*ledger, 1, Pass::Load, 1, &stacks);
+    let wal = scratch.storage().join("wal.log");
+    // Each hold is acknowledged once the WAL has this many bytes; a move follows it.
+    let mut acknowledged = Vec::new();
+    let mut loose = stacks[3].clone();
+    for (n, stack) in stacks.iter().enumerate().take(3) {
+        let tick = 2 + 2 * n as u64;
+        let report = ledger.query_as(0, &Query::Quarantine(stack.id), tick, Actor::Server);
+        assert!(report.lines[0].contains("held."), "{:?}", report.lines);
+        acknowledged.push((fs::metadata(&wal).unwrap().len() as usize, stack.id.raw()));
+        let moved = at(&loose, slot(1, 10 + n as u16));
+        let turn = transaction(
+            tick + 1,
+            std::slice::from_ref(&loose),
+            std::slice::from_ref(&moved),
+        );
+        assert_eq!(ledger.transaction(&turn), Verdict::Allow);
+        loose = moved;
+    }
+    let bytes = fs::read(&wal).unwrap();
+    let (mut from, mut starts) = (0, Vec::new());
+    while from < bytes.len() {
+        starts.push(from);
+        let len = u32::from_le_bytes(bytes[from + 1..from + 5].try_into().unwrap()) as usize;
+        from += len + 9;
+    }
+    assert!(from == bytes.len() && starts.len() >= 5, "{starts:?}");
+
+    // One damaged frame: the store refuses to open, or it still holds what was held when
+    // the frame after the damage was written.
+    let mut refused = 0;
+    for (index, &start) in starts.iter().enumerate() {
+        let end = starts.get(index + 1).copied().unwrap_or(bytes.len());
+        let damaged = |edit: &dyn Fn(&mut Vec<u8>)| {
+            let mut copy = bytes.clone();
+            edit(&mut copy);
+            copy
+        };
+        let mut damages: Vec<(String, Vec<u8>)> = (0..32)
+            .map(|bit| {
+                let name = format!("bit {bit} of its length");
+                (name, damaged(&|b| b[start + 1 + bit / 8] ^= 1 << (bit % 8)))
+            })
+            .collect();
+        damages.push(("its version".into(), damaged(&|b| b[start] = 0)));
+        damages.push(("its payload".into(), damaged(&|b| b[start + 5] ^= 1)));
+        damages.push(("its checksum".into(), damaged(&|b| b[end - 1] ^= 1)));
+        damages.push(("zeroes".into(), damaged(&|b| b[start..end].fill(0))));
+        for (name, damaged) in damages {
+            let crashed = Scratch::new();
+            copy_store(&scratch.storage(), &crashed.storage());
+            fs::write(crashed.storage().join("wal.log"), damaged).unwrap();
+            match load_from_server_toml(HOLDING, &crashed.world()) {
+                Loaded::Active(after) => {
+                    let held: Vec<u64> = standing(&*after).into_iter().map(|(id, _)| id).collect();
+                    // The last frame may be a torn tail, which takes only itself along.
+                    let whole = if end == bytes.len() {
+                        start
+                    } else {
+                        bytes.len()
+                    };
+                    let lost: Vec<u64> = (acknowledged.iter())
+                        .filter(|(len, id)| *len <= whole && !held.contains(id))
+                        .map(|(_, id)| *id)
+                        .collect();
+                    assert!(
+                        lost.is_empty(),
+                        "frame {index} of {} with {name} damaged: the holds {lost:x?} are gone",
+                        starts.len()
+                    );
+                }
+                Loaded::Error(_) => refused += 1,
+                _ => panic!("the ledger is enabled"),
+            }
+        }
+    }
+    assert!(refused > 0);
+}
+
+#[test]
+fn provenance_load_census_of_a_live_place_is_not_a_stale_reload() {
+    let scratch = Scratch::new();
+    let ledger = scratch.ledger();
+    let id = ledger.reserve(3).start;
+    let chunk = Place::EntityChunk {
+        dim: 1,
+        cx: 0,
+        cz: 0,
+    };
+    let census = |tick, pass, held: &[Held]| {
+        ledger.census(&Census {
+            tick,
+            pass,
+            place: chunk,
+            held,
+        });
+    };
+    let on_entity = |uuid| Location::Entity { uuid, slot: 0 };
+    // A player's stack, and a chunk of entities that is loaded and saved.
+    let carried = [totem(id, slot(1, 0))];
+    let resident = [totem(id + 1, on_entity(7))];
+    view(&*ledger, 1, Pass::Load, 1, &carried);
+    census(1, Pass::Load, &resident);
+    census(2, Pass::Save, &resident);
+
+    // The stack goes on an armor stand, which no transaction sees it reach. A summoned
+    // entity then brings a load census of the chunk, which never left.
+    let gone = transaction(3, &carried, &[]).closed(false);
+    assert_eq!(ledger.transaction(&gone), Verdict::Allow);
+    let both = [resident[0].clone(), at(&carried[0], on_entity(8))];
+    census(4, Pass::Load, &both);
+    let alerts = drain(&*ledger);
+    assert!(alerts.is_empty(), "{alerts:?}");
+
+    // A stack that its player still has is a copy in such a census all the same.
+    let kept = [totem(id + 2, slot(1, 1))];
+    view(&*ledger, 4, Pass::Save, 1, &kept);
+    let copied = [both[0].clone(), both[1].clone(), at(&kept[0], on_entity(9))];
+    census(4, Pass::Load, &copied);
+    view(&*ledger, 4, Pass::Save, 1, &kept);
+    assert_alert(&*ledger, id + 2, AlertKind::LocationCollision);
+    census(4, Pass::Load, &both);
+
+    // The chunk that comes back from storage with a stack that left it before its save
+    // is still a stale copy.
+    let back = [at(&carried[0], slot(1, 0))];
+    let taken = transaction(5, &both[1..], &back);
+    assert_eq!(ledger.transaction(&taken), Verdict::Allow);
+    census(6, Pass::Save, &resident);
+    census(6, Pass::Unload, &resident);
+    census(7, Pass::Load, &both);
+    assert_alert(&*ledger, id, AlertKind::Resurrection);
+}
+
+#[test]
+fn a_sighted_stack_that_moves_on_is_one_stack() {
+    let scratch = Scratch::new();
+    let ledger = scratch.ledger();
+    let id = ledger.reserve(1).start;
+    let home = [totem(id, slot(1, 0))];
+    view(&*ledger, 1, Pass::Save, 1, &home);
+    // The stack reaches player 2 unseen, and goes on to another of that player's slots before
+    // player 1 is read again.
+    let moved = [at(&home[0], slot(2, 30))];
+    view(&*ledger, 2, Pass::Save, 2, &[at(&home[0], slot(2, 7))]);
+    view(&*ledger, 3, Pass::Save, 2, &moved);
+    view(&*ledger, 4, Pass::Save, 1, &[]);
+    view(&*ledger, 5, Pass::Save, 2, &moved);
+    assert!(drain(&*ledger).is_empty());
+
+    // A copy that stays where the stack came from is still found, at the slot it is in now.
+    let id = ledger.reserve(1).start;
+    let home = [totem(id, slot(1, 0))];
+    view(&*ledger, 6, Pass::Save, 1, &home);
+    let moved = [moved[0].clone(), at(&home[0], slot(2, 31))];
+    view(
+        &*ledger,
+        7,
+        Pass::Save,
+        2,
+        &[moved[0].clone(), at(&home[0], slot(2, 8))],
+    );
+    view(&*ledger, 8, Pass::Save, 2, &moved);
+    view(&*ledger, 9, Pass::Save, 1, &home);
+    let alert = assert_alert(&*ledger, id, AlertKind::LocationCollision);
+    assert!(
+        alert.detail.contains("PlayerSlot(2, 31)"),
+        "{}",
+        alert.detail
+    );
+
+    // The stack goes on to a third place and comes back home before the second is read again.
+    let id = ledger.reserve(1).start;
+    let home = [totem(id, slot(5, 0))];
+    view(&*ledger, 10, Pass::Save, 5, &home);
+    view(&*ledger, 11, Pass::Save, 6, &[at(&home[0], slot(6, 0))]);
+    view(&*ledger, 12, Pass::Save, 7, &[at(&home[0], slot(7, 0))]);
+    view(&*ledger, 13, Pass::Save, 7, &[]);
+    view(&*ledger, 14, Pass::Save, 5, &home);
+    assert!(drain(&*ledger).is_empty());
+
+    // Copies in two places are found when both places are read again.
+    let id = ledger.reserve(1).start;
+    let home = [totem(id, slot(8, 0))];
+    let (second, third) = ([at(&home[0], slot(9, 0))], [at(&home[0], slot(10, 0))]);
+    view(&*ledger, 15, Pass::Save, 8, &home);
+    view(&*ledger, 16, Pass::Save, 9, &second);
+    view(&*ledger, 17, Pass::Save, 10, &third);
+    view(&*ledger, 18, Pass::Save, 8, &[]);
+    assert!(drain(&*ledger).is_empty());
+    view(&*ledger, 19, Pass::Save, 9, &second);
+    view(&*ledger, 20, Pass::Save, 10, &third);
+    assert_alert(&*ledger, id, AlertKind::LocationCollision);
 }

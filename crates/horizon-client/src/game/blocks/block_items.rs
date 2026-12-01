@@ -1287,6 +1287,8 @@ mod styled_name_model_tests {
             let mut alerts = Vec::new();
             sink.alerts(&mut alerts);
             assert!(alerts.is_empty(), "{alerts:?}");
+            // The chunk leaves, and comes back from a file that still has the box.
+            game.publish_provenance_census(Pass::Unload, &updated);
             game.publish_provenance_census(Pass::Load, &census);
             sink.alerts(&mut alerts);
             assert!(

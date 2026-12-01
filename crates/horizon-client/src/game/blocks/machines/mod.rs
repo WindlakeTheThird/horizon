@@ -1086,6 +1086,40 @@ impl Game<'_> {
         }
         rest
     }
+    /// One item of `stack` for a move that leaves the rest behind. Only a whole stack takes
+    /// its ID along: two stacks never share one.
+    pub(in crate::game) fn one_of(stack: &ItemStack) -> ItemStack {
+        let mut one = stack.clone();
+        one.count = 1;
+        if stack.count > 1 {
+            one.stack_id = horizon_core::provenance::StackId::NONE;
+        }
+        one
+    }
+    /// One item of the stack in a player's hand, for a block that takes one. A creative hand
+    /// keeps its stack, and the ID with it.
+    pub(in crate::game) fn one_from_hand(&self, stack: &ItemStack) -> ItemStack {
+        let mut one = Self::one_of(stack);
+        if self.creative {
+            one.stack_id = horizon_core::provenance::StackId::NONE;
+        }
+        one
+    }
+    /// Whether quarantine holds a stack that the block at `pos` keeps.
+    pub(in crate::game) fn quarantine_holds_in_block(&self, pos: [i32; 3]) -> bool {
+        let Some(ledger) = (self.lan.as_ref()).and_then(|host| host.hub.provenance_host()) else {
+            return false;
+        };
+        if !ledger.held_items() {
+            return false;
+        }
+        let entity = self.world.block_entities.get(&(pos[0], pos[1], pos[2]));
+        // A decorated pot keeps its stack in its saved data.
+        let pot = spill::saved_entity(&self.world, pos)
+            .and_then(|tag| self.pot_item_for_transfer(&tag));
+        entity.is_some_and(|entity| entity.contents().iter().any(|stack| ledger.holds(stack)))
+            || pot.is_some_and(|stack| ledger.holds(&stack))
+    }
     /// Remove one item from a slot (`removeItem(slot, 1)`).
     fn take_one(&mut self, view: &View, slot: usize) -> Option<ItemStack> {
         if view.kind == Kind::Pot {
@@ -1101,11 +1135,7 @@ impl Game<'_> {
         }
         let target = self.slot_mut_at(view, slot)?;
         let current = target.as_mut().filter(|s| s.count > 0)?;
-        let mut one = current.clone();
-        one.count = 1;
-        if current.count > 1 {
-            one.stack_id = horizon_core::provenance::StackId::NONE;
-        }
+        let one = Self::one_of(current);
         current.count -= 1;
         if current.count == 0 {
             *target = None;
@@ -1119,11 +1149,7 @@ impl Game<'_> {
         if item.count == 0 || self.quarantine_holds(&item) {
             return None;
         }
-        let mut one = item.clone();
-        one.count = 1;
-        if item.count > 1 {
-            one.stack_id = horizon_core::provenance::StackId::NONE;
-        }
+        let one = Self::one_of(&item);
         item.count -= 1;
         self.pot_store(pos, &mut tag, (item.count > 0).then_some(item));
         Some(one)
@@ -2100,10 +2126,7 @@ impl Game<'_> {
             let side = facing.opposite();
             let inserted = self.with_container_at(target, side, |game, into| match into {
                 ContainerTarget::View(into) => {
-                    let one = ItemStack {
-                        count: 1,
-                        ..stack.clone()
-                    };
+                    let one = Self::one_of(&stack);
                     let inserted = game.add_item(None, into, one, Some(side)).is_none();
                     if inserted {
                         game.view_changed(into);
@@ -3712,6 +3735,82 @@ mod tests {
             }
             let census = game.collect_chunk_provenance([(0, 0)]).unwrap();
             game.publish_provenance_census(Pass::Load, &census);
+            let mut alerts = Vec::new();
+            sink.alerts(&mut alerts);
+            assert!(alerts.is_empty(), "{alerts:?}");
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn provenance_dropper_and_dispenser_eject_one_item_without_the_stack_identity() {
+        use crate::game::native_guest_turn_tests::with_guests;
+        use horizon_core::provenance::{Loaded, Pass, StackId};
+
+        let dir = tempfile::tempdir().unwrap();
+        with_guests(|game| {
+            game.build_registries();
+            game.set_allow_commands(true);
+            let Loaded::Active(sink) = horizon_antidupe::load_from_server_toml(
+                "[antidupe]\nenabled=true\ntrack='all'\nlog=''",
+                dir.path(),
+            ) else {
+                panic!("ledger did not open");
+            };
+            let hub = &mut game.lan.as_mut().unwrap().hub;
+            hub.set_provenance(Some(sink.clone()));
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
+            game.block_ticks
+                .add_empty_chunk(BlockPos::new(0, 0, 0).chunk())
+                .unwrap();
+            // The dropper faces the chest; the dispenser faces open air.
+            let (chest, dropper, dispenser) = ((4, 64, 2), (5, 64, 2), (5, 64, 6));
+            assert!(game.run_command("fill 0 63 0 9 63 9 stone"));
+            assert!(game.run_command("setblock 4 64 2 chest"));
+            assert!(game.run_command("setblock 5 64 2 dropper[facing=west]"));
+            assert!(game.run_command("setblock 5 64 6 dispenser[facing=east]"));
+            let ids = sink.reserve(2).start;
+            for (pos, id) in [(dropper, ids), (dispenser, ids + 1)] {
+                let mut diamonds = ItemStack::new("minecraft:diamond", 3);
+                diamonds.stack_id = StackId::from_raw(id);
+                game.world.block_entities.get_mut(&pos).unwrap().slots_mut()[4] = Some(diamonds);
+            }
+            let census = game.collect_chunk_provenance([(0, 0)]).unwrap();
+            game.publish_provenance_census(Pass::Load, &census);
+            let eject = |game: &mut Game<'_>, (x, y, z): Pos| {
+                let state = game.world.block(x, y, z);
+                game.dispense_from(BlockPos::new(x, y, z), state).unwrap();
+            };
+            let slot = |game: &Game<'_>, pos: Pos, slot: usize| {
+                game.world.block_entities[&pos].slots()[slot].clone()
+            };
+
+            // One of three: the rest keeps the ID, the item that left has none of its own yet.
+            eject(game, dropper);
+            eject(game, dispenser);
+            for (pos, id) in [(dropper, ids), (dispenser, ids + 1)] {
+                let rest = slot(game, pos, 4).unwrap();
+                assert_eq!((rest.count, rest.stack_id.raw()), (2, id));
+            }
+            let pushed = slot(game, chest, 0).unwrap();
+            assert_eq!((pushed.count, pushed.stack_id.raw()), (1, 0));
+            assert_eq!(game.dropped.len(), 1);
+            let thrown = game.dropped[0].stack.clone();
+            assert_eq!((thrown.count, thrown.stack_id.raw()), (1, 0));
+
+            // The last item is the whole stack: it leaves with the ID.
+            eject(game, dispenser);
+            eject(game, dispenser);
+            assert!(slot(game, dispenser, 4).is_none());
+            assert_eq!(game.dropped.len(), 3);
+            assert_eq!(game.dropped[1].stack.stack_id.raw(), 0);
+            assert_eq!(game.dropped[2].stack.stack_id.raw(), ids + 1);
+
+            // A census of the chunk finds every ID once.
+            let census = game.collect_chunk_provenance([(0, 0)]).unwrap();
+            game.publish_provenance_census(Pass::Save, &census);
             let mut alerts = Vec::new();
             sink.alerts(&mut alerts);
             assert!(alerts.is_empty(), "{alerts:?}");

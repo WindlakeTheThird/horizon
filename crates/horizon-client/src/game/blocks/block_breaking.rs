@@ -44,9 +44,11 @@ impl Game<'_> {
     /// A break inside another (a mod breaking more blocks from its
     /// `native_destroy_block`) keeps the outer break's own events.
     pub(super) fn player_break_block(&mut self, pos: [i32; 3]) -> Result<bool> {
+        // Quarantine keeps a held stack in the hand that digs, and in the block it lies in.
         if self
             .held()
             .is_some_and(|stack| self.quarantine_holds(stack))
+            || self.quarantine_holds_in_block(pos)
         {
             if let Some(conn) = self.lan_acting
                 && let Some(host) = self.lan.as_mut()

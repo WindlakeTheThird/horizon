@@ -395,6 +395,11 @@ fn scan_prefix(
         }
         let size = u32::from_le_bytes(header[1..].try_into().unwrap()) as usize;
         if size as u64 + 9 > remaining {
+            let mut rest = vec![0; (remaining - 5) as usize];
+            reader.read_exact(&mut rest)?;
+            if length_damaged(header, &rest) {
+                return Err(invalid("anti-dupe WAL frame length is damaged"));
+            }
             return Ok(Replay::Torn { valid, marker });
         }
         if size > MAX_FRAME {
@@ -433,6 +438,24 @@ fn scan_prefix(
         valid = end;
     }
     Ok(Replay::Current)
+}
+
+/// A frame that ends past the file is a torn tail, unless its length is one bit away from
+/// a whole frame: that frame was written and damaged later, and the records after it,
+/// holds among them, must not be cut off as its tail. `rest` is the file after `header`.
+fn length_damaged(header: [u8; 5], rest: &[u8]) -> bool {
+    let size = u32::from_le_bytes(header[1..].try_into().unwrap());
+    (0..u32::BITS).any(|bit| {
+        let size = (size ^ (1 << bit)) as usize;
+        let Some(crc) = rest.get(size..size + 4) else {
+            return false;
+        };
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(&[header[0]]);
+        hasher.update(&(size as u32).to_le_bytes());
+        hasher.update(&rest[..size]);
+        hasher.finalize().to_le_bytes() == crc
+    })
 }
 
 fn write_frame(file: &mut impl Write, payload: &[u8]) -> io::Result<()> {

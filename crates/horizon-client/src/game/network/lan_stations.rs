@@ -501,6 +501,16 @@ impl Game<'_> {
         true
     }
 
+    /// Whether quarantine holds the book on the lectern the guest reads in `window`.
+    fn quarantine_holds_lectern_book(&self, conn: u32, window: i32) -> bool {
+        let play = self.lan.as_ref().and_then(|host| host.play.get(&conn));
+        let lectern = play.and_then(|play| play.lectern.as_ref());
+        lectern.is_some_and(|lectern| {
+            let (x, y, z) = lectern.key;
+            lectern.window == window && self.quarantine_holds_in_block([x, y, z])
+        })
+    }
+
     /// A click on the guest's lectern window; false for other windows.
     pub(super) fn lan_lectern_click(&mut self, conn: u32, p: &play::ContainerClick) -> bool {
         let observation = if self
@@ -514,8 +524,12 @@ impl Game<'_> {
         } else {
             None
         };
+        // Quarantine keeps a held book on the lectern: the click only corrects the client.
+        let held = self.quarantine_holds_lectern_book(conn, p.container);
         let handled = self.lan_lectern_op(conn, p.container, |menu, env| {
-            let _ = menu.click(env, i32::from(p.slot), i32::from(p.button), input(p.input));
+            if !held {
+                let _ = menu.click(env, i32::from(p.slot), i32::from(p.button), input(p.input));
+            }
         });
         if handled {
             self.provenance_click_after(observation, p);
@@ -857,6 +871,9 @@ impl Game<'_> {
             let mut slots: Vec<_> = (0..input_count)
                 .map(|i| station.menu.slot(i).cloned())
                 .collect();
+            let shown: Vec<_> = (slots.iter())
+                .map(|stack| stack.as_ref().map(|stack| stack.stack_id))
+                .collect();
             self.provenance_menu_input_after(observation, p, &mut slots);
             if let Some(station) = self
                 .lan
@@ -865,6 +882,19 @@ impl Game<'_> {
                 .and_then(|play| play.station.as_mut())
             {
                 for (index, stack) in slots.into_iter().enumerate() {
+                    // A result that carries the ID of the input it is made of follows that
+                    // input to its new ID.
+                    let ids = shown[index].zip(stack.as_ref().map(|stack| stack.stack_id));
+                    if let Some((old, new)) = ids
+                        && old.is_tracked()
+                        && !old.same_id(new)
+                        && let Some(result) = station.menu.slot(input_count)
+                        && result.stack_id.same_id(old)
+                    {
+                        let mut result = result.clone();
+                        result.stack_id = new;
+                        station.menu.load_slot(input_count, Some(result));
+                    }
                     station.menu.load_slot(index, stack);
                 }
             }
@@ -919,9 +949,12 @@ impl Game<'_> {
             }
             return;
         }
-        // LecternMenu's page buttons and Take Book.
+        // LecternMenu's page buttons and Take Book (3), which quarantine refuses for a held book.
+        let held = id == 3 && self.quarantine_holds_lectern_book(conn, window);
         if self.lan_lectern_op(conn, window, |menu, env| {
-            menu.button(env, id);
+            if !held {
+                menu.button(env, id);
+            }
         }) {
             return;
         }

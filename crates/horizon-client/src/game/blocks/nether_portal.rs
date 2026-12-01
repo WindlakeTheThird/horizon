@@ -1945,7 +1945,7 @@ impl Game<'_> {
                     &mut cells,
                     item,
                     false,
-                    &|stack| self.stack_max_size(stack).max(1),
+                    &|stack| self.item_merge_limit(stack),
                 );
             }
             let mut removed = removed.into_iter();

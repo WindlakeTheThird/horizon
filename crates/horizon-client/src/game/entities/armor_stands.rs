@@ -821,6 +821,10 @@ impl Game<'_> {
         if held.is_none() && current.is_none() {
             return false;
         }
+        // Quarantine keeps a held stack on the stand, as it refuses a click on its slot.
+        if (current.as_ref()).is_some_and(|stack| self.quarantine_holds(stack)) {
+            return true;
+        }
         // A server's mods hear the swap before it happens, and may stop it.
         // A stack of several on an occupied slot goes nowhere (below).
         let moves = held
@@ -857,16 +861,17 @@ impl Game<'_> {
             // A player with infinite materials puts a copy of one on an empty
             // slot and keeps the stack.
             Some(h) if self.creative && current.is_none() => {
-                self.armor_stands[i].equipment[slot] = Some(ItemStack { count: 1, ..h });
+                self.armor_stands[i].equipment[slot] = Some(ItemStack {
+                    count: 1,
+                    stack_id: horizon_core::provenance::StackId::NONE,
+                    ..h
+                });
             }
             Some(h) if h.count > 1 => {
                 if current.is_some() {
                     return true;
                 }
-                self.armor_stands[i].equipment[slot] = Some(ItemStack {
-                    count: 1,
-                    ..h.clone()
-                });
+                self.armor_stands[i].equipment[slot] = Some(Self::one_of(&h));
                 *self.held_mut() = Some(ItemStack {
                     count: h.count - 1,
                     ..h
@@ -891,6 +896,11 @@ impl Game<'_> {
         };
         if !self.before_block(d) || self.mob_hit().is_some_and(|m| m.1 < d) {
             return false;
+        }
+        // Quarantine keeps a held stack on the stand, which a second punch would break.
+        let mut worn = self.armor_stands[i].equipment.iter().flatten();
+        if worn.any(|stack| self.quarantine_holds(stack)) {
+            return true;
         }
         // ArmorStand.skipAttackInteraction: `mayInteract` at its block refuses
         // the hit before any damage is worked out (so before its RNG draws).
