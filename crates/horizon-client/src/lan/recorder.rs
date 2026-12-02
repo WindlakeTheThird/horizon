@@ -77,14 +77,16 @@ const ABOVE: i32 = 4;
 /// The keyframe and the turns after it.
 struct Segment {
     keyframe: Keyframe,
-    /// Turns can't be played across it: the record's calls before it were lost, or the player
-    /// changed level.
+    /// Turns can't be played across it: the record's calls before it were lost, the player
+    /// changed level, or its replay was dropped.
     reset: bool,
     data: Vec<u8>,
     /// Each turn's place, tick, and where the player was (the server's position and the last tick
     /// it played), after an entry of the same place and tick for each place the replay's body
     /// went through or its collisions looked.
     turns: Vec<(u64, u64, [[f64; 3]; 2])>,
+    /// Supports the replay's body kept from elsewhere, each turn's place, tick and block.
+    supports: Vec<(u64, u64, [i32; 3])>,
     /// A turn's body went farther in a tick than its way is followed, or its collisions looked
     /// through more than a window's box holds: its blocks aren't all known.
     gap: bool,
@@ -101,6 +103,9 @@ pub struct Open {
     pub flags: Vec<Flag>,
     /// Where among the turns its player left the level it was in: it ends before.
     pub sealed: Option<u64>,
+    /// Where among the turns its player's replay was last dropped, before it opened (a new
+    /// player): it starts no earlier.
+    pub from: Option<u64>,
 }
 
 /// One player's last turns.
@@ -119,10 +124,19 @@ struct Ring {
     /// Windows whose player left the level they were in, with that level: made with its blocks
     /// at the next tick's end.
     sealed: Vec<(String, Open)>,
+    /// The last turn left the player a replay.
+    replayed: bool,
+    /// Where among the turns the game last dropped the player's replay.
+    anew: Option<u64>,
+    /// The game dropped the player's replay, and no turn of the player's has been kept since: a
+    /// window open is the new player's.
+    pending: bool,
 }
 
 /// What a segment holds for each turn's place besides its bytes.
 const PLACE_BYTES: usize = std::mem::size_of::<(u64, u64, [[f64; 3]; 2])>();
+/// And for each support.
+const SUPPORT_BYTES: usize = std::mem::size_of::<(u64, u64, [i32; 3])>();
 
 /// What a window's flags hold.
 fn flag_bytes(flags: &[Flag]) -> usize {
@@ -201,6 +215,9 @@ impl Ring {
             turns: 0,
             open: None,
             sealed: Vec::new(),
+            replayed: false,
+            anew: None,
+            pending: false,
         }
     }
 
@@ -220,12 +237,20 @@ impl Ring {
         if self.dim == dim {
             return false;
         }
-        let left = std::mem::replace(&mut self.dim, dim.to_owned());
+        // One opened after the replay was dropped there is the new player's, in this level.
+        if !self.pending {
+            self.seal(seq);
+        }
+        self.dim = dim.to_owned();
+        true
+    }
+
+    /// The window open ends before the turn at `seq` among the turns.
+    fn seal(&mut self, seq: u64) {
         if let Some(mut open) = self.open.take() {
             open.sealed = Some(seq);
-            self.sealed.push((left, open));
+            self.sealed.push((self.dim.clone(), open));
         }
-        true
     }
 
     /// The earliest tick a window still to be made starts at, else `otherwise`.
@@ -245,8 +270,19 @@ impl Ring {
             reset,
             data: Vec::new(),
             turns: Vec::new(),
+            supports: Vec::new(),
             gap: false,
         });
+    }
+
+    /// A support the replay's body kept from elsewhere in a turn: its block alone, for the window.
+    fn support(&mut self, seq: u64, tick: u64, cell: [i32; 3]) {
+        if let Some(s) = self.segments.back_mut()
+            && s.supports.last().is_none_or(|l| l.2 != cell)
+        {
+            s.supports.push((seq, tick, cell));
+            self.bytes += SUPPORT_BYTES;
+        }
     }
 
     /// Whether the next turn starts a segment.
@@ -353,7 +389,10 @@ impl Ring {
                     .is_some_and(|s| s.keyframe.tick <= keep))
         {
             let s = self.segments.pop_front().expect("one");
-            self.bytes -= s.keyframe.len() + s.data.len() + s.turns.len() * PLACE_BYTES;
+            self.bytes -= s.keyframe.len()
+                + s.data.len()
+                + s.turns.len() * PLACE_BYTES
+                + s.supports.len() * SUPPORT_BYTES;
         }
     }
 
@@ -376,6 +415,7 @@ impl Ring {
             until: tick + after,
             flags: Vec::new(),
             sealed: None,
+            from: self.anew,
         });
         open.until = (tick + after).min(open.start + most).max(open.until);
         let Some(flag) = flag else {
@@ -398,7 +438,14 @@ impl Ring {
     fn take(
         &self,
         open: &Open,
-    ) -> Option<(Keyframe, Vec<u8>, Vec<(u64, u64, [f64; 3])>, u64, bool)> {
+    ) -> Option<(
+        Keyframe,
+        Vec<u8>,
+        Vec<(u64, u64, [f64; 3])>,
+        u64,
+        bool,
+        Vec<(u64, u64, [i32; 3])>,
+    )> {
         let segments = &self.segments;
         // A window sealed in the level its player left has nothing from the next one, even a
         // turn of its trigger's tick.
@@ -421,6 +468,10 @@ impl Ring {
         {
             first = reset;
         }
+        // Opened after the player's replay was dropped: nothing of the old player's.
+        if let Some(from) = open.from {
+            first = first.max(segments.partition_point(|s| s.keyframe.seq < from));
+        }
         let end = segments
             .iter()
             .enumerate()
@@ -434,15 +485,17 @@ impl Ring {
         let mut path = Vec::new();
         let mut last = keyframe.seq;
         let mut gap = false;
+        let mut supports = Vec::new();
         for s in taken {
             gap |= s.gap;
             data.extend_from_slice(&s.data);
+            supports.extend_from_slice(&s.supports);
             for &(seq, tick, at) in &s.turns {
                 path.extend(at.map(|p| (seq, tick, p)));
                 last = seq;
             }
         }
-        (!path.is_empty()).then_some((keyframe, data, path, last, gap))
+        (!path.is_empty()).then_some((keyframe, data, path, last, gap, supports))
     }
 }
 
@@ -511,6 +564,7 @@ struct Spare {
     attributes: window::codec::W,
     ways: Vec<Way>,
     reads: Vec<Aabb>,
+    supports: Vec<[i32; 3]>,
 }
 
 /// Where the replay's body went in one of its runs, and the end of its collisions' boxes among
@@ -571,6 +625,18 @@ impl Recorder {
     /// Whether it records: what the game's excuse rules read is wanted only then.
     pub fn recording(&self) -> bool {
         !self.broken
+    }
+
+    /// The game dropped guest `conn`'s replay (a new player): the window open on the old one ends
+    /// there, and a flag after opens one of its own, from the keyframe the next turn takes.
+    pub fn replay_dropped(&mut self, conn: u32) {
+        if self.broken {
+            return;
+        }
+        if let Some(ring) = self.rings.get_mut(&conn) {
+            ring.seal(self.seq);
+            (ring.anew, ring.pending) = (Some(self.seq), true);
+        }
     }
 
     /// A recorder whose windows go to `send` instead of a writer thread (tests).
@@ -636,10 +702,23 @@ impl Recorder {
         // a fast move and the other goes on).
         let mut ways = std::mem::take(&mut self.spare.ways);
         let mut reads = std::mem::take(&mut self.spare.reads);
+        let mut supports = std::mem::take(&mut self.spare.supports);
         ways.clear();
         reads.clear();
+        supports.clear();
         let traced = |body: &mut PlayerMotion, keys, sprinting| {
             let from = body.position;
+            // A support the body still has from where it was (a teleport, a respawn): a client
+            // whose support's chunk isn't loaded falls at a tenth a tick, so the window has it.
+            if let Some(s) = body.ground.supporting_block {
+                let c = [from.x, from.y, from.z].map(|v| v.floor() as i32);
+                if (s.x - c[0]).abs() > 1
+                    || (s.z - c[2]).abs() > 1
+                    || !(-2..=0).contains(&(s.y - c[1]))
+                {
+                    supports.push([s.x, s.y, s.z]);
+                }
+            }
             body.collision_reads = Some(std::mem::take(&mut reads));
             let ran = run(body, keys, sprinting);
             reads = body.collision_reads.take().unwrap_or_default();
@@ -647,6 +726,9 @@ impl Recorder {
             ran
         };
         let (over, turned) = turn(record, &mut g.replay, server, inputs, traced);
+        if let Some(ring) = self.rings.get_mut(&g.conn) {
+            ring.replayed = g.replay.is_some();
+        }
         let (ops, sync) = sync;
         let after = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let step = Step {
@@ -669,10 +751,10 @@ impl Recorder {
                 ),
                 excuse: None,
             };
-            self.after_turn(g.conn, g.uuid, tick, &step, &ways, &reads);
+            self.after_turn(g.conn, g.uuid, tick, &step, &ways, &reads, &supports);
             (self.spare.ops, self.spare.played, self.spare.sync) =
                 (step.ops, step.played, step.sync);
-            (self.spare.ways, self.spare.reads) = (ways, reads);
+            (self.spare.ways, self.spare.reads, self.spare.supports) = (ways, reads, supports);
         }));
         if after.is_err() {
             record.stop_log();
@@ -703,12 +785,16 @@ impl Recorder {
             .as_ref()
             .is_none_or(|ops| ops.iter().any(|op| matches!(op, window::Op::Lost)));
         let moved = ring.enter(dim, self.seq);
+        ring.pending = false;
+        // The replay the last turn left is gone (a respawn gives the new player a new one, in the
+        // same level too): no record's call says so, and turns can't be played across it either.
+        let dropped = ring.replayed && replay.is_none();
         let mut sync = std::mem::take(&mut self.spare.sync);
         sync.read(server, &mut self.spare.attributes);
-        let keyframe = lost || moved || ring.wants_keyframe(tick);
+        let keyframe = lost || moved || dropped || ring.wants_keyframe(tick);
         if keyframe {
             let keyframe = Keyframe::of(self.seq, tick, replay, record, server);
-            ring.keyframe(keyframe, lost || moved);
+            ring.keyframe(keyframe, lost || moved || dropped);
         }
         // A step has the attributes only where they changed, or after a keyframe.
         if keyframe || self.spare.attributes.0 != ring.attributes {
@@ -729,6 +815,7 @@ impl Recorder {
         step: &Step,
         ways: &[Way],
         reads: &[Aabb],
+        supports: &[[i32; 3]],
     ) {
         self.spare.bytes.0.clear();
         window::put_step(&mut self.spare.bytes, step);
@@ -748,6 +835,9 @@ impl Recorder {
                 ring.read(self.seq, tick, read, &ends);
             }
             first = end;
+        }
+        for &cell in supports {
+            ring.support(self.seq, tick, cell);
         }
         ring.push(self.seq, tick, at, &self.spare.bytes.0);
         self.seq += 1;
@@ -1052,7 +1142,7 @@ impl Recorder {
         let world = level.world;
         let block = |[x, y, z]: [i32; 3]| (world.block(x, y, z).0, world.loaded(x, z));
         let ring = self.rings.get(&conn)?;
-        let (mut keyframe, mut steps, path, mut last, mut gap) = ring.take(open)?;
+        let (mut keyframe, mut steps, path, mut last, mut gap, supports) = ring.take(open)?;
         // The boxes' union as ranges of y a column: a few hash lookups a cell of the path rather
         // than one a block, as this runs on the game thread. Latest first: a path longer than
         // BOX_BLOCKS keeps its end, where the trigger is.
@@ -1086,6 +1176,22 @@ impl Recorder {
                 }
             }
         }
+        // A support a body kept from elsewhere: its block alone (whether its chunk is loaded
+        // steers a client's fall), not a box around it.
+        for &(seq, tick, [x, y, z]) in supports.iter().rev() {
+            if cut.is_some_and(|c| tick < c) {
+                break;
+            }
+            if blocks + 1 > BOX_BLOCKS {
+                cut = Some(cut.map_or(tick, |c| c.max(tick)));
+                break;
+            }
+            reached
+                .entry((x >> 4, z >> 4))
+                .and_modify(|s| *s = (*s).min(seq))
+                .or_insert(seq);
+            blocks += merge(columns.entry([x, z]).or_default(), [y, y]);
+        }
         // Cut short: the window starts at the first keyframe after what didn't fit, if that is
         // still before its trigger; else it keeps its start, its blocks incomplete.
         let mut complete = true;
@@ -1103,7 +1209,7 @@ impl Recorder {
                 })
             });
             match retaken {
-                Some((k, s, _, l, g)) => (keyframe, steps, last, gap) = (k, s, l, g),
+                Some((k, s, _, l, g, _)) => (keyframe, steps, last, gap) = (k, s, l, g),
                 None => complete = false,
             }
         }

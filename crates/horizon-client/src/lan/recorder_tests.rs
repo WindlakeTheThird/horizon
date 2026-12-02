@@ -140,13 +140,13 @@ fn a_window_starts_at_a_keyframe_and_never_spans_a_break() {
     }
     ring.trigger("prediction", 600, &config, None);
     let open = ring.open.take().unwrap();
-    let (k, data, path, last, _) = ring.take(&open).unwrap();
+    let (k, data, path, last, _, _) = ring.take(&open).unwrap();
     assert_eq!(k.tick, 0, "the start, 600 - 600, has a keyframe at 0");
     assert_eq!((data.len(), last), (700, 699), "up to the break at 700");
     assert_eq!(path.len(), 1_400);
     ring.trigger("prediction", 950, &config, None);
     let open = ring.open.take().unwrap();
-    let (k, _, _, last, _) = ring.take(&open).unwrap();
+    let (k, _, _, last, _, _) = ring.take(&open).unwrap();
     assert_eq!(
         (k.tick, last),
         (900, 999),
@@ -980,7 +980,7 @@ fn a_turn_of_several_ticks_has_its_whole_way_in_the_box() {
     };
     // Where the body went, which the client's word needn't be.
     let ways = [0.5, 10.5, 20.5].map(|x| ([[x, 70.0, 0.5], [x + 10.0, 70.0, 0.5]], 0));
-    r.after_turn(1, 1, 1, &step, &ways, &[]);
+    r.after_turn(1, 1, 1, &step, &ways, &[], &[]);
     let config = r.config.clone();
     let ring = r.rings.get_mut(&1).unwrap();
     ring.trigger("prediction", 1, &config, None);

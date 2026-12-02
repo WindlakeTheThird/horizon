@@ -14,6 +14,13 @@ use crate::motion::closest_space::closest_space_nudge;
 use horizon_anticheat::RecorderConfig;
 
 const DIM: &str = "minecraft:overworld";
+/// The level a player changes to ([`Event::ChangeLevelAfterTurn`]): the same blocks, by another name.
+const NETHER: &str = "minecraft:the_nether";
+
+thread_local! {
+    /// The level the player is in on this test's thread.
+    static LEVEL: std::cell::Cell<&'static str> = const { std::cell::Cell::new(DIM) };
+}
 
 thread_local! {
     /// Replayed ticks on this test's thread that started with the player pushed out of a wall.
@@ -45,7 +52,7 @@ fn turn(bench: &mut Bench) -> Option<Over> {
         .and_then(|ac| ac.recorder.take());
     let world = &mut *bench.world;
     if let Some(r) = recorder.as_deref_mut() {
-        r.heard_blocks(DIM, &mut *world);
+        r.heard_blocks(LEVEL.get(), &mut *world);
     }
     let over = bench.hub.guests.update(0, |g| {
         let inputs = Turn {
@@ -76,7 +83,7 @@ fn turn(bench: &mut Bench) -> Option<Over> {
             }
             .replayed_tick(keys, sprinting)
         };
-        play_turn(g, recorder.as_deref_mut(), DIM, inputs, tick, run)
+        play_turn(g, recorder.as_deref_mut(), LEVEL.get(), inputs, tick, run)
     });
     if let Some(ac) = bench.hub.anticheat.as_deref_mut() {
         ac.recorder = recorder;
@@ -115,7 +122,7 @@ fn turn(bench: &mut Bench) -> Option<Over> {
             let agreed = bench.hub.guests[0].replay.as_deref().unwrap().agreed();
             let _ = bench
                 .hub
-                .anticheat_prediction(conn, &over, agreed, DIM, "none");
+                .anticheat_prediction(conn, &over, agreed, LEVEL.get(), "none");
         }
     }
     bench.hub.anticheat_ping();
@@ -135,9 +142,16 @@ fn tick_end(bench: &mut Bench, live: impl Fn(u32) -> bool) {
     else {
         return;
     };
-    r.heard_blocks(DIM, &mut *world);
+    r.heard_blocks(LEVEL.get(), &mut *world);
     let world = &*world;
-    r.tick_end(tick, &[Level { dim: DIM, world }], live, |state| {
+    // The level left too, where a window sealed there is made.
+    let both = [Level { dim: DIM, world }, Level { dim: NETHER, world }];
+    let levels = if LEVEL.get() == DIM {
+        &both[..1]
+    } else {
+        &both[..]
+    };
+    r.tick_end(tick, levels, live, |state| {
         let s = f.assets.registry.state(BlockStateId(state as _))?;
         let mut properties: Vec<(String, String)> = s
             .properties
@@ -158,6 +172,18 @@ enum Event {
     Teleport([f64; 3]),
     /// The same after its turn (a setback, a command later in the tick): no turn has it there.
     TeleportAfterTurn([f64; 3]),
+    /// A respawn there after its turn, in the level it is in (`Hub::respawn`): the client takes its
+    /// teleport at once, in the next turn.
+    RespawnAfterTurn([f64; 3]),
+    /// [`Event::Mark`] after its turn: no turn of its tick comes after it.
+    MarkAfterTurn,
+    /// A change to [`NETHER`] there after its turn (`Hub::change_level`, no portal): the client
+    /// takes its teleport at once, in the next turn.
+    ChangeLevelAfterTurn([f64; 3]),
+    /// A turn of another player's after its turn, which the recorder keeps.
+    OtherTurnAfterTurn,
+    /// The chunk at these chunk coordinates gone from the server's level after its turn.
+    Unload(i32, i32),
     /// Slow Falling given or taken.
     SlowFalling(bool),
     /// A block of stone set beside it.
@@ -253,6 +279,7 @@ enum Kept<'a> {
 
 /// Plays `run`, its windows kept as `kept` says.
 fn record(f: &'static Vanilla, run: &Run, kept: Kept) -> Recorded {
+    LEVEL.set(DIM);
     let mut rng = Rng::new(run.seed);
     let mut world = scene(f, run.yard, &mut rng);
     let start = place(f, &world, &mut rng, false);
@@ -291,6 +318,7 @@ fn record(f: &'static Vanilla, run: &Run, kept: Kept) -> Recorded {
     let mut server_away = None;
     let (mut dash_from, mut dashed) = (None, None);
     let mut launched = Vec::new();
+    let mut other = None;
     for i in 0..run.ticks {
         let events: Vec<Event> = run
             .events
@@ -449,8 +477,26 @@ fn record(f: &'static Vanilla, run: &Run, kept: Kept) -> Recorded {
         spent += began.elapsed();
         worst = worst.max(began.elapsed());
         for event in &events {
-            if let Event::TeleportAfterTurn(to) = *event {
-                bench.hub.teleport(0, Some(to));
+            match *event {
+                Event::TeleportAfterTurn(to) => bench.hub.teleport(0, Some(to)),
+                Event::RespawnAfterTurn(to) => respawn(&mut bench, to),
+                Event::MarkAfterTurn => {
+                    let conn = bench.hub.guests[0].conn;
+                    let tick = bench.hub.ticks;
+                    let ac = bench.hub.anticheat.as_deref_mut().unwrap();
+                    if let Some(r) = ac.recorder.as_deref_mut() {
+                        r.flag(conn, "mark", 0.0, 0.0, false, false, tick);
+                    }
+                }
+                Event::Unload(x, z) => {
+                    bench.world.chunks.remove(&(x, z));
+                }
+                Event::ChangeLevelAfterTurn(to) => change_level(&mut bench, to),
+                Event::OtherTurnAfterTurn => {
+                    let g = other.get_or_insert_with(|| other_guest(f, start));
+                    other_turn(&mut bench, g);
+                }
+                _ => {}
             }
         }
         counted += u32::from(over.is_some_and(|o| o.ticks > 0 || o.gross > 0));
@@ -1232,4 +1278,282 @@ fn a_window_from_a_keyframe_in_a_spin_plays_again_alike() {
         differ.len(),
         differ[..differ.len().min(8)].join("\n")
     );
+}
+
+/// [`Event::RespawnAfterTurn`].
+fn respawn(bench: &mut Bench, to: [f64; 3]) {
+    let (mut next_entity, border) = (2, crate::worldborder::WorldBorder::default());
+    let ctx = TickCtx {
+        sea_level: 63,
+        world: &mut *bench.world,
+        entities: &[],
+        next_entity: &mut next_entity,
+        spawn: [0.5, 64.0, 0.5],
+        spawn_angle: [0.0; 2],
+        spawn_dimension: DIM,
+        difficulty: 2,
+        difficulty_locked: false,
+        clock_rate: 1.0,
+        tick_rate: 20.0,
+        tick_frozen: false,
+        tick_steps: Default::default(),
+        collision: Some(&bench.f.collision),
+        border: &border,
+        streaming: None,
+    };
+    bench.hub.respawn(0, to, None, &ctx);
+}
+
+/// A respawn in the level the player is in, taken at once: the client accepts the teleport that
+/// places its new player in the first turn after it. The new player has a new replay
+/// (`Hub::respawn`), and a window that has the turns after it plays them again from a keyframe
+/// without the old one, as they went.
+#[test]
+fn a_respawn_in_the_same_level_plays_again_alike() {
+    let Some(f) = fixture() else {
+        return;
+    };
+    use Event::*;
+    let to = [40.5, f64::from(FLOOR), 40.5];
+    let run = Run {
+        yard: Yard::Bare,
+        seed: 57,
+        ticks: 300,
+        events: vec![(200..201, RespawnAfterTurn(to)), (215..216, Mark)],
+    };
+    let written = record(f, &run, Kept::Channel);
+    let (mut turns, mut differ) = (0, Vec::new());
+    for w in &written.windows {
+        for a in again(f, w) {
+            turns += 1;
+            if !a.same() {
+                differ.push(describe(&a));
+            }
+        }
+    }
+    println!(
+        "respawn windows: {} windows, {turns} turns played again, {} differ",
+        written.windows.len(),
+        differ.len()
+    );
+    assert!(turns > 0, "no window was played again");
+    assert!(
+        differ.is_empty(),
+        "{} turns played differently\n{}",
+        differ.len(),
+        differ[..differ.len().min(8)].join("\n")
+    );
+}
+
+/// A flag before a respawn in the level the player is in, and two after it: one in the respawn's
+/// own tick, before any turn of the new player, and one later. The first's window ends at the
+/// respawn; the later two open their own, from the keyframe of the new player's first turn. Each
+/// plays again as it went.
+#[test]
+fn flags_on_each_side_of_a_respawn_open_their_own_windows() {
+    let Some(f) = fixture() else {
+        return;
+    };
+    use Event::*;
+    let to = [40.5, f64::from(FLOOR), 40.5];
+    let run = Run {
+        yard: Yard::Bare,
+        seed: 59,
+        ticks: 300,
+        events: vec![
+            (190..191, Mark),
+            (200..201, RespawnAfterTurn(to)),
+            (200..201, MarkAfterTurn),
+            (205..206, Mark),
+        ],
+    };
+    let written = record(f, &run, Kept::Channel);
+    // Server ticks are the loop's 11 later; the new player's first turn is the respawn's next.
+    let (before, respawned, later) = (11 + 190, 11 + 200, 11 + 205);
+    let mut windows: Vec<(u64, Vec<u64>)> = written
+        .windows
+        .iter()
+        .map(|w| (w.keyframe.tick, w.flags.iter().map(|f| f.tick).collect()))
+        .collect();
+    windows.sort();
+    assert_eq!(
+        windows,
+        [
+            (windows[0].0, vec![before]),
+            (respawned + 1, vec![respawned, later])
+        ],
+        "the windows' keyframes and flags"
+    );
+    let mut differ = Vec::new();
+    for w in &written.windows {
+        differ.extend(again(f, w).iter().filter(|a| !a.same()).map(describe));
+    }
+    assert!(
+        differ.is_empty(),
+        "{} turns played differently\n{}",
+        differ.len(),
+        differ[..differ.len().min(8)].join("\n")
+    );
+}
+
+/// A player stands still beside a chunk's edge, and respawns far off when the chunks across that
+/// edge are gone: the new player's body keeps its support there, which its window has, and the
+/// window is complete, though the chunks beside the support's aren't loaded.
+#[test]
+fn a_support_kept_beside_a_chunk_gone_leaves_its_window_complete() {
+    let Some(f) = fixture() else {
+        return;
+    };
+    use Event::*;
+    let (edge, to) = (
+        [16.5, f64::from(FLOOR), 16.5],
+        [40.5, f64::from(FLOOR), 40.5],
+    );
+    let run = Run {
+        yard: Yard::Bare,
+        seed: 61,
+        ticks: 260,
+        events: vec![
+            (150..151, TeleportAfterTurn(edge)),
+            (150..201, Keys(0)),
+            (200..201, Unload(0, 0)),
+            (200..201, Unload(0, 1)),
+            (200..201, Unload(1, 0)),
+            (200..201, RespawnAfterTurn(to)),
+            (205..206, Mark),
+        ],
+    };
+    let written = record(f, &run, Kept::Channel);
+    let w = written
+        .windows
+        .iter()
+        .find(|w| w.trigger_tick == 11 + 205)
+        .expect("the mark's window");
+    assert!(
+        w.blocks.start.iter().any(|s| s.0 == [16, FLOOR - 1, 16]),
+        "the window has no support"
+    );
+    assert!(w.blocks.complete, "the window is incomplete");
+    let differ: Vec<_> = again(f, w)
+        .iter()
+        .filter(|a| !a.same())
+        .map(describe)
+        .collect();
+    assert!(differ.is_empty(), "{}", differ.join("\n"));
+}
+
+/// [`Event::ChangeLevelAfterTurn`].
+fn change_level(bench: &mut Bench, to: [f64; 3]) {
+    let (mut next_entity, border) = (2, crate::worldborder::WorldBorder::default());
+    let ctx = TickCtx {
+        sea_level: 63,
+        world: &mut *bench.world,
+        entities: &[],
+        next_entity: &mut next_entity,
+        spawn: [0.5, 64.0, 0.5],
+        spawn_angle: [0.0; 2],
+        spawn_dimension: DIM,
+        difficulty: 2,
+        difficulty_locked: false,
+        clock_rate: 1.0,
+        tick_rate: 20.0,
+        tick_frozen: false,
+        tick_steps: Default::default(),
+        collision: Some(&bench.f.collision),
+        border: &border,
+        streaming: None,
+    };
+    bench.hub.change_level(0, to, 0.0, None, false, 0, &ctx);
+    LEVEL.set(NETHER);
+}
+
+/// Another player, standing at `at`, whose turns the recorder keeps ([`Event::OtherTurnAfterTurn`]).
+fn other_guest(f: &'static Vanilla, at: Vec3) -> crate::lan::guest::Guest {
+    let (tx, _) = std::sync::mpsc::channel();
+    let at = [at.x, at.y, at.z];
+    let mut g = crate::lan::guest::Guest::new(
+        crate::lan::Joined {
+            conn: 2,
+            uuid: 2,
+            name: "Alice".into(),
+            properties: Vec::new(),
+            info: horizon_protocol::packets::configuration::ClientInformation::new(8),
+            brand: "vanilla".into(),
+            sender: crate::lan::PlayerSender::new(tx, std::sync::Arc::default()),
+            latency: std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0)),
+            address: "127.0.0.1:25566".parse().unwrap(),
+            expected: false,
+        },
+        2,
+        at,
+        8,
+    );
+    let body = PlayerMotion::new(&f.motion, Vec3::new(at[0], at[1], at[2])).unwrap();
+    g.motion = Some(Box::new(body));
+    let mut record = crate::lan::prediction::record::Record::default();
+    record.teleported(at, false);
+    g.record = Some(Box::new(record));
+    g
+}
+
+/// A turn of `other`'s in the level it is in, [`DIM`]: it plays nothing, and the recorder keeps it.
+fn other_turn(bench: &mut Bench, other: &mut crate::lan::guest::Guest) {
+    let tick = bench.hub.ticks;
+    let inputs = Turn {
+        held: false,
+        waiting: false,
+        position: other.position,
+        tolerance: 0.03,
+        blatant_speed: 0.25,
+    };
+    let ac = bench.hub.anticheat.as_deref_mut().unwrap();
+    play_turn(
+        other,
+        ac.recorder.as_deref_mut(),
+        DIM,
+        inputs,
+        tick,
+        |_, _, _| Ok(()),
+    );
+}
+
+/// A player changes level, a flag comes before its first turn there, and another player's turn is
+/// kept in between: the flag's window is the new level's, from the keyframe of that first turn,
+/// complete, and plays again as it went.
+#[test]
+fn a_flag_before_the_first_turn_in_a_new_level_stays_there() {
+    let Some(f) = fixture() else {
+        return;
+    };
+    use Event::*;
+    let to = [40.5, f64::from(FLOOR), 40.5];
+    let run = Run {
+        yard: Yard::Bare,
+        seed: 63,
+        ticks: 260,
+        events: vec![
+            (200..201, ChangeLevelAfterTurn(to)),
+            (200..201, MarkAfterTurn),
+            (200..201, OtherTurnAfterTurn),
+        ],
+    };
+    let written = record(f, &run, Kept::Channel);
+    let changed = 11 + 200;
+    let w = written
+        .windows
+        .iter()
+        .find(|w| w.flags.iter().any(|f| f.tick == changed))
+        .expect("the flag's window");
+    assert_eq!(
+        (w.dimension.as_str(), w.keyframe.tick),
+        (NETHER, changed + 1),
+        "the window's level and keyframe"
+    );
+    assert!(w.blocks.complete, "the window is incomplete");
+    let differ: Vec<_> = again(f, w)
+        .iter()
+        .filter(|a| !a.same())
+        .map(describe)
+        .collect();
+    assert!(differ.is_empty(), "{}", differ.join("\n"));
 }
