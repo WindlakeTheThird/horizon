@@ -45,6 +45,7 @@ mod block_changes;
 pub mod chat;
 pub mod chat_filter;
 mod fake_kicks;
+pub(super) mod ghost_blocks;
 mod item_particles;
 mod joined;
 mod move_collision;
@@ -4943,7 +4944,14 @@ impl Hub {
         // handlePlayerPositionChange: a client that says it is on the ground while the last move
         // the server resolved came down onto nothing is sent the blocks under it again, so a
         // client that missed a block change cannot stand on air for good.
-        if (flags & 1 != 0 || again) && !self.guests[i].rests_on_ground {
+        //
+        // A claim the anticheat refused, or one with nothing at all around the body, is a client
+        // standing on a block the server doesn't have (a ghost block, from a placement or a break
+        // it predicted wrong): it is told at once what is under the spot it claimed, and falls,
+        // instead of claiming the ground with every move until a kick.
+        if corrected || again || (floating && flags & 1 != 0) {
+            self.send_blocks_under_claim(i, to, corrected || again, ctx);
+        } else if flags & 1 != 0 && !self.guests[i].rests_on_ground {
             self.force_send_player_support_blocks(i, ctx);
         }
         let accepted = Accepted {
@@ -5005,46 +5013,8 @@ impl Hub {
             self.guests
                 .update(i, |guest| guest.support_blocks_sent = value);
         }
-        let conn = self.guests[i].conn;
-        let g = &self.guests[i];
-        let d = g.dimensions();
-        let half = f64::from(d.width) / 2.0;
-        let at = g.position;
-        // `box.minY - 9.999999747378752E-6`, which is (double) 1.0E-5f.
-        let y = at[1] - f64::from(1.0E-5_f32);
-        let cell = |v: f64| v.floor() as i32;
-        let mut positions: Vec<[i32; 3]> = Vec::with_capacity(4);
-        for (x, z) in [
-            (at[0] - half, at[2] - half),
-            (at[0] + half, at[2] - half),
-            (at[0] - half, at[2] + half),
-            (at[0] + half, at[2] + half),
-        ] {
-            let pos = [cell(x), cell(y), cell(z)];
-            if !positions.contains(&pos) {
-                positions.push(pos);
-            }
-        }
-        for pos @ [x, y, z] in positions {
-            self.send_block_correction(conn, ctx.world, pos);
-            if !self.terrain_metadata_visible(conn, ctx.world, pos) {
-                continue;
-            }
-            let state = ctx.world.block(x, y, z);
-            let Some(entity) = ctx.world.block_entities.get(&(x, y, z)) else {
-                continue;
-            };
-            let Some(tag) = self.encoder.update_tag((x, y, z), state.0, entity) else {
-                continue;
-            };
-            let Some(kind) = self.encoder.entity_type(state.0) else {
-                continue;
-            };
-            self.send_to(
-                conn,
-                &C::BlockEntityData(play::BlockEntityData { pos, kind, tag }),
-            );
-        }
+        let cells = self.support_cells(i, self.guests[i].position);
+        self.send_support_cells(self.guests[i].conn, cells.as_slice(), ctx);
     }
 
     /// Acknowledge a block interaction (ClientboundBlockChangedAckPacket).
