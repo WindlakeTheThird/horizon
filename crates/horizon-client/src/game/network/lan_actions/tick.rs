@@ -379,3 +379,7 @@ mod guest_turn_merge_tests;
 #[cfg(test)]
 #[path = "tests/fall_sound_tests.rs"]
 mod fall_sound_tests;
+
+#[cfg(test)]
+#[path = "tests/riptide_decided_tests.rs"]
+mod riptide_decided_tests;

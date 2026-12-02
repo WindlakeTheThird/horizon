@@ -3670,3 +3670,142 @@ fn teleport_clears_floating_and_pauses_ticks_while_awaiting_confirm() {
     assert!(events.is_empty(), "must not kick while awaiting teleport");
     assert_eq!(hub.guests[0].above_ground_ticks, 0);
 }
+
+/// A level change or a respawn gives the client a new player, which uses nothing
+/// (ClientPacketListener.handleRespawn): the Riptide charge, the launch and the use the hub heard
+/// were the old player's, and the replay slows the new one by none of them. Nor does it spin the
+/// new one: the old player's launch, played or still in the record when the level changes (heard
+/// with the portal), is gone from the first move after the change.
+#[test]
+fn a_level_change_and_a_respawn_end_the_use_the_hub_heard() {
+    use crate::lan::prediction::launch::{Charge, Launch, Told};
+    use crate::lan::prediction::record::Record;
+    use crate::lan::prediction::turn::{Turn, turn};
+    use crate::motion::PlayerMotion;
+    use horizon_core::geometry::Vec3;
+    let (mut hub, _rx) = hub_with_a_guest();
+    let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+    let mut next_entity = 2;
+    let border = crate::worldborder::WorldBorder::default();
+    let ctx = TickCtx {
+        sea_level: 63,
+        world: &mut world,
+        entities: &[],
+        next_entity: &mut next_entity,
+        spawn: [0.5, 64.0, 0.5],
+        spawn_angle: [0.0; 2],
+        spawn_dimension: "minecraft:overworld",
+        difficulty: 2,
+        difficulty_locked: false,
+        clock_rate: 1.0,
+        tick_rate: 20.0,
+        tick_frozen: false,
+        tick_steps: Default::default(),
+        collision: None,
+        border: &border,
+        streaming: None,
+    };
+    let fixture = crate::test_fixtures::vanilla();
+    let (from, to) = ([0.5, 70.0, 0.5], [100.5, 49.0, 0.5]);
+    let at = |position| Turn {
+        held: false,
+        waiting: false,
+        position,
+        tolerance: f64::INFINITY,
+        blatant_speed: f64::INFINITY,
+    };
+    // Blocks play no part: each run moves the body by its velocity. The spin of each run after the
+    // change, which starts at `to`.
+    let spins = std::cell::RefCell::new(Vec::new());
+    let run = |body: &mut PlayerMotion, _: crate::sprint::Keys, _: bool| {
+        if body.position.distance(Vec3::new(to[0], to[1], to[2])) < 1.0 {
+            spins.borrow_mut().push(body.auto_spin_attack_ticks);
+        }
+        body.position = body.position.add_vector(body.velocity);
+        Ok(())
+    };
+    let raise = |hub: &mut Hub, played: bool| {
+        hub.guests.update(0, |g| {
+            g.riptide_charge = Some(Charge {
+                since: 0,
+                level: 3,
+                off_hand: false,
+                wet: true,
+            });
+            g.riptide_launch = Some(Told {
+                at: 0,
+                level: 3,
+                lift: false,
+                from: g.position,
+                look: None,
+            });
+            g.heard_use = Some(false);
+            // The replay, with a launch let go at `from`.
+            let Some(f) = fixture else {
+                return;
+            };
+            let server =
+                PlayerMotion::new(&f.motion, Vec3::new(from[0], from[1], from[2])).unwrap();
+            let mut record = Box::new(Record::default());
+            record.teleported(from, false);
+            let mut replay = None;
+            let _ = turn(&mut record, &mut replay, &server, at(from), run);
+            // The push's tick, where the launch takes it.
+            let push = Launch::new(3, 0.0, -80.0, false).push();
+            let pushed = [from[0] + push[0], from[1] + push[1], from[2] + push[2]];
+            record.released();
+            record.moved(Some(pushed), Some((0.0, -80.0)), 0);
+            record.tick_end(0, false);
+            record.launched(3, false);
+            if played {
+                let _ = turn(&mut record, &mut replay, &server, at(from), run);
+            }
+            (g.record, g.replay, g.motion) = (Some(record), replay, Some(Box::new(server)));
+        });
+    };
+    // The client accepts the teleport to `to` and moves once there.
+    let first_move = |hub: &mut Hub| {
+        spins.borrow_mut().clear();
+        hub.guests.update(0, |g| {
+            let (Some(record), Some(server)) = (g.record.as_deref_mut(), g.motion.as_deref())
+            else {
+                return;
+            };
+            record.teleported(to, false);
+            record.moved(Some(to), Some((0.0, 0.0)), 1);
+            record.tick_end(0, false);
+            let _ = turn(record, &mut g.replay, server, at(to), run);
+        });
+        spins.take()
+    };
+    let spun = |spins: Vec<i32>, what: &str| {
+        if fixture.is_some() {
+            assert!(
+                !spins.is_empty() && spins.iter().all(|&s| s == 0),
+                "{what}: the first move after it spun {spins:?}"
+            );
+        }
+    };
+    let left = |hub: &Hub| {
+        let g = &hub.guests[0];
+        (
+            g.riptide_charge.is_some(),
+            g.riptide_launch.is_some(),
+            g.heard_use.is_some(),
+        )
+    };
+    for played in [true, false] {
+        for portal in [false, true] {
+            raise(&mut hub, played);
+            hub.change_level(0, to, 0.0, None, portal, 0, &ctx);
+            let what = format!("portal {portal}, the launch played {played}");
+            assert_eq!(left(&hub), (false, false, false), "{what}");
+            spun(first_move(&mut hub), &what);
+        }
+        raise(&mut hub, played);
+        hub.respawn(0, to, None, &ctx);
+        let what = format!("respawn, the launch played {played}");
+        assert_eq!(left(&hub), (false, false, false), "{what}");
+        spun(first_move(&mut hub), &what);
+    }
+}

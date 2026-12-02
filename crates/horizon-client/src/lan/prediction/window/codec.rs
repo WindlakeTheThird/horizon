@@ -826,6 +826,9 @@ pub fn put_tick(w: &mut W, t: &ClientTick) {
         position,
         flags,
         seen,
+        launch,
+        used,
+        slowed,
     } = *t;
     w.u8(input);
     w.bool(sprinting);
@@ -834,6 +837,15 @@ pub fn put_tick(w: &mut W, t: &ClientTick) {
     w.opt(position, W::three);
     w.opt(flags, W::u8);
     w.opt(seen, W::u64);
+    w.opt(launch, |w, (level, lift)| {
+        w.u8(level);
+        w.bool(lift);
+    });
+    w.opt(used, W::bool);
+    w.opt(slowed, |w, (speed, slows)| {
+        w.f32(speed);
+        w.bool(slows);
+    });
 }
 
 pub fn get_tick(r: &mut R) -> Result<ClientTick> {
@@ -845,6 +857,9 @@ pub fn get_tick(r: &mut R) -> Result<ClientTick> {
         position: r.opt(R::three)?,
         flags: r.opt(R::u8)?,
         seen: r.opt(R::u64)?,
+        launch: r.opt(|r| Ok((r.u8()?, r.bool()?)))?,
+        used: r.opt(R::bool)?,
+        slowed: r.opt(|r| Ok((r.f32()?, r.bool()?)))?,
     })
 }
 
@@ -879,6 +894,9 @@ pub fn put_record(w: &mut W, record: &Record) {
         unanswered,
         ended,
         used,
+        // The game judges a use in the tick the hub heard it, before the turn: none is left for a
+        // keyframe (one it never judged, a dead player's, has no tick to slow).
+        judging: _,
         restart,
         changes,
         changed,
@@ -961,6 +979,7 @@ pub fn get_record(r: &mut R, template: &Attributes) -> Result<Record> {
         unanswered,
         ended,
         used,
+        judging: VecDeque::new(),
         restart,
         changes,
         changed,
@@ -1073,6 +1092,9 @@ pub fn put_replay(w: &mut W, replay: &Replay) {
         slid,
         gross_from,
         gross_quiet,
+        launch,
+        held,
+        seen_use,
         ticks,
     } = replay;
     put_body(w, body);
@@ -1096,6 +1118,18 @@ pub fn put_replay(w: &mut W, replay: &Replay) {
     w.f64(*slid);
     w.opt(*gross_from, W::vec3);
     w.u8(*gross_quiet);
+    w.opt(*launch, |w, l| {
+        w.three(l.look);
+        w.f64(l.strength);
+        w.bool(l.lift);
+        w.u8(l.ticks);
+        w.f64(l.pushed);
+    });
+    w.opt(*held, W::bool);
+    w.opt(*seen_use, |w, (speed, slows)| {
+        w.f32(speed);
+        w.bool(slows);
+    });
     w.len(ticks.len());
     ticks.iter().for_each(|p| put_played(w, p));
 }
@@ -1124,6 +1158,17 @@ pub fn get_replay(r: &mut R, mut template: PlayerMotion) -> Result<Replay> {
     let slid = r.f64()?;
     let gross_from = r.opt(R::vec3)?;
     let gross_quiet = r.u8()?;
+    let launch = r.opt(|r| {
+        Ok(super::super::launch::Launch {
+            look: r.three()?,
+            strength: r.f64()?,
+            lift: r.bool()?,
+            ticks: r.u8()?,
+            pushed: r.f64()?,
+        })
+    })?;
+    let held = r.opt(R::bool)?;
+    let seen_use = r.opt(|r| Ok((r.f32()?, r.bool()?)))?;
     let mut ticks = VecDeque::new();
     for _ in 0..r.count()? {
         ticks.push_back(get_played(r)?);
@@ -1150,6 +1195,9 @@ pub fn get_replay(r: &mut R, mut template: PlayerMotion) -> Result<Replay> {
         slid,
         gross_from,
         gross_quiet,
+        launch,
+        held,
+        seen_use,
         ticks,
     })
 }

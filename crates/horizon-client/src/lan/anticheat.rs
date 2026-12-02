@@ -598,8 +598,13 @@ impl Hub {
         over: &super::prediction::Over,
         agreed: [f64; 3],
         dimension: &str,
+        using: &str,
     ) -> Vec<HostEvent> {
         let mut events = Vec::new();
+        // The item the server has the player using when the ticks were played (`none`, or its name
+        // and the ticks so far): its slowdown is in the replay, so a line with the replay a fifth
+        // as fast as the client tells which item the server thought was in use.
+        let dimension = &format!("{dimension}, using {using}");
         if let Some(i) = self.guests.iter().position(|g| g.conn == conn) {
             let runs_blatant = self
                 .anticheat

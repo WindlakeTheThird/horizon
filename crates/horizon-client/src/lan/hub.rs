@@ -2257,6 +2257,9 @@ impl Hub {
                 (g.previous_position, g.first_good) = (p, p); // connection.resetPosition
             }
             g.last_reported = (g.position, [g.yaw, g.pitch]);
+            // A launch's path starts where its release found the player: after a teleport the
+            // hub has none to follow (the replay judges what is left of the spin).
+            g.riptide_launch = None;
             g.teleport_counter = (g.teleport_counter + 1) & 0x7FFF_FFFF;
             let id = g.teleport_counter;
             g.awaiting_teleport = Some((id, g.position));
@@ -4660,19 +4663,58 @@ impl Hub {
                 // (lunge_motion, every jump phase).
                 S::PlayerAction(p) => {
                     let stab = p.action == 8;
+                    // RELEASE_USE_ITEM, for the prediction's record: in the tick being heard.
+                    // SWAP_ITEM_WITH_OFFHAND gives the hand in use the other's item, and the client
+                    // goes on using only the same item (`LivingEntity.updatingUsingItem`).
+                    let swapped = |g: &Guest| {
+                        let main = g.inventory.get(g.selected).and_then(Option::as_ref);
+                        main.map(|s| &s.item) != g.offhand.as_ref().map(|s| &s.item)
+                    };
+                    self.guests.update(i, |g| {
+                        let stops = p.action == 6 || (p.action == 7 && swapped(g));
+                        if g.heard_use.is_some() && stops {
+                            g.heard_use = None;
+                            if let Some(record) = g.record.as_mut() {
+                                record.released();
+                            }
+                        }
+                    });
                     events.push(HostEvent::Packet(conn, Box::new(S::PlayerAction(p))));
                     *held = !stab && self.move_queued(i);
                 }
                 // handleUseItem uses the player's position and known movement now:
                 // a later move must not overtake a throw before the game runs it.
                 S::UseItem(p) => {
+                    let (off_hand, sequence) = (p.hand == 1, p.sequence);
                     events.push(HostEvent::Packet(conn, Box::new(S::UseItem(p))));
                     self.guests.update(i, |g| {
+                        g.heard_use = Some(off_hand);
                         if let Some(record) = g.record.as_mut() {
-                            record.used();
+                            record.used(sequence);
                         }
                     });
                     *held = self.move_queued(i);
+                }
+                // handleSetCarriedItem is the game's. For the prediction's record: a main-hand use
+                // stops on the client where the new slot holds another item, in the tick being
+                // heard.
+                S::SetCarriedItem(p) => {
+                    self.guests.update(i, |g| {
+                        let item = |slot: usize| {
+                            let stack = g.inventory.get(slot).and_then(Option::as_ref);
+                            stack.map(|s| s.item.clone())
+                        };
+                        let to = usize::try_from(p.slot).ok();
+                        if g.heard_use == Some(false)
+                            && to.is_some_and(|to| item(to) != item(g.selected))
+                        {
+                            g.heard_use = None;
+                            if let Some(record) = g.record.as_mut() {
+                                record.released();
+                            }
+                        }
+                    });
+                    events.push(HostEvent::Packet(conn, Box::new(S::SetCarriedItem(p))));
                 }
                 // handleUseItemOn is the game's too, and BlockItem.canPlace checks
                 // the player's box where they clicked from (Level.isUnobstructed), as
@@ -4824,6 +4866,13 @@ impl Hub {
             }
             let d = [0, 1, 2].map(|k| to[k] - g.first_good[k]);
             let moved = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+            // A launch's look is the one its own move, the first after the release, came with, as
+            // the replay takes it.
+            if let Some(launch) = g.riptide_launch.as_mut()
+                && launch.look.is_none()
+            {
+                launch.look = Some(crate::lan::prediction::launch::view(yaw, pitch));
+            }
             if g.sleeping {
                 if moved > 1.0 {
                     (g.yaw, g.pitch) = (yaw, pitch);
@@ -4861,7 +4910,14 @@ impl Hub {
                             || (g.teleport_tick > 0
                                 && self.ticks.saturating_sub(g.teleport_tick) <= 400
                                 && g.pings.lock().is_ok_and(|p| p.len() >= 20));
-                        let blatant = if post_tp_lag {
+                        // A Riptide launch the packets told of goes this far when its ticks
+                        // are heard together: vanilla's limit still sends it back, but where it
+                        // went the way the launch takes it, it is no jump that no one can make.
+                        let launched = g
+                            .riptide_launch
+                            .zip(g.record.as_deref())
+                            .is_some_and(|(l, r)| l.explains(r.ended(), to));
+                        let blatant = if post_tp_lag || launched {
                             None
                         } else {
                             blatant_moved_too_quickly(d, moved - expected, packets, g.fall_flying)
@@ -5339,6 +5395,12 @@ impl Hub {
             g.loading = true;
             g.client_is_floating = false;
             g.above_ground_ticks = 0;
+            // The client's new player uses nothing (ClientPacketListener.handleRespawn): a Riptide
+            // charge, its launch and the use the hub heard were the dead one's.
+            (g.riptide_charge, g.riptide_launch, g.heard_use) = (None, None, None);
+            // Nor does it spin: the replay starts anew at the teleport that places it, without
+            // the old player's launch or the old ticks still unplayed.
+            g.replay = None;
             // ServerLevel.removePlayerImmediately: the dead player's
             // Entity.setRemoved (KILLED) stops its riding; the new player rides
             // nothing.
@@ -5506,6 +5568,14 @@ impl Hub {
             g.center = None;
             // A mod's view centre named a chunk of the level left.
             g.view_center = None;
+            // The client's new player uses nothing (ClientPacketListener.handleRespawn, and the
+            // server's stopUsingItem after the change): a Riptide charge, its launch and the use
+            // the hub heard were the old one's.
+            (g.riptide_charge, g.riptide_launch, g.heard_use) = (None, None, None);
+            // Nor does it spin: the replay starts anew at the teleport that places it, without
+            // the old player's launch or the old ticks still unplayed (the recorder's keyframe in
+            // the new level has none).
+            g.replay = None;
             g.yaw = yaw;
             if let Some(pitch) = pitch {
                 g.pitch = pitch;

@@ -33,6 +33,46 @@ pub(super) const JUMP: u8 = 16;
 pub(super) const SHIFT: u8 = 32;
 pub(super) const SPRINT: u8 = 64;
 
+/// Where the scene's corner is in the world, across (`ANTICHEAT_FUZZ_ORIGIN=x,z`, whole chunks):
+/// the same scene and the same flights far out, or where the coordinates are negative.
+pub(super) fn origin() -> (i32, i32) {
+    static ORIGIN: std::sync::OnceLock<(i32, i32)> = std::sync::OnceLock::new();
+    *ORIGIN.get_or_init(|| {
+        let Ok(text) = std::env::var("ANTICHEAT_FUZZ_ORIGIN") else {
+            return (0, 0);
+        };
+        let (x, z) = text.split_once(',').expect("ANTICHEAT_FUZZ_ORIGIN is x,z");
+        let (x, z): (i32, i32) = (x.trim().parse().unwrap(), z.trim().parse().unwrap());
+        assert!(x % 16 == 0 && z % 16 == 0, "the origin is a chunk's corner");
+        (x, z)
+    })
+}
+
+/// Each client tick's end, less the origin, one a line (`ANTICHEAT_FUZZ_DUMP=file`): the same
+/// seeds flown at two origins tell where the movement depends on the coordinates.
+fn dump(i: usize, p: Vec3, replay_offset: f64) {
+    use std::io::Write;
+    static FILE: std::sync::OnceLock<Option<std::sync::Mutex<std::io::BufWriter<std::fs::File>>>> =
+        std::sync::OnceLock::new();
+    let file = FILE.get_or_init(|| {
+        let path = std::env::var("ANTICHEAT_FUZZ_DUMP").ok()?;
+        Some(std::sync::Mutex::new(std::io::BufWriter::new(
+            std::fs::File::create(path).unwrap(),
+        )))
+    });
+    if let Some(file) = file {
+        let (ox, oz) = origin();
+        writeln!(
+            file.lock().unwrap(),
+            "{i} {:?} {:?} {:?} {replay_offset:e}",
+            p.x - f64::from(ox),
+            p.y,
+            p.z - f64::from(oz)
+        )
+        .unwrap();
+    }
+}
+
 /// The live server's `[anticheat.blatant]` (season 2), and `prediction` with the thresholds
 /// docs/anticheat.md gives it once trusted (it only logs on the live server).
 pub(super) fn live() -> Config {
@@ -100,14 +140,18 @@ pub(super) fn scene(f: &Vanilla, terrain: Terrain, rng: &mut Rng) -> World {
             .unwrap_or_else(|| panic!("no block {name}"))
     };
     let mut world = World::new(state("minecraft:air"), 0);
+    let (ox, oz) = origin();
     for cx in -1..=3 {
         for cz in -1..=3 {
+            let (cx, cz) = (cx + (ox >> 4), cz + (oz >> 4));
             let mut chunk = Chunk::empty(cx, cz);
             chunk.lit = true;
             world.chunks.insert((cx, cz), std::sync::Arc::new(chunk));
         }
     }
-    let mut put = |x: i32, y: i32, z: i32, name: &str| world.set(x, y, z, state(name)).unwrap();
+    let mut put = |x: i32, y: i32, z: i32, name: &str| {
+        world.set(x + ox, y, z + oz, state(name)).unwrap();
+    };
     for x in 0..=EDGE {
         for z in 0..=EDGE {
             for y in 1..FLOOR {
@@ -248,12 +292,13 @@ pub(super) fn scene(f: &Vanilla, terrain: Terrain, rng: &mut Rng) -> World {
 pub(super) fn room(f: &Vanilla, floor: &str, room: Option<i32>) -> World {
     let mut world = scene(f, Terrain::Ice, &mut Rng::new(0));
     let state = |name: &str| f.assets.registry.default_state(name).unwrap();
+    let (ox, oz) = origin();
     for x in 1..EDGE {
         for z in 1..EDGE {
-            world.set(x, FLOOR - 1, z, state(floor)).unwrap();
+            world.set(x + ox, FLOOR - 1, z + oz, state(floor)).unwrap();
             if let Some(room) = room {
                 world
-                    .set(x, FLOOR + room, z, state("minecraft:stone"))
+                    .set(x + ox, FLOOR + room, z + oz, state("minecraft:stone"))
                     .unwrap();
             }
         }
@@ -295,6 +340,8 @@ impl Sim<'_> {
             .default_state("minecraft:air")
             .unwrap();
         let (x, z) = (2 + rng.below(44) as i32, 2 + rng.below(44) as i32);
+        let (ox, oz) = origin();
+        let (x, z) = (x + ox, z + oz);
         let free = |y: i32| self.world.block(x, y, z) == air;
         let y = (FLOOR..ROOF - 2)
             .find(|&y| free(y) && free(y + 1))
@@ -722,6 +769,8 @@ pub(super) fn fly(sim: &mut Sim<'_>, rng: &mut Rng, flight: &Flight) -> Flown {
     // it hears the first of them and last as long. `started` is a start the server hasn't heard.
     let (mut using, mut server_using) = (0..0usize, 0..0usize);
     let mut started: Option<usize> = None;
+    // The client's use packets so far: the last one's sequence.
+    let mut uses = 0;
     // The use key tapped: the short uses still to come, the tick the next one starts, and whether
     // the use under way is one the client lets go of itself (ServerboundPlayerActionPacket
     // RELEASE_USE_ITEM), which ends for the server when it hears that.
@@ -999,7 +1048,8 @@ pub(super) fn fly(sim: &mut Sim<'_>, rng: &mut Rng, flight: &Flight) -> Flown {
                 let length = 5 + rng.below(30) as usize;
                 using = i..i + length + rng.below(7) as usize;
                 (started, let_go) = (Some(length), false);
-                server.record.used();
+                uses += 1;
+                server.record.used(uses);
                 note(
                     &mut trail,
                     format!(
@@ -1016,7 +1066,8 @@ pub(super) fn fly(sim: &mut Sim<'_>, rng: &mut Rng, flight: &Flight) -> Flown {
             tap_at = using.end + rng.below(3) as usize;
             (started, let_go) = (Some(length), true);
             tapped_unheard |= unheard > 0;
-            server.record.used();
+            uses += 1;
+            server.record.used(uses);
             note(
                 &mut trail,
                 format!("tick {i}: item used for {length} and let go"),
@@ -1034,6 +1085,7 @@ pub(super) fn fly(sim: &mut Sim<'_>, rng: &mut Rng, flight: &Flight) -> Flown {
             .unwrap();
         glide_started |= !glided && client.fall_flying;
         let honest = client.position;
+        dump(i, honest, 0.0);
         if i >= 20 && teleport.is_none() {
             let lie = match cheat {
                 Some(Cheat::Speed(speed)) if grounded && client.ground.on_ground => {
@@ -1122,6 +1174,8 @@ pub(super) fn fly(sim: &mut Sim<'_>, rng: &mut Rng, flight: &Flight) -> Flown {
         // again from it (ticks no longer kept) glides on, as the client does.
         body.fall_flying = server_glide;
         if let Some(length) = started.take() {
+            // The server starts the use it heard: the item slows to a fifth.
+            record.judged(uses, Some((0.2, true)));
             if let_go {
                 // Both ends are the client's own: the server's use lasts from when it hears the
                 // start to when it hears the end, and not at all when it hears both together.
@@ -1212,6 +1266,14 @@ pub(super) fn fly(sim: &mut Sim<'_>, rng: &mut Rng, flight: &Flight) -> Flown {
         if late_use && over.gross == 0 {
             flown.late_use += over.ticks;
             let level = noise.flag(config, Check::Prediction, over.weight, tick);
+            if std::env::var_os("ANTICHEAT_FUZZ_NOISE").is_some() {
+                println!(
+                    "noise late-use tick {i} (VL {:.1}): {} ticks; {}",
+                    level.vl,
+                    over.ticks,
+                    over.at_worst.map(|p| p.describe()).unwrap_or_default()
+                );
+            }
             flown.noise = flown.noise.max(level.vl);
             // What such a tick leaves the replay off by dies out over the next ticks (slowly on
             // ice): those are put down to it too.
@@ -1221,6 +1283,14 @@ pub(super) fn fly(sim: &mut Sim<'_>, rng: &mut Rng, flight: &Flight) -> Flown {
         if cheat.is_none() && i < lost_until && over.gross == 0 {
             flown.lost += over.ticks;
             let level = noise.flag(config, Check::Prediction, over.weight, tick);
+            if std::env::var_os("ANTICHEAT_FUZZ_NOISE").is_some() {
+                println!(
+                    "noise lost-history tick {i} (VL {:.1}): {} ticks; {}",
+                    level.vl,
+                    over.ticks,
+                    over.at_worst.map(|p| p.describe()).unwrap_or_default()
+                );
+            }
             flown.noise = flown.noise.max(level.vl);
             continue;
         }

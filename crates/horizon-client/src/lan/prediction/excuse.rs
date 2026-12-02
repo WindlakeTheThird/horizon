@@ -43,7 +43,8 @@ pub trait Surroundings {
 /// near it (a push, a boat or shulker to stand on, a firework it flies with); a block change near it
 /// the server hasn't sent yet (one sent but unseen, or an entity gone that the client may still
 /// have, the replay excuses itself); a moving piston; a chunk around it the client doesn't have; a
-/// riptide launch (the trident's push is the client's own).
+/// Riptide launch is not among them: the replay judges it tick by tick ([`super::launch`]), where
+/// the spin of the server's copy excused whatever the client did while it lasted.
 pub fn surroundings(s: &impl Surroundings) -> bool {
     let at = s.at();
     let previous = s.previous();
@@ -52,8 +53,7 @@ pub fn surroundings(s: &impl Surroundings) -> bool {
     let (cx, cz) = ((at[0].floor() as i32) >> 4, (at[2].floor() as i32) >> 4);
     let unloaded = (-1..=1).any(|dx| (-1..=1).any(|dz| !s.has_chunk((cx + dx, cz + dz))));
     let own = s.own();
-    s.riptide() > 0
-        || unloaded
+    unloaded
         || s.any_unsent(|b| near(at, b, slack))
         || s.any_piston(|p| near(at, p, slack))
         || s.any_entity(|e| entity_moves(e, own, at, slack))

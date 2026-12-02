@@ -132,6 +132,16 @@ pub struct ClientTick {
     /// or, when its answers were more than [`UNANSWERED`] pings behind, the one [`UNANSWERED`] ticks
     /// before the last ping.
     pub seen: Option<u64>,
+    /// A Riptide launch the tick's packets told of ([`super::launch`]): the trident's level, and
+    /// whether the player stood on the ground (the lift).
+    pub launch: Option<(u8, bool)>,
+    /// The tick's last ServerboundUseItemPacket (true) or RELEASE_USE_ITEM (false), if it had
+    /// one: from a release on, the client uses no item until its next use, whatever the server
+    /// has it using by the time the tick is played.
+    pub used: Option<bool>,
+    /// What the server made of the tick's last use ([`Record::judged`]): the slowdown of the item
+    /// it started (the speed, and whether it stops a sprint), none where it started none.
+    pub slowed: Option<(f32, bool)>,
 }
 
 /// A player's last client ticks.
@@ -151,6 +161,9 @@ pub struct Record {
     pub(super) ended: u64,
     /// The ticks ended before the client's last ServerboundUseItemPacket.
     pub(super) used: Option<u64>,
+    /// The use packets heard that the game hasn't judged yet: each one's sequence and the ticks
+    /// ended before it, oldest first, at most [`KEPT`].
+    pub(super) judging: VecDeque<(i32, u64)>,
     /// Where an accepted teleport put the player, until the replay starts again from there.
     pub(super) restart: Option<Restart>,
     /// What the server changed, with the server tick that sent it, oldest first.
@@ -293,11 +306,83 @@ impl Record {
         self.ended
     }
 
-    /// ServerboundUseItemPacket: a use of an item the server starts for it starts in the tick being
-    /// heard, before its move.
-    pub fn used(&mut self) {
-        self.note(|| Op::Used);
+    /// ServerboundUseItemPacket `sequence`: a use of an item the server starts for it starts in the
+    /// tick being heard, before its move. What it slows, the game says ([`Self::judged`]).
+    pub fn used(&mut self, sequence: i32) {
+        self.note(|| Op::Used(sequence));
         self.used = Some(self.ended);
+        (self.current.used, self.current.slowed) = (Some(true), None);
+        if self.judging.len() == KEPT {
+            self.judging.pop_front();
+        }
+        self.judging.push_back((sequence, self.ended));
+    }
+
+    /// What the server made of use packet `sequence` once it handled it: the slowdown of the item it
+    /// started (the speed, and whether it stops a sprint), none where it started none (refused, or a
+    /// use over at once). The tick the use came in moves so from the use on, while it is kept.
+    pub fn judged(&mut self, sequence: i32, slowed: Option<(f32, bool)>) {
+        self.note(|| Op::Judged(sequence, slowed));
+        let Some(k) = self.judging.iter().position(|&(s, _)| s == sequence) else {
+            return;
+        };
+        let Some((_, at)) = self.judging.remove(k) else {
+            return;
+        };
+        let first = self.ended - self.ticks.len() as u64;
+        let tick = if at == self.ended {
+            Some(&mut self.current)
+        } else {
+            at.checked_sub(first)
+                .and_then(|i| self.ticks.get_mut(usize::try_from(i).ok()?))
+        };
+        if let Some(tick) = tick {
+            tick.slowed = slowed;
+        }
+    }
+
+    /// The ticks ended before the client's last ServerboundUseItemPacket.
+    pub fn used_at(&self) -> Option<u64> {
+        self.used
+    }
+
+    /// ServerboundPlayerActionPacket RELEASE_USE_ITEM: the client lets go of the item in the
+    /// tick being heard, before its move. Also where the client stops using it another way, its
+    /// hand given another item (another slot, the hands swapped).
+    pub fn released(&mut self) {
+        self.note(|| Op::Released);
+        self.current.used = Some(false);
+    }
+
+    /// The ticks ended before the tick of the client's last release that is still kept.
+    pub fn released_at(&self) -> Option<u64> {
+        if self.current.used == Some(false) {
+            return Some(self.ended);
+        }
+        let back = self
+            .ticks
+            .iter()
+            .rev()
+            .position(|t| t.used == Some(false))?;
+        Some(self.ended - 1 - back as u64)
+    }
+
+    /// ServerboundPlayerActionPacket RELEASE_USE_ITEM that lets go of a Riptide trident of
+    /// `level` after a full charge, wet: the tick being heard is a launch's, with the lift off
+    /// the ground where the player stood (`lift`).
+    ///
+    /// The game says so after the hub heard the release, and maybe the end of its tick: the
+    /// launch is the tick's that had the release.
+    pub fn launched(&mut self, level: u8, lift: bool) {
+        self.note(|| Op::Launched(level, lift));
+        let tick = if self.current.used == Some(false) {
+            Some(&mut self.current)
+        } else {
+            self.ticks.iter_mut().rev().find(|t| t.used == Some(false))
+        };
+        if let Some(tick) = tick {
+            tick.launch = Some((level, lift));
+        }
     }
 
     /// Whether the tick that came after the first `played` ended before the client last used an

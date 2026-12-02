@@ -354,6 +354,13 @@ pub struct Guest {
     pub client_sprinting: bool,
     /// The movement prediction's replay of the client's own moves (only while it runs).
     pub replay: Option<Box<super::prediction::Replay>>,
+    /// A Riptide trident the client raised, as its last use packet told, and a launch its
+    /// release may have made (`lan::prediction::launch`): what the replay excuses of it.
+    pub riptide_charge: Option<super::prediction::launch::Charge>,
+    pub riptide_launch: Option<super::prediction::launch::Told>,
+    /// The hand of the client's last item use the hub heard (ServerboundUseItemPacket; true for
+    /// the off hand), until it let go: another item in that hand stops it on the client.
+    pub heard_use: Option<bool>,
     /// What the server sent this tick that changes how the client moves, each with what it left
     /// the client with (only while it records).
     pub changes: std::sync::Mutex<Vec<(Change, Option<Worn>)>>,
@@ -852,6 +859,9 @@ impl Guest {
             record: None,
             client_sprinting: false,
             replay: None,
+            riptide_charge: None,
+            riptide_launch: None,
+            heard_use: None,
             changes: Default::default(),
             pings: Default::default(),
             moved: false,

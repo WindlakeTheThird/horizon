@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::lan::prediction::excuse::{self, Live};
+use crate::lan::prediction::launch::{self, Launch};
 use crate::lan::prediction::turn::Turn;
 use crate::lan::prediction::window::test_scene::FixtureScene;
 use crate::lan::prediction::window::{self, Again, Verdict, Window, codec};
@@ -112,7 +113,9 @@ fn turn(bench: &mut Bench) -> Option<Over> {
                 .update(0, |g| g.replay.as_deref_mut().unwrap().excuse());
         } else {
             let agreed = bench.hub.guests[0].replay.as_deref().unwrap().agreed();
-            let _ = bench.hub.anticheat_prediction(conn, &over, agreed, DIM);
+            let _ = bench
+                .hub
+                .anticheat_prediction(conn, &over, agreed, DIM, "none");
         }
     }
     bench.hub.anticheat_ping();
@@ -179,6 +182,19 @@ enum Event {
     /// middle (a blast), a little more along x than z: the wall stops the move along x, which a
     /// collision takes first, and the one along z goes on, far from it.
     Dash,
+    /// These keys held, not the pilot's.
+    Keys(u8),
+    /// A Riptide trident raised (ServerboundUseItemPacket, before the tick's move): the client
+    /// slowed from then, as the server's copy is.
+    Raise,
+    /// The same use heard alone: the rest of its client tick comes with the next server tick.
+    RaiseAlone,
+    /// This many client ticks heard in one server tick, the last letting go of a Riptide trident
+    /// of this level after its charge: the push along the look, the spin and the lift off the
+    /// ground, which the game tells the record of (`Record::launched`). The client's push is a
+    /// fiftieth stronger than the replay's: within what the launch allows, past the tolerance, so
+    /// the launch judges the spin's ticks.
+    Launch(u8, usize),
 }
 
 /// A run: the scene, where it starts, how long, and its events by tick.
@@ -207,6 +223,8 @@ struct Recorded {
     away: Option<[f64; 3]>,
     /// Where the client was before and after the tick of an [`Event::Dash`].
     dashed: Option<[Vec3; 2]>,
+    /// The server ticks that heard an [`Event::Launch`], and whether it lifted.
+    launched: Vec<(u64, bool)>,
 }
 
 /// The server pushes the client (ClientboundSetEntityMotionPacket): the motion it takes next tick.
@@ -272,6 +290,7 @@ fn record(f: &'static Vanilla, run: &Run, kept: Kept) -> Recorded {
     let mut worst = std::time::Duration::ZERO;
     let mut server_away = None;
     let (mut dash_from, mut dashed) = (None, None);
+    let mut launched = Vec::new();
     for i in 0..run.ticks {
         let events: Vec<Event> = run
             .events
@@ -299,14 +318,34 @@ fn record(f: &'static Vanilla, run: &Run, kept: Kept) -> Recorded {
             Event::Away(off) => Some(off),
             _ => None,
         });
-        match away {
-            Some(off) => {
+        let release = events.iter().find_map(|e| match *e {
+            Event::Launch(level, n) => Some((level, n)),
+            _ => None,
+        });
+        let held = events.iter().find_map(|e| match *e {
+            Event::Keys(keys) => Some(keys),
+            _ => None,
+        });
+        match (away, release) {
+            (Some(off), _) => {
                 burst(&mut bench, &mut pilot, &mut rng, off);
                 server_away = Some(bench.hub.guests[0].position);
             }
-            None => {
+            (None, Some(release)) => {
+                let keys = held.unwrap_or(0);
+                let lift = riptide(&mut bench, &mut pilot, &mut rng, release, keys);
+                launched.push((bench.hub.ticks, lift));
+            }
+            (None, None) => {
                 let (input, yaw) = pilot.next(&mut rng);
-                bench.tick(input, yaw, Claim::Honest, 0);
+                let input = held.unwrap_or(input);
+                if events.contains(&Event::Raise) {
+                    raise(&mut bench, input, yaw);
+                } else if events.contains(&Event::RaiseAlone) {
+                    raise_alone(&mut bench, yaw);
+                } else {
+                    bench.tick(input, yaw, Claim::Honest, 0);
+                }
             }
         }
         if bench.kicked().is_some() {
@@ -440,7 +479,112 @@ fn record(f: &'static Vanilla, run: &Run, kept: Kept) -> Recorded {
         memory,
         away: server_away,
         dashed,
+        launched,
     }
+}
+
+/// Where a click goes in a tick's packets: after the answers to the server, before the keys and
+/// the move (`Minecraft.handleKeybinds` runs before the player's tick).
+fn before_move(sent: &[S]) -> usize {
+    sent.iter()
+        .position(|s| !matches!(s, S::Pong(_) | S::AcceptTeleportation(_)))
+        .unwrap_or(sent.len())
+}
+
+/// [`Event::Raise`]: the use, and the client slowed from this tick, as the server's copy (the
+/// client's of the tick before) is too.
+fn raise(bench: &mut Bench, input: u8, yaw: f32) {
+    (
+        bench.client.item_use_speed,
+        bench.client.item_use_slows_sprint,
+    ) = (Some(0.2), true);
+    let (mut sent, _) = bench.step(input, yaw, Claim::Honest, 0);
+    let at = before_move(&sent);
+    sent.insert(at, use_packet(yaw));
+    bench.serve(sent);
+    judged(bench);
+}
+
+/// [`Event::RaiseAlone`]: the use alone in a server tick; the client slowed from its tick on.
+fn raise_alone(bench: &mut Bench, yaw: f32) {
+    (
+        bench.client.item_use_speed,
+        bench.client.item_use_slows_sprint,
+    ) = (Some(0.2), true);
+    let ping = S::Pong(Ping {
+        id: bench.hub.ticks as u32 as i32,
+    });
+    bench.serve(vec![ping, use_packet(yaw)]);
+    judged(bench);
+}
+
+fn use_packet(yaw: f32) -> S {
+    S::UseItem(play::UseItem {
+        hand: 0,
+        sequence: 1,
+        yaw,
+        pitch: 0.0,
+    })
+}
+
+/// The game's verdict on the use, once it handled it (`Game::guest_use_judged`): a trident
+/// slows to a fifth.
+fn judged(bench: &mut Bench) {
+    bench.hub.guests.update(0, |g| {
+        if let Some(record) = g.record.as_mut() {
+            record.judged(1, Some((0.2, true)));
+        }
+    });
+}
+
+/// [`Event::Launch`]: `n` client ticks heard in one server tick, the last letting go of a Riptide
+/// trident of `level` (`TridentItem.releaseUsing` on the client: the push along the look, the
+/// spin, the lift off the ground), and the game telling the record of the launch once the hub has
+/// heard the release. The keys are `keys`. Whether it lifted.
+fn riptide(
+    bench: &mut Bench,
+    pilot: &mut Pilot,
+    rng: &mut Rng,
+    (level, n): (u8, usize),
+    keys: u8,
+) -> bool {
+    let release = n - 1;
+    let (mut packets, mut lift) = (Vec::new(), false);
+    for k in 0..n {
+        let (_, yaw) = pilot.next(rng);
+        if k == release {
+            let push = Launch::new(level, yaw, 0.0, false).push().map(|v| v * 1.02);
+            let c = &mut bench.client;
+            c.velocity = c.velocity.add_vector(Vec3::new(push[0], push[1], push[2]));
+            c.auto_spin_attack_ticks = i32::from(launch::SPIN);
+            (c.item_use_speed, c.item_use_slows_sprint) = (None, false);
+            lift = c.ground.on_ground;
+            if lift {
+                c.position.y += launch::LIFT;
+            }
+        }
+        let (mut sent, _) = bench.step(keys, yaw, Claim::Honest, 0);
+        if k == release {
+            let at = before_move(&sent);
+            sent.insert(
+                at,
+                S::PlayerAction(play::PlayerAction {
+                    action: 6,
+                    pos: [0; 3],
+                    direction: 0,
+                    sequence: 0,
+                }),
+            );
+        }
+        packets.extend(sent);
+    }
+    bench.serve(packets);
+    bench.hub.guests.update(0, |g| {
+        if let Some(record) = g.record.as_mut() {
+            record.launched(level, lift);
+        }
+    });
+    lift
 }
 
 /// [`Event::Away`]: three client ticks in one server tick, the first said to end `off` from where
@@ -1003,4 +1147,89 @@ fn a_body_read_back_moves_as_the_one_written() {
             }
         }
     }
+}
+
+/// A Riptide launch inside a window: the trident raised and held walking, let go on the last of
+/// three client ticks heard together, and the spin after it. A window starts from the keyframe
+/// before it, which the sweep moves over each tick of the charge's end, the release and the spin
+/// in turn (the replay's launch, the item it holds and what its use slows are in it), from the
+/// ground with the lift and swimming up in the water, and last onto the use heard alone, its tick
+/// not yet ended (what the server made of it is in the record): each plays again as it went.
+#[test]
+fn a_window_from_a_keyframe_in_a_spin_plays_again_alike() {
+    let Some(f) = fixture() else {
+        return;
+    };
+    use Event::*;
+    // Keyframes come every `KEYFRAME_TICKS` from the first turn's, server tick 11 (loop tick 0):
+    // the one of loop tick 200 is the window's, its mark at 610 opening it 400 ticks back.
+    let keyframe = 200;
+    let (mut turns, mut differ, mut lifted, mut swum) = (0, Vec::new(), 0, 0);
+    for at in keyframe - 16..=keyframe + 13 {
+        let swim = at % 2 == 1;
+        let keys = if swim { FORWARD | JUMP } else { FORWARD };
+        let raise = if at - 12 == keyframe {
+            RaiseAlone
+        } else {
+            Raise
+        };
+        let run = Run {
+            yard: if swim { Yard::Pool } else { Yard::Bare },
+            seed: 71 + at as u64,
+            ticks: 820,
+            events: vec![
+                (at - 14..at + 1, Keys(keys)),
+                (at - 12..at - 11, raise),
+                (at..at + 1, Launch(3, 3)),
+                (610..611, Mark),
+            ],
+        };
+        let written = record(f, &run, Kept::Channel);
+        let &[(heard, lift)] = written.launched.as_slice() else {
+            panic!("seed {}: {:?}", run.seed, written.launched);
+        };
+        (lifted, swum) = (lifted + usize::from(lift), swum + usize::from(!lift));
+        let w = written
+            .windows
+            .iter()
+            .find(|w| w.trigger_tick == 11 + 610)
+            .expect("the mark's window");
+        // From the release's turn to the spin's last (one of its client ticks in the first).
+        let spin = heard..=heard + u64::from(launch::SPIN) - 1;
+        assert!(
+            w.keyframe.tick == 11 + keyframe as u64,
+            "seed {}: the window starts at {}",
+            run.seed,
+            w.keyframe.tick
+        );
+        if at <= keyframe {
+            assert!(
+                spin.contains(&w.keyframe.tick) || at == keyframe,
+                "seed {}: keyframe {} outside the spin {spin:?}",
+                run.seed,
+                w.keyframe.tick
+            );
+        }
+        for a in again(f, w) {
+            turns += 1;
+            if !a.same() {
+                differ.push(format!(
+                    "seed {} (launch at {at}): {}",
+                    run.seed,
+                    describe(&a)
+                ));
+            }
+        }
+    }
+    println!(
+        "riptide windows: {turns} turns played again, {lifted} launches lifted, {swum} not, {} differ",
+        differ.len()
+    );
+    assert!(lifted > 0 && swum > 0, "{lifted} lifted, {swum} not");
+    assert!(
+        differ.is_empty(),
+        "{} turns played differently\n{}",
+        differ.len(),
+        differ[..differ.len().min(8)].join("\n")
+    );
 }

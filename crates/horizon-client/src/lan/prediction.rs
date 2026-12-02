@@ -22,6 +22,7 @@
 use std::collections::VecDeque;
 
 pub mod excuse;
+pub mod launch;
 pub mod record;
 pub mod turn;
 pub mod window;
@@ -263,6 +264,13 @@ pub struct Replay {
     agreed: Vec3,
     /// Ticks an excuse still covers.
     drift: u8,
+    /// A Riptide launch being played ([`launch`]): its ticks are judged by what it gives.
+    launch: Option<launch::Launch>,
+    /// Whether the client's last use packet played was a use (true) or a release (false).
+    held: Option<bool>,
+    /// What the client's last use played slows, as the server judged it when it heard the use (the
+    /// speed, and whether it stops a sprint).
+    seen_use: Option<(f32, bool)>,
     /// The record's ticks played so far.
     played: u64,
     /// The record's server changes applied so far.
@@ -339,6 +347,9 @@ impl Replay {
             slid: 0.0,
             gross_from: None,
             gross_quiet: 0,
+            launch: None,
+            held: None,
+            seen_use: None,
             ticks: VecDeque::new(),
         }
     }
@@ -508,8 +519,39 @@ impl Replay {
                 changes.next();
             }
             let before_use = record.before_use(self.played);
-            let played = self.play(tick, server, before_use, &mut run)?;
+            let release_ahead = record.released_at().is_some_and(|at| at > self.played);
+            let played = self.play(tick, server, before_use, release_ahead, tolerance, &mut run)?;
             let offset = played.offset;
+            // A tick of a Riptide launch: excused when it is what the launch gives, and counted
+            // when it is more, whatever else would excuse it. With the launch, its excuse ends.
+            let launched = self.launch.as_mut().map(|l| l.allows(played.off));
+            if self.launch.is_some_and(|l| l.over()) {
+                self.launch = None;
+                (self.drift, self.jump_unsure) = (0, 0);
+            }
+            // The server changed the player's abilities, or something near it, after what the
+            // client had seen: the tick had the new ones where the client had the old.
+            let unseen = |replay: &Self| {
+                let at = [replay.said.x, replay.said.y, replay.said.z];
+                let v = replay.body.velocity;
+                let slack = slack([v.x, v.y, v.z]);
+                changes
+                    .clone()
+                    .any(|&(_, change)| change == Change::Abilities)
+                    || record.unseen_near(tick.seen, |block| near(at, block, slack))
+            };
+            // A tick of the launch's off by such a change (water poured in its path that the
+            // client hasn't heard of): it says nothing of the launch, and is excused as any other
+            // tick off by one, whatever the prediction's tolerance (none with the check off).
+            let unheard = launched == Some(false) && self.drift == 0 && unseen(self);
+            let beyond = launched == Some(false) && !unheard;
+            if beyond {
+                // What the excuse had the body take of the client's velocity on this tick was
+                // no launch's: the body keeps its own, and what the client flies on counts.
+                let v = played.velocity;
+                self.body.velocity = Vec3::new(v[0], v[1], v[2]);
+                self.body.auto_spin_attack_ticks = 0;
+            }
             // A tick that agrees only with the velocity the last one left: that tick lied, or slipped
             // (Replay::meet), and the setback point stays before it.
             let met = played.candidate & 8 != 0;
@@ -519,32 +561,30 @@ impl Replay {
             } else {
                 0
             };
-            // The server changed the player's abilities, or something near it, after what the
-            // client had seen: the tick had the new ones where the client had the old.
-            let unseen = || {
-                let at = [self.said.x, self.said.y, self.said.z];
-                let v = self.body.velocity;
-                let slack = slack([v.x, v.y, v.z]);
-                changes
-                    .clone()
-                    .any(|&(_, change)| change == Change::Abilities)
-                    || record.unseen_near(tick.seen, |block| near(at, block, slack))
-            };
             let mut exempted = false;
             if offset <= AGREED {
                 if !counted && !met {
                     self.agreed = self.said;
                 }
                 self.drift = 0;
+            } else if unheard {
+                self.excuse();
+                exempted = true;
             } else if offset <= tolerance {
                 if !counted && !met {
                     self.agreed = self.said;
                 }
                 self.drift = self.drift.saturating_sub(1);
-            } else if self.drift == 0 && unseen() {
+                // What the launch explains the blatant check doesn't count either, whatever the
+                // tolerance (none with the prediction's check off).
+                exempted = launched == Some(true);
+            } else if launched == Some(true) {
+                self.agreed = self.said;
+                exempted = true;
+            } else if !beyond && self.drift == 0 && unseen(self) {
                 self.excuse();
                 exempted = true;
-            } else if self.drift > 0 {
+            } else if !beyond && self.drift > 0 {
                 self.drift -= 1;
                 self.agreed = self.said;
                 exempted = true;
@@ -571,14 +611,14 @@ impl Replay {
             if !exempted
                 && self.drift == 0
                 && tick.position.is_some()
-                && (gross_ground || gross_air)
+                && (gross_ground || gross_air || beyond)
             {
                 if self.gross_from.is_none() {
                     self.gross_from = Some(self.agreed);
                 }
                 self.gross_quiet = 0;
                 over.gross += 1;
-                over.gross_air |= gross_air;
+                over.gross_air |= gross_air || beyond;
                 over.moved = true;
                 over.gross_from = self.gross_from.map(|v| [v.x, v.y, v.z]);
                 if over.gross_worst.is_none_or(|w| offset > w.offset) {
@@ -590,6 +630,14 @@ impl Replay {
                     self.gross_from = None;
                 }
             }
+            // A launch from the ground: vanilla's lift ends the client's ground, and a client that
+            // keeps it slows on the push's tick as on the ground. The tick after it takes the
+            // client's velocity, that tick alone.
+            self.drift = match self.launch {
+                Some(l) if l.lift && l.ticks == 1 => 1,
+                Some(l) if l.ticks == 2 => 0,
+                _ => self.drift,
+            };
         }
         Some(over)
     }
@@ -626,6 +674,11 @@ impl Replay {
     /// Whether an excuse still covers the ticks.
     pub fn excused(&self) -> bool {
         self.drift > 0
+    }
+
+    /// The record's ticks played so far.
+    pub fn played(&self) -> u64 {
+        self.played
     }
 
     /// Where the client was when its moves last agreed.
@@ -690,11 +743,25 @@ impl Replay {
     /// ticks of a burst together and starts the use before any of them is played: the ones from
     /// before the use weren't slowed by it. Played slowed, a sprint's ticks all landed off, the
     /// fastest of them grossly.
+    ///
+    /// `release_ahead`: the client lets go of an item on a later tick of the record. From a use
+    /// the tick's packets mark to that release the client uses the item, though the server, which
+    /// handled the release before the replay played these ticks, uses none by then, or only a
+    /// later use's.
+    ///
+    /// A tick that lands farther than `tolerance` after the moves agreed for a while, with the
+    /// jump key held, is played once more with the jump the other way (its wait, or the ground it
+    /// starts from): where that lands as the client did, the body goes on from there. The tick
+    /// counts all the same, once. Left as it was, the body hopped out of step with the client from
+    /// then on, a tick late or early at every landing, and each hop counted: on the live server one
+    /// missed jump took a player who kept the key down to the prediction's highest level.
     fn play(
         &mut self,
         tick: &ClientTick,
         server: &PlayerMotion,
         before_use: bool,
+        release_ahead: bool,
+        tolerance: f64,
         run: &mut impl FnMut(&mut PlayerMotion, Keys, bool) -> crate::Result<()>,
     ) -> Option<Played> {
         self.played += 1;
@@ -702,6 +769,33 @@ impl Replay {
         self.body.yaw = tick.yaw;
         self.body.head_yaw = tick.yaw;
         self.body.pitch = tick.pitch;
+        // A Riptide launch the tick's packets told of: the push is the client's own, so the
+        // tick and its spin's are excused, each by what the launch gives ([`launch::Launch`]),
+        // and the body spins as the client's does (`Player.startAutoSpinAttack`: a third as
+        // tall, it passes under what the standing body would hit).
+        let mut lifting = false;
+        if let Some((level, lift)) = tick.launch {
+            let launch = launch::Launch::new(level, tick.yaw, tick.pitch, lift);
+            let push = launch.push();
+            self.body.velocity = self
+                .body
+                .velocity
+                .add_vector(Vec3::new(push[0], push[1], push[2]));
+            // `player.move(SELF, (0, 1.1999999, 0))` from the ground, before the tick: the body
+            // starts where the client did, out of the shallow water it stood in (whose drag would
+            // slow the push's tick). A ceiling stops the lift short: where the lifted body doesn't
+            // land as the client did, it stays down and the launch's first tick allows the lift.
+            // Vanilla's lift ends the ground; Horizon's client keeps it, and its keys push as on
+            // the ground on the push's tick (a jump too, where the jump key is held): the lifted
+            // body takes the one that lands closer, each played as the tick is (below).
+            lifting = lift && self.body.ground.on_ground;
+            self.launch = Some(launch);
+            // Without the drift: the body's velocity is the push's, played. Taking the client's
+            // move as velocity would take the lift too, which is a step and no speed.
+            self.excuse();
+            self.drift = 0;
+            self.body.auto_spin_attack_ticks = i32::from(launch::SPIN);
+        }
         // The first tick after a start guesses the ground from the client's move; the replay finds
         // it after that. A body that played the ticks before a teleport stands as the client did,
         // which is the better guess where the tick lands the same either way (no keys held): the
@@ -711,10 +805,29 @@ impl Replay {
         if fresh && !kept {
             self.body.ground.on_ground = tick.flags.is_some_and(|f| f & 1 != 0);
         }
+        // The client's own use packets, tick by tick: after a release it uses nothing until it
+        // uses again, though the server, which heard the ticks together or plays them late, has
+        // the next use already.
+        if tick.used.is_some() {
+            self.held = tick.used;
+        }
+        // What that use slows, as the server judged it when it heard it: an earlier use's own item,
+        // not the one the server has by the time it plays a burst.
+        if tick.used == Some(true) {
+            self.seen_use = tick.slowed;
+        }
+        let marked = self.seen_use.filter(|_| {
+            (server.item_use_speed.is_none() || before_use)
+                && self.held == Some(true)
+                && release_ahead
+        });
         let server_use = server
             .item_use_speed
-            .filter(|_| self.using.is_some() || !before_use);
-        if server_use.is_none() {
+            .filter(|_| (self.using.is_some() || !before_use) && self.held != Some(false))
+            .or(marked.map(|(speed, _)| speed));
+        if let Some((speed, slows)) = marked {
+            (self.body.item_use_speed, self.body.item_use_slows_sprint) = (Some(speed), slows);
+        } else if server_use.is_none() {
             (self.body.item_use_speed, self.body.item_use_slows_sprint) = (None, false);
         }
         let using = std::mem::replace(&mut self.using, server_use);
@@ -729,6 +842,25 @@ impl Replay {
         let said = tick.position.map(|p| Vec3::new(p[0], p[1], p[2]));
         let keys = keys(tick.input);
         let sprinting = self.sprints(tick, keys);
+        // The lift's candidates, with the spin, the sprint and the use the tick is played with.
+        if lifting {
+            let lifted = [false, true]
+                .into_iter()
+                .filter_map(|ground| {
+                    let p = tick.position?;
+                    let mut lifted = self.body.clone();
+                    lifted.position.y += launch::LIFT;
+                    lifted.ground.on_ground = ground;
+                    let mut probe = lifted.clone();
+                    run(&mut probe, keys, sprinting).ok()?;
+                    let off = probe.position.distance(Vec3::new(p[0], p[1], p[2]));
+                    (off <= launch::LIFTED).then_some((off, lifted))
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0));
+            if let Some((_, lifted)) = lifted {
+                self.body = lifted;
+            }
+        }
         let last = self.said;
         let offset = |body: &PlayerMotion| match said {
             Some(p) => body.position.distance(p),
@@ -737,6 +869,10 @@ impl Replay {
         };
         let meeting = self.meeting.take();
         let fallen = self.body.fall_distance;
+        // The body before the tick, where a slip in it may be a jump out of step.
+        let rejoin = (self.steady == STEADY && keys.jump && tolerance.is_finite())
+            .then(|| self.body.clone());
+        let landing = offset;
         let jump_unsure = self.jump_unsure > 0 && keys.jump;
         self.jump_unsure = self.jump_unsure.saturating_sub(1);
         let unknown = |candidate: u8| {
@@ -904,6 +1040,27 @@ impl Replay {
             self.ticks.pop_front();
         }
         self.ticks.push_back(played);
+        if let Some(before) = rejoin
+            && offset > tolerance
+        {
+            for way in [4u8, 1, 5] {
+                let mut body = before.clone();
+                if way & 1 != 0 {
+                    body.ground.on_ground = !body.ground.on_ground;
+                }
+                if way & 4 != 0 {
+                    body.no_jump_delay = if body.no_jump_delay > 1 { 0 } else { 2 };
+                }
+                if run(&mut body, keys, sprinting).is_ok() && landing(&body) <= AGREED {
+                    body.events.clear();
+                    body.item_use_speed = server_use;
+                    body.position = end;
+                    self.fell = body.fall_distance;
+                    self.body = body;
+                    break;
+                }
+            }
+        }
         Some(played)
     }
 }
@@ -1023,6 +1180,7 @@ mod tests {
 
     mod corpus;
     mod fuzz;
+    mod rejoin;
     mod stealth;
     mod windows;
 
@@ -1261,7 +1419,8 @@ mod tests {
                 (client.item_use_slows_sprint, server.item_use_slows_sprint) =
                     (on_client.contains(&i), on_server.contains(&i));
                 if on_client.start == i {
-                    record.used();
+                    record.used(i as i32);
+                    record.judged(i as i32, Some((0.2, true)));
                 }
             }
             if i >= run_frozen {
@@ -3064,5 +3223,42 @@ mod tests {
             }
         }
         assert!(near_blocks > 1_000, "only {near_blocks} blocks were near");
+    }
+
+    /// A Riptide launch from the ground under an overhang: the lift stops at it, short of the
+    /// full lift, and the push's tick lands that much higher than the replay's body, whose lifted
+    /// tries miss. The launch explains the tick, and the blatant check doesn't count it, with the
+    /// prediction's check on or off (no tolerance).
+    #[test]
+    fn a_lift_an_overhang_clipped_is_not_blatant_with_the_prediction_off() {
+        let Some(fixture) = crate::test_fixtures::vanilla() else {
+            return;
+        };
+        let at = [0.5, 64.0, 0.5];
+        let server = PlayerMotion::new(&fixture.motion, Vec3::new(at[0], at[1], at[2])).unwrap();
+        // Blocks play no part: each run moves the body by its velocity, standing on y 64.
+        let run = |body: &mut PlayerMotion, _: Keys, _: bool| {
+            body.position = body.position.add_vector(body.velocity);
+            body.ground.on_ground = body.position.y <= at[1];
+            Ok(())
+        };
+        let push = launch::Launch::new(3, 0.0, -80.0, true).push();
+        // 0.7 of the lift, then the push's tick.
+        let to = [at[0] + push[0], at[1] + 0.7 + push[1], at[2] + push[2]];
+        for tolerance in [0.03, f64::INFINITY] {
+            let mut record = Record::default();
+            record.teleported(at, false);
+            let mut replay = Replay::new(&server, &record.take_restart().unwrap());
+            record.moved(Some(at), Some((0.0, -80.0)), 1);
+            record.tick_end(0, false);
+            record.released();
+            record.moved(Some(to), None, 0);
+            record.tick_end(0, false);
+            record.launched(3, true);
+            let over = replay
+                .catch_up_with(&record, &server, tolerance, 0.25, run)
+                .unwrap();
+            assert_eq!((over.ticks, over.gross), (0, 0), "tolerance {tolerance}");
+        }
     }
 }
