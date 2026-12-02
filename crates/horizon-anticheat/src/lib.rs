@@ -22,7 +22,10 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 pub mod combat;
+pub mod recorder;
 pub mod timer;
+
+pub use recorder::RecorderConfig;
 
 #[cfg(test)]
 mod fuzz_tests;
@@ -103,6 +106,8 @@ macro_rules! checks {
             /// only while the server runs.
             pub strikes: String,
             $(pub $field: $Config,)*
+            /// `[anticheat.recorder]`: windows of play around each flag, written to files.
+            pub recorder: RecorderConfig,
         }
 
         impl Default for Config {
@@ -114,6 +119,7 @@ macro_rules! checks {
                     log: "logs/anticheat.log".into(),
                     strikes: "anticheat-strikes.json".into(),
                     $($field: $Config::default(),)*
+                    recorder: RecorderConfig::default(),
                 }
             }
         }
@@ -260,7 +266,7 @@ impl Config {
         if !speed.is_finite() || speed <= 0.0 {
             return Err("anticheat.blatant: speed is a number of blocks above 0".into());
         }
-        Ok(())
+        self.recorder.check()
     }
 }
 

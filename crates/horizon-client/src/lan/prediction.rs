@@ -21,7 +21,10 @@
 
 use std::collections::VecDeque;
 
+pub mod excuse;
 pub mod record;
+pub mod turn;
+pub mod window;
 
 use horizon_core::geometry::Vec3;
 use record::{Change, ClientTick, KEPT, Record, Restart, Worn};
@@ -1021,6 +1024,7 @@ mod tests {
     mod corpus;
     mod fuzz;
     mod stealth;
+    mod windows;
 
     /// Keys for each tick: 20 walking, 12 sprint-jumping, 12 strafing while turning, 6 still.
     fn script() -> Vec<(u8, f32)> {

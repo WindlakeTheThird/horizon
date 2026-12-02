@@ -97,6 +97,65 @@ there.
 More checks (aim, world, anti-xray) come in their own pull requests; this table lists the
 ones in this version.
 
+## Flag windows
+
+`prediction` logs only because real players trip it where the fuzz can't (a riptide at a water's
+surface, play 200,000 blocks out, an elytra landing, a flying machine): the fuzz's honest player moves
+with the same code the replay plays. The recorder keeps such moments so later builds can be played
+against them. It is off by default:
+
+```toml
+[anticheat.recorder]
+enabled = false
+dir = "anticheat-windows"   # relative to the server's folder
+before_seconds = 30         # kept before a flag
+after_seconds = 10          # recorded after it; a flag in an open window extends it...
+max_seconds = 120           # ...to at most this long
+sample_rate = 0.01          # share of player-minutes of clean play written too
+min_free_gb = 5             # no window written with less disk free
+max_mb_per_day = 500        # nor once the day's windows reach this
+retention_days = 14         # older windows are deleted
+```
+
+While it runs, each player's last turns of the replay are kept in memory (at most 8 MB a player, places and flags
+included), with a
+keyframe every 5 seconds. Any flag of any check (logged only or not, a setback, a kick), and a random
+`sample_rate` of clean player-minutes, writes a **window** (`<time>-<player>-<trigger>-<tick>.acw`, gzip):
+the replay's state at a keyframe, then each server tick's turn as the replay took it in (the client's
+ticks and pongs, what the server sent that changes its movement, what the replay read of the server's
+copy of the player, what it made of the ticks), what the excuse rules read (entities, players, pistons and
+unsent blocks near, loaded chunks, riptide, glide, fireworks), the flags with their levels, and the blocks
+around the way the replay's body took and where its collisions looked, as they were at the start, by name, with each later change in its place (bulk edits and
+a transaction's writes included; a chunk loaded or replaced whole after the path reached it marks its
+blocks incomplete). It holds the
+player's name and UUID, no address and no chat. The files are written by a thread of their own; when it
+is behind, a window is dropped and counted; errors are logged once and never touch the game. Windows
+due together are made one a server tick, over all levels; a window open when its player changes level
+is made in the level it was recorded in. A stop makes the windows open in every level and takes at most
+2 seconds, in all, to hear the levels' last blocks, make them and for the thread to write them; those it can't are counted. A window
+never replaces a file: one of the same name is written as `<name>-1.acw` (a file system without
+hard links writes none, and says so once). Free space that can't be read
+counts as too little, and partial files a stopped write left are deleted with the old windows, hourly.
+
+Play them through the current build: per window, the turns flagged live and the turns flagged now,
+and apart from them the flag events the windows hold, by check (those aren't played again). The run
+fails when no window was read, one was refused, or one plays differently now;
+`ANTICHEAT_WINDOWS_STRICT=0` only reports them, to compare a build that changed the replay.
+
+```sh
+ANTICHEAT_WINDOWS=/path/to/anticheat-windows cargo test -p horizon-client-lib --no-default-features --lib \
+  lan::prediction::tests::windows -- --nocapture
+```
+
+The game's excuse rules run again on what each window read around the player every turn (entities,
+players, moving pistons and unsent block changes a few blocks farther than the rules look, the chunks
+the client has, riptide, glide, fireworks, the loading screen), so a change to them shows on real play;
+`ANTICHEAT_WINDOWS_VERDICT=recorded` takes the verdict they gave live instead. A turn whose lists were
+cut (more near the player than a window keeps) keeps the verdict given live.
+`ANTICHEAT_WINDOWS_CLEAN=name,name` (`*`: everyone) fails the run when a window of those players flags
+now; `ANTICHEAT_WINDOWS_LIES=1` also tells lies on each window's ticks (speed, rise, boost, fly, a lighter
+fall) and says how many the replay catches. A build reads only its own window format.
+
 ## Writing a check
 
 - The rules are in `crates/horizon-anticheat` (no game state: unit-test them there); the hub runs them

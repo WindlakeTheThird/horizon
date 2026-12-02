@@ -13,6 +13,7 @@
 //! the last server tick it had handled: every change of that server tick or an earlier one was in effect
 //! during the client tick, none of a later one.
 
+use super::window::{OPS_KEPT, Op};
 use crate::effects::StatusFlags;
 use horizon_world::attributes::live::{Identities, LiveAttributes};
 use std::collections::VecDeque;
@@ -137,43 +138,74 @@ pub struct ClientTick {
 #[derive(Clone, Debug, Default)]
 pub struct Record {
     /// The tick being heard.
-    current: ClientTick,
+    pub(super) current: ClientTick,
     /// The ended ones, oldest first, at most [`KEPT`].
-    ticks: VecDeque<ClientTick>,
+    pub(super) ticks: VecDeque<ClientTick>,
     /// The last server tick the client answered for.
-    seen: Option<u64>,
+    pub(super) seen: Option<u64>,
     /// The last server tick whose ping was sent to the client.
-    pinged: Option<u64>,
+    pub(super) pinged: Option<u64>,
     /// Pings sent after the last one the client answered.
-    unanswered: u64,
+    pub(super) unanswered: u64,
     /// Client ticks ended since the record began.
-    ended: u64,
+    pub(super) ended: u64,
     /// The ticks ended before the client's last ServerboundUseItemPacket.
-    used: Option<u64>,
+    pub(super) used: Option<u64>,
     /// Where an accepted teleport put the player, until the replay starts again from there.
-    restart: Option<Restart>,
+    pub(super) restart: Option<Restart>,
     /// What the server changed, with the server tick that sent it, oldest first.
-    changes: VecDeque<(u64, Change)>,
+    pub(super) changes: VecDeque<(u64, Change)>,
     /// Changes heard since the record began.
-    changed: u64,
+    pub(super) changed: u64,
     /// Changes heard before the last teleport sent ([`Change::Teleport`]), until one is accepted.
-    teleport: Option<u64>,
+    pub(super) teleport: Option<u64>,
     /// What the changes carried, each with the changes heard before its own and the server tick
     /// that sent it, oldest first, until every kept tick has seen it.
-    worn: VecDeque<(u64, u64, Worn)>,
+    pub(super) worn: VecDeque<(u64, u64, Worn)>,
     /// What the client had on before those: its attributes, and its effects.
-    had: [Option<Worn>; 2],
+    pub(super) had: [Option<Worn>; 2],
     /// The blocks the server changed near the player (None: an entity it stopped showing the player
     /// from near it, which counts wherever the player has gone since), with the server tick that sent
     /// each, until every kept tick has seen them.
-    near: VecDeque<(u64, Option<[i32; 3]>)>,
+    pub(super) near: VecDeque<(u64, Option<[i32; 3]>)>,
     /// The server tick of the last of them dropped early ([`NEAR_KEPT`] came after it).
-    near_dropped: Option<u64>,
+    pub(super) near_dropped: Option<u64>,
+    /// The calls that changed it since the anticheat's recorder last took them, while it
+    /// takes them.
+    pub(super) log: Option<Vec<Op>>,
 }
 
 impl Record {
+    /// Logs a call that changed the record, while the recorder takes them.
+    fn note(&mut self, op: impl FnOnce() -> Op) {
+        if let Some(log) = &mut self.log {
+            if log.len() < OPS_KEPT {
+                log.push(op());
+            } else if !matches!(log.last(), Some(Op::Lost)) {
+                log.push(Op::Lost);
+            }
+        }
+    }
+
+    /// The calls logged since the last take (None: none were), logging on from now.
+    pub fn take_log(&mut self) -> Option<Vec<Op>> {
+        self.log.replace(Vec::new())
+    }
+
+    /// [`Record::take_log`], logging on into `spare` (emptied) rather than a new list.
+    pub fn take_log_into(&mut self, mut spare: Vec<Op>) -> Option<Vec<Op>> {
+        spare.clear();
+        self.log.replace(spare)
+    }
+
+    /// No more calls logged.
+    pub fn stop_log(&mut self) {
+        self.log = None;
+    }
+
     /// The tick's move: its position if it has one, the rotation if it has one, and its flags.
     pub fn moved(&mut self, position: Option<[f64; 3]>, rotation: Option<(f32, f32)>, flags: u8) {
+        self.note(|| Op::Moved(position, rotation, flags));
         if position.is_some() {
             self.current.position = position;
         }
@@ -187,6 +219,7 @@ impl Record {
     /// ping that was never sent, or one older than an answer already heard: a vanilla client answers
     /// every ping, once, in order.
     pub fn pong(&mut self, server_tick: u64, sent_up_to: u64) -> bool {
+        self.note(|| Op::Pong(server_tick, sent_up_to));
         if server_tick > sent_up_to || self.seen.is_some_and(|seen| server_tick <= seen) {
             return false;
         }
@@ -199,6 +232,7 @@ impl Record {
 
     /// The ping at the end of server tick `server_tick` went out to the client.
     pub fn pinged(&mut self, server_tick: u64) {
+        self.note(|| Op::Pinged(server_tick));
         self.pinged = Some(server_tick);
         self.unanswered += 1;
     }
@@ -211,6 +245,7 @@ impl Record {
     /// ServerboundClientTickEndPacket: the tick ends with these keys held and this sprinting. The
     /// next tick starts with the same keys and rotation, until the client says otherwise.
     pub fn tick_end(&mut self, input: u8, sprinting: bool) -> &ClientTick {
+        self.note(|| Op::TickEnd(input, sprinting));
         self.current.input = input;
         self.current.sprinting = sprinting;
         // Pings left unanswered for longer than a slow connection takes count as handled.
@@ -261,6 +296,7 @@ impl Record {
     /// ServerboundUseItemPacket: a use of an item the server starts for it starts in the tick being
     /// heard, before its move.
     pub fn used(&mut self) {
+        self.note(|| Op::Used);
         self.used = Some(self.ended);
     }
 
@@ -283,6 +319,7 @@ impl Record {
     /// `change`, sent during server tick `server_tick` (before that tick's ping). A
     /// [`Change::Teleport`] is kept as its place among the others, not as one of them.
     pub fn changed(&mut self, server_tick: u64, change: Change) {
+        self.note(|| Op::Changed(server_tick, change));
         if change == Change::Teleport {
             self.teleport = Some(self.changed);
             return;
@@ -296,6 +333,7 @@ impl Record {
 
     /// What the change last heard carried.
     pub fn wore(&mut self, worn: Worn) {
+        self.note(|| Op::Wore(worn.clone()));
         let (Some(change), Some(&(sent, _))) = (self.changed.checked_sub(1), self.changes.back())
         else {
             return;
@@ -323,6 +361,7 @@ impl Record {
     /// What the client has on with no change on its way to it, where that isn't known yet: the
     /// server's own.
     pub fn start(&mut self, worn: Worn) {
+        self.note(|| Op::Start(worn.clone()));
         let kind = worn.kind();
         self.had[kind].get_or_insert(worn);
     }
@@ -358,6 +397,7 @@ impl Record {
     /// The client makes its player anew (a respawn after a death): it has nothing on of what the
     /// changes so far carried.
     pub fn made_anew(&mut self) {
+        self.note(|| Op::MadeAnew);
         self.worn.clear();
         self.had = [None, None];
     }
@@ -395,12 +435,14 @@ impl Record {
     /// During server tick `server_tick` (before that tick's ping) the server sent the client the block
     /// at `pos`.
     pub fn changed_near(&mut self, server_tick: u64, pos: [i32; 3]) {
+        self.note(|| Op::ChangedNear(server_tick, pos));
         self.note_near(server_tick, Some(pos));
     }
 
     /// During server tick `server_tick` the server stopped showing the client an entity near it (a
     /// firework it flew with, a mob that pushed it): the client may still have it, wherever it goes.
     pub fn entity_gone(&mut self, server_tick: u64) {
+        self.note(|| Op::EntityGone(server_tick));
         if self.near.back() != Some(&(server_tick, None)) {
             self.note_near(server_tick, None);
         }
@@ -429,6 +471,7 @@ impl Record {
     /// there, standing still unless the teleport `kept_motion` (an End gateway's). The ticks it ended
     /// before stay, for a replay that hasn't played them yet; the one under way starts again.
     pub fn teleported(&mut self, at: [f64; 3], kept_motion: bool) {
+        self.note(|| Op::Teleported(at, kept_motion));
         self.restart_tick();
         // What the server sent after the teleport, before it heard this accept, reaches the client
         // after the teleport: a knockback among it moves the client from where the teleport put it,
@@ -449,6 +492,7 @@ impl Record {
 
     /// The ticks before now say nothing about the ones after.
     pub fn clear(&mut self) {
+        self.note(|| Op::Clear);
         self.ticks.clear();
         self.restart_tick();
     }

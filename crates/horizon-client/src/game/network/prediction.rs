@@ -1,13 +1,75 @@
 //! The movement prediction's replay on the server (`lan::prediction`): each guest's client ticks
 //! played again with the client's own movement code, in the guest's level.
 use super::Game;
-use horizon_client::lan::entity::EntityState;
-use horizon_client::lan::guest::Guest;
-use horizon_client::lan::prediction::{Replay, near, slack};
+use horizon_client::lan::prediction::excuse::{self, Live};
+use horizon_client::lan::prediction::turn::Turn;
+use horizon_client::lan::recorder::{Level, Recorder, STOP_WAIT, play_turn};
 use horizon_client::motion::{MotionWorld, PlayerMotion};
-use horizon_client::world::World;
 
 impl Game<'_> {
+    /// The end of the server's tick in this level, for the anticheat's recorder: the blocks every
+    /// level wrote since its last turn, and a window due made and handed to its writer.
+    pub(super) fn lan_recorder_tick(&mut self) {
+        self.lan_recorder_windows(false);
+    }
+
+    /// The server stops: the windows still open in every level are made as if their players had
+    /// left; that and the recorder's writer writing them take [`STOP_WAIT`] at most.
+    pub(crate) fn lan_recorder_stop(&mut self) {
+        self.lan_recorder_windows(true);
+    }
+
+    fn lan_recorder_windows(&mut self, stopping: bool) {
+        // The stop's time runs from here: hearing the levels' blocks is part of it.
+        let began = std::time::Instant::now();
+        let Some(host) = self.lan.as_mut() else {
+            return;
+        };
+        let Some(recorder) = host
+            .hub
+            .anticheat
+            .as_deref_mut()
+            .and_then(|ac| ac.recorder.as_deref_mut())
+        else {
+            return;
+        };
+        // A window is made in the level it was recorded in, which needn't be the one in place:
+        // its player left it, or the server stops.
+        let dim = self.dim.id();
+        let deadline = stopping.then(|| began + STOP_WAIT);
+        recorder.heard_blocks_until(dim, &mut self.world, deadline);
+        for (other, level) in &mut self.levels.parked {
+            recorder.heard_blocks_until(other.id(), &mut level.world, deadline);
+        }
+        let levels: Vec<Level> = std::iter::once(Level {
+            dim,
+            world: &self.world,
+        })
+        .chain(self.levels.parked.iter().map(|(other, level)| Level {
+            dim: other.id(),
+            world: &level.world,
+        }))
+        .collect();
+        let guests = &host.hub.guests;
+        let registry = &self.pack.assets.registry;
+        let name = |state| {
+            let s = registry.state(horizon_world::registry::BlockStateId(state))?;
+            let mut properties: Vec<(String, String)> = s
+                .properties
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            properties.sort();
+            Some((s.name.clone(), properties))
+        };
+        if stopping {
+            recorder.stop(host.hub.ticks, &levels, name, began, STOP_WAIT);
+        } else {
+            let live = |conn| guests.iter().any(|g| g.conn == conn);
+            recorder.tick_end(host.hub.ticks, &levels, live, name);
+        }
+    }
+
     /// Guest `conn`'s client ticks since the server's last tick, played again, before the server
     /// moves the guest's own body.
     pub(super) fn guest_replay(&mut self, conn: u32) {
@@ -53,7 +115,18 @@ impl Game<'_> {
                 self.res.items().get(&stack.item)
             })
             .map(|item| (item.use_speed, !item.can_sprint));
-        let Some(over) = host
+        let tick = host.hub.ticks;
+        let dim = self.dim.id();
+        // The anticheat's recorder keeps the turn; it is back before anything can flag.
+        let mut recorder = host
+            .hub
+            .anticheat
+            .as_deref_mut()
+            .and_then(|ac| ac.recorder.take());
+        if let Some(recorder) = recorder.as_deref_mut() {
+            recorder.heard_blocks(dim, &mut self.world);
+        }
+        let over = host
             .hub
             .update_guest(conn, |g| {
                 // What moves the player isn't its own movement (a vehicle, a bed), or the server holds it:
@@ -80,11 +153,7 @@ impl Game<'_> {
                     motion.item_use_speed = item_use.map(|(speed, _)| speed);
                     motion.item_use_slows_sprint = item_use.is_some_and(|(_, slows)| slows);
                 }
-                let (Some(record), Some(server)) = (g.record.as_deref_mut(), g.motion.as_deref())
-                else {
-                    return None;
-                };
-                let mut run = |body: &mut PlayerMotion, keys, sprinting| {
+                let run = |body: &mut PlayerMotion, keys, sprinting| {
                     // Game.sync_player_body's part that depends on the blocks.
                     body.nudge = super::closest_space_nudge(body, &self.world, self.res.facts());
                     MotionWorld {
@@ -102,60 +171,57 @@ impl Game<'_> {
                     }
                     .replayed_tick(keys, sprinting)
                 };
-                if let Some(restart) = record.take_restart() {
-                    // What the client keeps through a teleport (its jump delay, a glide...) is the last
-                    // replay's, once it has played the ticks before it. The client's motion through the
-                    // teleport is its own (an End gateway's), and a replay that was excused when the teleport
-                    // came may be off in what it can't see: either way the replay finds the client again.
-                    let mut excused = restart.kept_motion;
-                    let mut replay = g
-                        .replay
-                        .take()
-                        .and_then(|mut replay| {
-                            let finished = replay.finish(record, server, &restart, &mut run);
-                            excused |= replay.excused();
-                            finished.then_some(replay)
-                        })
-                        .unwrap_or_else(|| Box::new(Replay::new(server, &restart).dressed(record)));
-                    replay.restart(&restart);
-                    if excused {
-                        replay.excuse();
-                    }
-                    g.replay = Some(replay);
-                }
-                if held {
-                    g.replay = None;
-                    return None;
-                }
-                let replay = g.replay.as_deref_mut()?;
-                // Rebase missing or unplayable history, excused until the moves agree.
-                let Some(over) =
-                    replay.catch_up_with(record, server, tolerance, blatant_speed, &mut run)
-                else {
-                    g.replay = Some(Box::new(Replay::rebased(server, g.position, record)));
-                    return None;
+                let turn = Turn {
+                    held,
+                    waiting,
+                    position: g.position,
+                    tolerance,
+                    blatant_speed,
                 };
-                if (over.ticks == 0 && over.gross == 0) || waiting {
-                    return None;
-                }
-                Some(over)
+                play_turn(g, recorder.as_deref_mut(), dim, turn, tick, run)
             })
-            .flatten()
-        else {
+            .flatten();
+        if let Some(ac) = host.hub.anticheat.as_deref_mut() {
+            ac.recorder = recorder;
+        }
+        let recording = host
+            .hub
+            .anticheat
+            .as_deref()
+            .and_then(|ac| ac.recorder.as_deref())
+            .is_some_and(Recorder::recording);
+        if over.is_none() && !recording {
+            return;
+        }
+        // Through the guest list alone: the excuse borrows from it while the recorder takes it.
+        let guests = &host.hub.guests;
+        let Some(g) = guests.connection_index(conn).and_then(|i| guests.get(i)) else {
             return;
         };
-        let g = host.hub.guest(conn).expect("found above");
-        // A client that hasn't said it loaded the level is still on its loading screen, where it
-        // doesn't move (the server stopped waiting for it after 60 ticks): the replay falls or drifts
-        // where it stands. Its first move counts as any other.
-        let loading = g.loading && !over.moved;
-        let firework = self.rockets.iter().any(|r| r.attached && r.guest == Some(conn));
-        let gliding = g.fall_flying
-            || (over.gross == 0
-                && over
-                    .at_worst
-                    .is_some_and(|p| p.state & horizon_client::lan::prediction::Played::GLIDING != 0));
-        if loading || firework || gliding || excused(g, &self.world, host.states.as_slice(), &host.hub.guests) {
+        let firework = self
+            .rockets
+            .iter()
+            .any(|r| r.attached && r.guest == Some(conn));
+        let live = Live {
+            g,
+            world: &self.world,
+            entities: host.states.as_slice(),
+            guests: &host.hub.guests,
+        };
+        let (excused, seen) = excuse::judge(over.as_ref(), &live, firework, recording);
+        if let Some(seen) = seen
+            && let Some(recorder) = host
+                .hub
+                .anticheat
+                .as_deref_mut()
+                .and_then(|ac| ac.recorder.as_deref_mut())
+        {
+            recorder.excuse(conn, tick, &seen);
+        }
+        let Some(over) = over else {
+            return;
+        };
+        if excused {
             let _ = host.hub.update_guest(conn, |g| {
                 if let Some(replay) = g.replay.as_deref_mut() {
                     replay.excuse();
@@ -163,8 +229,8 @@ impl Game<'_> {
             });
             return;
         }
+        let g = host.hub.guest(conn).expect("found above");
         let agreed = g.replay.as_deref().expect("played above").agreed();
-        let dim = self.dim.id();
         let events = host.hub.anticheat_prediction(conn, &over, agreed, dim);
         for event in events {
             self.lan_log_event(event);
@@ -172,97 +238,11 @@ impl Game<'_> {
     }
 }
 
-/// Whether guest `g`'s last moves may be off for a reason the replay can't play yet: an entity near
-/// it (a push, a boat or shulker to stand on, a firework it flies with); a block change near it the
-/// server hasn't sent yet (one sent but unseen, or an entity gone that the client may still have, the
-/// replay excuses itself); a moving piston; a chunk around it the client doesn't have; a riptide
-/// launch (the trident's push is the client's own).
-fn excused(g: &Guest, world: &World, entities: &[EntityState], guests: &[Guest]) -> bool {
-    let at = g.position;
-    let slack = slack(std::array::from_fn(|i| at[i] - g.previous_position[i]));
-    let unsent = world
-        .block_log
-        .iter()
-        .flatten()
-        .chain(&world.block_log_held)
-        .any(|&(x, y, z)| near(at, [x, y, z], slack));
-    let pistons = world
-        .moving_pistons
-        .iter()
-        .any(|&(p, _)| near(at, p, slack));
-    // A client doesn't move in a chunk it doesn't have.
-    let (cx, cz) = ((at[0].floor() as i32) >> 4, (at[2].floor() as i32) >> 4);
-    let unloaded =
-        (-1..=1).any(|dx| (-1..=1).any(|dz| !g.sent_chunks.contains(&(cx + dx, cz + dz))));
-    let riptide = g
-        .motion
-        .as_deref()
-        .is_some_and(|m: &PlayerMotion| m.auto_spin_attack_ticks > 0);
-    let entity = entity_near(entities, g.entity_id, at, slack);
-    let player = player_near(g, guests, at, slack);
-    unsent || pistons || unloaded || riptide || entity || player
-}
-
-/// Whether another player in guest `g`'s level is close to `at`. A spectator moves no one: it pushes
-/// no one (Player.tick sets its noPhysics, and Entity.push stops at a pusher that has it), no one
-/// stands on a player, and the server doesn't even show it to a client that isn't a spectator
-/// (ServerPlayer.broadcastToPlayer). A client that still had the player when it turned spectator
-/// lost an entity near it, which the replay excuses on its own (`Record::entity_gone`).
-fn player_near(g: &Guest, guests: &[Guest], at: [f64; 3], slack: f64) -> bool {
-    guests.iter().any(|o| {
-        o.conn != g.conn
-            && o.placed
-            && !o.spectator()
-            && o.dimension == g.dimension
-            && close(at, slack, o.position)
-    })
-}
-
-/// Whether `p` is in the box around `at` that a player's moves are excused for.
-fn close(at: [f64; 3], slack: f64, p: [f64; 3]) -> bool {
-    let r = 3.0 + slack;
-    (p[0] - at[0]).abs() <= r
-        && (p[2] - at[2]).abs() <= r
-        && (-3.0 - slack..=4.0 + slack).contains(&(p[1] - at[1]))
-}
-
-/// Whether an entity in `entities` other than the guest's own (`own`) is close to `at`. The
-/// distance test runs first: most entities are far, and the kind is a string compare. Items and
-/// experience orbs neither push nor hold anyone up, and neither do the entities that keep `Entity`'s
-/// `isPushable` and `canBeCollidedWith` (both false) and move no one on the client: paintings, item
-/// frames, markers, displays, interactions and leash knots. The list holds the player itself.
-fn entity_near(entities: &[EntityState], own: i32, at: [f64; 3], slack: f64) -> bool {
-    entities.iter().any(|e| {
-        let near_box = if e.kind == "minecraft:happy_ghast" {
-            let r = 3.0 + slack;
-            (e.position[0] - at[0]).abs() <= r
-                && (e.position[2] - at[2]).abs() <= r
-                && (-4.5 - slack..=4.0 + slack).contains(&(e.position[1] - at[1]))
-        } else {
-            close(at, slack, e.position)
-        };
-        near_box
-            && e.id != own
-            && !matches!(
-                e.kind.as_str(),
-                "minecraft:item"
-                    | "minecraft:experience_orb"
-                    | "minecraft:painting"
-                    | "minecraft:item_frame"
-                    | "minecraft:glow_item_frame"
-                    | "minecraft:marker"
-                    | "minecraft:block_display"
-                    | "minecraft:item_display"
-                    | "minecraft:text_display"
-                    | "minecraft:interaction"
-                    | "minecraft:leash_knot"
-            )
-    })
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use horizon_client::lan::entity::EntityState;
+    use horizon_client::lan::guest::Guest;
+    use horizon_client::lan::prediction::excuse::{entity_near, player_near};
 
     /// The scan `excused` ran over the entities before `entity_near`, verbatim.
     fn old_entity(entities: &[EntityState], own: i32, at: [f64; 3], slack: f64) -> bool {

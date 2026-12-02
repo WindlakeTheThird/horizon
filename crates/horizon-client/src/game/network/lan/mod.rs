@@ -3034,6 +3034,7 @@ impl Game<'_> {
         if let Some(host) = self.lan.as_mut() {
             host.hub.anticheat_ping();
         }
+        self.lan_recorder_tick();
         drop(holding);
         self.flush_attachment_sync();
         self.flush_far_terrain();
