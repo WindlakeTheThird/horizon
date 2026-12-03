@@ -563,7 +563,12 @@ impl Game<'_> {
                 host.hub.ack(conn, p.sequence);
                 let hit = Hit::from_use_item_on(&p);
                 let hand = if p.hand == 1 { Hand::Off } else { Hand::Main };
+                // An item put in a decorated pot: the ledger sees the hand and the pot.
+                let observation = self.provenance_pot_before(conn, hit.pos);
                 let _ = self.guest_use_item_on(conn, gi, hit, hand);
+                if let Some(observation) = observation {
+                    self.provenance_player_after(observation, Cause::Place, None);
+                }
             }
             S::UseItem(p) => {
                 let Some(host) = self.lan.as_mut() else {

@@ -2045,6 +2045,38 @@ fn a_crash_after_a_drop_does_not_hide_a_later_copy() {
     );
 }
 
+/// A player can make 400 clicks in one tick, more batches than the writer's queue holds: the
+/// tick's batches reach it as one piece of work, and a crash after the save replays them all.
+#[test]
+fn a_tick_of_clicks_reaches_the_writer_at_once() {
+    let scratch = Scratch::new();
+    let config = || Config {
+        enabled: true,
+        log: String::new(),
+        ..Config::default()
+    };
+    let ledger = crate::ledger::Ledger::open(config(), &scratch.world()).unwrap();
+    let id = ledger.reserve(1).start;
+    let mut held = [totem(id, slot(1, 0))];
+    view(&ledger, 1, Pass::Load, 1, &held);
+    for click in 1..=400 {
+        let next = [totem(id, slot(1, click % 36))];
+        let _ = ledger.transaction(&transaction(2, &held, &next));
+        held = next;
+    }
+    assert_eq!(ledger.unsent_batches(), 400);
+    assert!(drain(&ledger).is_empty());
+    assert_eq!(ledger.unsent_batches(), 0);
+    ledger.flush(Flush::Save);
+    let crashed = Scratch::new();
+    copy_store(&scratch.storage(), &crashed.storage());
+    drop(ledger);
+
+    let after = crate::ledger::Ledger::open(config(), &crashed.world()).unwrap();
+    let home = LocationKey::from_location(held[0].at);
+    assert_eq!(after.with_state(|state| Some(state.active[&id].home)), home);
+}
+
 /// After a crash, a stack whose home no save confirmed is marked missing until it turns up. If
 /// it ends first, the state as the disk gave it still reads.
 #[test]

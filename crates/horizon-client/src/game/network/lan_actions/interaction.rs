@@ -18,6 +18,7 @@ pub(in crate::game) struct PlayerObservation {
     blocks: Vec<(i32, i32, i32)>,
     mount: Option<(u32, u128)>,
     holder: Option<(u32, u128)>,
+    pot: Option<Location>,
     pub(in crate::game) closed: bool,
     pub(in crate::game) consumed_inputs: bool,
     pub(in crate::game) mint: MintSource,
@@ -219,6 +220,7 @@ impl Game<'_> {
             blocks: Vec::new(),
             mount: None,
             holder: None,
+            pot: None,
             closed: false,
             consumed_inputs: false,
             mint: MintSource::Unattributed,
@@ -346,6 +348,36 @@ impl Game<'_> {
         Some(observation)
     }
 
+    /// Guest `conn`'s stacks and the item of the decorated pot at `pos`, before a use of the
+    /// guest's hand on it puts one in. None for any other block, or a pot whose loot is still to
+    /// roll: the census leaves that one out too. A pot no one used yet has no data, and is empty.
+    pub(in crate::game) fn provenance_pot_before(
+        &mut self,
+        conn: u32,
+        pos: [i32; 3],
+    ) -> Option<PlayerObservation> {
+        if !self.provenance_on() {
+            return None;
+        }
+        let state = self.world.block(pos[0], pos[1], pos[2]);
+        if &*self.res.facts().get(state).name != "minecraft:decorated_pot"
+            || crate::game::spill::saved_entity(&self.world, pos)
+                .is_some_and(|tag| tag.get("LootTable").is_some())
+        {
+            return None;
+        }
+        let mut observation = self.provenance_player_before(conn, None)?;
+        let dim = horizon_client::lan::provenance::dimension_id(self.dim.id());
+        let at = Location::Block { dim, pos, slot: 0 };
+        let max = |stack: &ItemStack| stack.max_stack_size(world_items!(self));
+        let host = self.lan.as_mut()?.hub.provenance_host_mut()?;
+        let mut view = host.snapshot(&max);
+        crate::game::saving::provenance_pot(&mut view, &mut self.world, world_items!(self), at);
+        observation.before.extend(view.finish());
+        observation.pot = Some(at);
+        Some(observation)
+    }
+
     pub(in crate::game) fn provenance_mount_before(
         &mut self,
         observation: &mut PlayerObservation,
@@ -468,6 +500,10 @@ impl Game<'_> {
                             &mut self.armor_stands,
                             &mut self.item_frames,
                         );
+                    }
+                    if let Some(at) = before.pot {
+                        let items = world_items!(self);
+                        crate::game::saving::provenance_pot(view, &mut self.world, items, at);
                     }
                     for item in self.dropped.iter_mut() {
                         if let Some(&uuid) = locations.get(&item.id) {
@@ -2228,6 +2264,29 @@ mod display_provenance_tests {
             assert_eq!(hand(game), Some((1, disc)));
             let kept = inside(game, JUKEBOX);
             assert!(matches!(kept[..], [(1, one)] if one != disc), "{kept:x?}");
+        });
+    }
+
+    /// One of three goes in a pot: the ledger hears of it from the use, and the item in the pot
+    /// has an ID of its own at once, which the chunk's census keeps.
+    #[test]
+    #[ignore = "daily"]
+    fn provenance_one_item_goes_in_a_pot_with_an_id_of_its_own() {
+        with_displays(|game, sink| {
+            let id = take(game, Some(ItemStack::new("minecraft:diamond", 3)));
+            assert_ne!(id, 0);
+            use_on(game, POT, TOP);
+            assert_eq!(hand(game), Some((2, id)));
+            let in_pot = |game: &Game<'_>| {
+                let tag = crate::game::spill::saved_entity(&game.world, POT).unwrap();
+                let item = game.pot_item_for_transfer(&tag).unwrap();
+                (item.count, item.stack_id.raw())
+            };
+            let (count, one) = in_pot(game);
+            assert_eq!(count, 1);
+            assert!(one != 0 && one != id, "{one:x}");
+            census(game, sink);
+            assert_eq!(in_pot(game), (1, one));
         });
     }
 

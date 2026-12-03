@@ -49,6 +49,33 @@ use horizon_core::{
 };
 type ChunkProvenance = Vec<(Place, Vec<Held>)>;
 
+/// The item of the decorated pot at `pos` as slot 0 of the block, in `view`. An ID the view
+/// gives a stack without one goes into the pot's saved data.
+pub(in crate::game) fn provenance_pot(
+    view: &mut horizon_client::lan::provenance::View<'_>,
+    world: &mut horizon_client::world::World,
+    items: &horizon_client::items::Items,
+    at: Location,
+) {
+    let Location::Block { pos, .. } = at else {
+        return;
+    };
+    let Some(mut tag) = super::spill::saved_entity(world, pos) else {
+        return;
+    };
+    let mut item = maybe_disk_codec(true, || super::machines::pot_item(&tag, items));
+    let before = item.as_ref().map(|item| item.stack_id);
+    view.slot(at, &mut item);
+    if let Some(item) = &item
+        && before.is_some_and(|id| !id.same_id(item.stack_id))
+        && let Tag::Compound(map) = &mut tag
+    {
+        let saved = maybe_disk_codec(true, || save::item_to_nbt(item));
+        map.insert("item".into(), saved);
+        super::spill::put_saved_entity(world, pos, tag);
+    }
+}
+
 pub(in crate::game) fn placed_shulker(
     dim: u32,
     pos: [i32; 3],
@@ -135,7 +162,7 @@ impl Game<'_> {
                 .filter(|tag| tag.get("id") == Some(&pot) && tag.get("LootTable").is_none())
                 .cloned()
                 .collect();
-            for mut tag in pots {
+            for tag in pots {
                 let at = |key| match tag.get(key) {
                     Some(&Tag::Int(v)) => Some(v),
                     _ => None,
@@ -148,24 +175,12 @@ impl Game<'_> {
                 if &*self.res.facts().get(state).name != "minecraft:decorated_pot" {
                     continue;
                 }
-                let items = world_items!(self);
-                let mut item = maybe_disk_codec(true, || super::machines::pot_item(&tag, items));
-                let before = item.as_ref().map(|item| item.stack_id);
                 let at = Location::Block {
                     dim,
                     pos: [x, y, z],
                     slot: 0,
                 };
-                view.slot(at, &mut item);
-                // The ID the census gave a stack without one goes into the pot's saved data.
-                if let Some(item) = &item
-                    && before.is_some_and(|id| !id.same_id(item.stack_id))
-                    && let Tag::Compound(map) = &mut tag
-                {
-                    let saved = maybe_disk_codec(true, || save::item_to_nbt(item));
-                    map.insert("item".into(), saved);
-                    super::spill::put_saved_entity(&mut self.world, [x, y, z], tag);
-                }
+                provenance_pot(&mut view, &mut self.world, world_items!(self), at);
             }
             if view.changed_ids() {
                 self.world.modified.insert((cx, cz));

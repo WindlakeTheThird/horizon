@@ -408,6 +408,8 @@ struct Inner {
     /// After a crash: the IDs it left in doubt, until the ledger next places them: a sighting
     /// elsewhere that only the log or a first load showed, or a finding tagged post_crash.
     unsure: HashSet<u64>,
+    /// The batches made since the writer last got any: see `Inner::ship`.
+    unsent: Vec<wal::Queued>,
     /// The places this process has a census of and has not unloaded. A load census of one
     /// of them shows live state, not what storage holds.
     live: HashSet<PlaceKey>,
@@ -435,6 +437,11 @@ struct Inner {
 impl Ledger {
     pub(crate) fn with_state<R>(&self, read: impl FnOnce(&State) -> R) -> R {
         read(&self.inner.lock().unwrap().state)
+    }
+
+    /// How many batches wait for the writer.
+    pub(crate) fn unsent_batches(&self) -> usize {
+        self.inner.lock().unwrap().unsent.len()
     }
 
     /// How many places' first load after a crash is still to come.
@@ -520,6 +527,7 @@ impl Ledger {
                 to_restore: HashSet::new(),
                 restoring: false,
                 unsure: HashSet::new(),
+                unsent: Vec::new(),
                 alert_log,
                 alerts: Vec::new(),
                 alert_count: 0,
@@ -1199,6 +1207,7 @@ impl Inner {
         if self.stopped {
             return;
         }
+        self.ship();
         self.writer.collect_checkpoint(&mut self.state);
         match self.writer.save(&mut self.state, shutdown) {
             Ok(()) => {
@@ -1212,11 +1221,23 @@ impl Inner {
         self.stopped = shutdown;
     }
 
-    fn append(&self, batch: Batch, records: Vec<RecordKind>) {
-        if !records.is_empty() {
+    fn append(&mut self, batch: Batch, records: Vec<RecordKind>) {
+        if records.is_empty() {
+            return;
+        }
+        if (self.unsent.last()).is_some_and(|last| last.batch.tick != batch.tick) {
+            self.ship();
+        }
+        self.unsent.push(wal::Queued::now(batch, records));
+    }
+
+    /// Sends the batches made so far to the writer as one piece of work, once a tick or before
+    /// anything else reaches it: a tick can make more batches than the writer's queue holds.
+    fn ship(&mut self) {
+        if !self.unsent.is_empty() {
             // The writer reports a queue failure once, then stops accepting
             // batches until a checkpoint captures the current state.
-            let _ = self.writer.append_batch(batch, records);
+            let _ = self.writer.append_batches(std::mem::take(&mut self.unsent));
         }
     }
 }
@@ -1514,6 +1535,7 @@ impl Sink for Ledger {
 
     fn alerts(&self, out: &mut Vec<Alert>) {
         let mut inner = self.inner.lock().unwrap();
+        inner.ship();
         inner.storage_alerts();
         let Inner { writer, state, .. } = &mut *inner;
         writer.collect_checkpoint(state);
@@ -1557,6 +1579,7 @@ impl Sink for Ledger {
 
     fn query(&self, ticket: u64, query: &Query) -> Report {
         let mut inner = self.inner.lock().unwrap();
+        inner.ship();
         match *query {
             Query::Status => {
                 inner.storage_alerts();
@@ -1703,6 +1726,7 @@ impl Sink for Ledger {
             _ => return self.query(ticket, query),
         };
         let mut inner = self.inner.lock().unwrap();
+        inner.ship();
         let exists = inner.state.held.contains(&id);
         let line = if !inner.quarantine {
             "Quarantine mode is disabled.".into()

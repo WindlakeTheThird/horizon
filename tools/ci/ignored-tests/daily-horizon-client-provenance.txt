@@ -31,6 +31,7 @@ horizon-client game::native_inventories::tests::provenance_a_stack_moved_out_of_
 horizon-client game::lan_stations::quarantine_tests::provenance_quarantine_full_inventory_keeps_closed_station_and_beacon_inputs lib daily resources
 horizon-client game::lan_actions::respawn::quarantine_tests::provenance_quarantine_death_keeps_held_stacks_with_the_player lib daily resources
 horizon-client game::machines::tests::provenance_dropper_and_dispenser_eject_one_item_without_the_stack_identity lib daily resources
+horizon-client game::lan_actions::interaction::display_provenance_tests::provenance_one_item_goes_in_a_pot_with_an_id_of_its_own lib daily resources
 horizon-client game::lan_actions::interaction::display_provenance_tests::provenance_one_item_goes_on_a_stand_or_in_a_frame_without_the_stack_identity lib daily resources
 horizon-client game::lan_actions::interaction::display_provenance_tests::provenance_quarantine_keeps_a_held_stack_on_an_armor_stand lib daily resources
 horizon-client game::lan_crafting::placement_provenance_tests::provenance_recipe_placement_splits_a_stack_without_copying_its_identity lib daily resources
