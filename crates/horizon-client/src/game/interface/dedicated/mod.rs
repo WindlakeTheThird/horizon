@@ -2872,10 +2872,10 @@ impl Game<'_> {
         self.native_players_leaving();
         log("INFO", "Saving players");
         // PlayerList.removeAll: each player's file, with the vehicle it
-        // alone rides, then its records.
-        if !crashed {
-            self.save_leaving_guests();
-        }
+        // alone rides, then its records. A crash's too: the world is saved
+        // next, so what a player takes along is in exactly one of the two. A
+        // player the crash interrupted is unplaced and keeps their last file.
+        self.save_leaving_guests();
         if let Some(h) = self.lan.as_mut() {
             let conns: Vec<u32> = h.hub.guests.iter().map(|g| g.conn).collect();
             for conn in conns {
@@ -2899,13 +2899,23 @@ impl Game<'_> {
 /// `tools/test_dedicated_crash_save.py`'s fixture: with `HORIZON_CRASH_FIXTURE` naming `point`
 /// (`guest`: during a placed guest's turn, `hub`: in the network tick, with the hub out of the
 /// game and a player in),
-/// the tick panics there, to see what crash teardown keeps.
+/// the tick panics there, once, as a crash does, to see what crash teardown keeps. `point*2`
+/// panics there again in the teardown: a double fault.
 /// `armed` is asked only when the variable names `point`, so the tick pays one
 /// load of a `OnceLock` without it.
 pub(super) fn crash_fixture(point: &str, armed: impl FnOnce() -> bool) {
-    static FIXTURE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    let fixture = FIXTURE.get_or_init(|| std::env::var("HORIZON_CRASH_FIXTURE").ok());
-    if fixture.as_deref() == Some(point) && armed() {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    static FIXTURE: std::sync::OnceLock<Option<(String, AtomicU32)>> = std::sync::OnceLock::new();
+    let fixture = FIXTURE.get_or_init(|| {
+        let value = std::env::var("HORIZON_CRASH_FIXTURE").ok()?;
+        let (name, times) = value.split_once('*').unwrap_or((&value, "1"));
+        Some((name.to_owned(), AtomicU32::new(times.parse().unwrap_or(1))))
+    });
+    if let Some((name, left)) = fixture
+        && name == point
+        && armed()
+        && left.try_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok()
+    {
         panic!("crash fixture at {point}");
     }
 }

@@ -2,5 +2,7 @@
 # saved files of players whose records a swap still displaces (#18117).
 horizon-client game::lan_actions::provenance_fuzz::teardown::a_crash_in_a_players_turn_neither_duplicates_nor_loses_what_they_deposited lib daily resources
 horizon-client game::lan_actions::provenance_fuzz::teardown::a_crash_in_a_players_turn_neither_duplicates_nor_loses_what_they_withdrew lib daily resources
+horizon-client game::lan_actions::provenance_fuzz::teardown::a_crash_in_the_turn_that_threw_a_stack_keeps_one_copy lib daily resources
+horizon-client game::lan_actions::provenance_fuzz::teardown::a_crash_keeps_what_a_full_inventory_throws_off_the_cursor lib daily resources
 horizon-client game::native_guest_turn_tests::crash_teardown_keeps_every_player_a_swap_still_displaces lib daily resources
 horizon-client game::native_guest_turn_tests::crash_teardown_saves_a_guest_whose_turn_panicked_with_the_world lib daily resources

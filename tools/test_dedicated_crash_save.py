@@ -17,6 +17,10 @@ checks, from the files the server leaves:
 - `hub`: the panic comes in the network tick, which has the hub out, with a player in. The log
   says no player is saved; the player's files are byte for byte what the previous run left, and
   the block is still there.
+- `guest*2`: a double fault. The panic comes again in the teardown, as the players leave; the
+  world is saved all the same (the block is still there) and the server exits.
+
+Each fixture panics once, as a crash does, unless it names a count.
 """
 import hashlib
 import os
@@ -53,7 +57,7 @@ def start(directory, fixture=None):
     if fixture:
         os.environ['HORIZON_CRASH_FIXTURE'] = fixture
     try:
-        server = Server([binary(), '--resources', lab.RESOURCES, '--dedicated', '--nogui'], directory, f'server-{fixture or "clean"}')
+        server = Server([binary(), '--resources', lab.RESOURCES, '--dedicated', '--nogui'], directory, f'server-{(fixture or "clean").replace("*", "-x")}')
     finally:
         os.environ.pop('HORIZON_CRASH_FIXTURE', None)
     server.wait_for(r'Done \(', timeout=600)
@@ -230,19 +234,26 @@ def main():
         problems.append('the clean run wrote no player file')
 
     kept = "The panic interrupted a player's turn: that player keeps the last saved file"
+    once = {}
     for fixture, y, trigger, expect in (
         ('guest', 0, {'y': 0}, None),
         ('hub', 1, {'y': 1}, 'The panic interrupted the network tick'),
+        ('guest*2', 2, {'y': 2}, None),
     ):
+        point, _, twice = fixture.partition('*')
         before = player_files(directory)
         log = crash(directory, fixture, port, out, trigger)
-        if f'The server thread panicked: crash fixture at {fixture}' not in log:
+        if f'The server thread panicked: crash fixture at {point}' not in log:
             problems.append(f'{fixture}: no panic in the log')
+        panics = log.count(f'crash fixture at {point}')
+        if twice and panics <= once.get(point, 0):
+            problems.append(f'{fixture}: no second panic in the teardown')
+        once.setdefault(point, panics)
         if expect and expect not in log:
             problems.append(f'{fixture}: the log does not say {expect!r}')
         if kept in log:
             problems.append(f'{fixture}: the log says {kept!r}')
-        if 'Saving worlds' not in log:
+        if not twice and 'Saving worlds' not in log:
             problems.append(f'{fixture}: the world was not saved')
         if expect and player_files(directory) != before:
             problems.append(f'{fixture}: a player file changed: {before} -> {player_files(directory)}')
@@ -251,8 +262,8 @@ def main():
         try:
             server.console('forceload add 0 0')
             time.sleep(3)
-            server.console(f'execute if block 0 {200 + y} 0 minecraft:gold_block run say FOUND-{fixture}')
-            server.wait_for(rf'\[Server\] FOUND-{fixture}', timeout=60)
+            server.console(f'execute if block 0 {200 + y} 0 minecraft:gold_block run say FOUND-{point}{twice}')
+            server.wait_for(rf'\[Server\] FOUND-{point}{twice}', timeout=60)
         except AssertionError:
             problems.append(f'{fixture}: the block placed before the panic is gone')
         finally:
