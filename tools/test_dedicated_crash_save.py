@@ -10,11 +10,13 @@ checks, from the files the server leaves:
 
 - Connected player: save-all writes five diamonds while the player stays joined;
   stop writes the newer inventory of twelve diamonds.
-- `guest`: the panic comes in the joined player's turn, with the hub in the game. The log says
-  that player keeps their last saved file; the player's files are byte for byte what the previous
-  clean stop wrote, and a block placed before the panic is still there on the next start.
+- `guest`: the panic comes in the joined player's turn, with the hub in the game. The turn has
+  written its state back, so the crash's save writes that player with the world (what their file
+  then holds is `provenance_fuzz/teardown.rs`'s to check); the log does not say the player keeps
+  their last saved file, and a block placed before the panic is still there on the next start.
 - `hub`: the panic comes in the network tick, which has the hub out, with a player in. The log
-  says no player is saved; same checks.
+  says no player is saved; the player's files are byte for byte what the previous run left, and
+  the block is still there.
 """
 import hashlib
 import os
@@ -227,19 +229,23 @@ def main():
     if not saved:
         problems.append('the clean run wrote no player file')
 
+    kept = "The panic interrupted a player's turn: that player keeps the last saved file"
     for fixture, y, trigger, expect in (
-        ('guest', 0, {'y': 0}, "The panic interrupted a player's turn: that player keeps the last saved file"),
+        ('guest', 0, {'y': 0}, None),
         ('hub', 1, {'y': 1}, 'The panic interrupted the network tick'),
     ):
+        before = player_files(directory)
         log = crash(directory, fixture, port, out, trigger)
         if f'The server thread panicked: crash fixture at {fixture}' not in log:
             problems.append(f'{fixture}: no panic in the log')
-        if expect not in log:
+        if expect and expect not in log:
             problems.append(f'{fixture}: the log does not say {expect!r}')
+        if kept in log:
+            problems.append(f'{fixture}: the log says {kept!r}')
         if 'Saving worlds' not in log:
             problems.append(f'{fixture}: the world was not saved')
-        if player_files(directory) != saved:
-            problems.append(f'{fixture}: a player file changed: {saved} -> {player_files(directory)}')
+        if expect and player_files(directory) != before:
+            problems.append(f'{fixture}: a player file changed: {before} -> {player_files(directory)}')
         # The next start finds the block placed before the panic.
         server = start(directory)
         try:

@@ -618,13 +618,21 @@ fn reopen_recovers_torn_tail_and_crc_damage_and_tags_alerts() {
         fs::write(&path, bytes).unwrap();
         let ledger = scratch.ledger();
         assert_eq!(fs::metadata(&path).unwrap().len(), good_len as u64);
-        view(&*ledger, 4, Pass::Load, 1, &[totem(id, slot(1, 0))]);
+        // The first load after the reopen: only the post-crash finding is the torn record's.
+        let stacks = [totem(id, slot(1, 0)), totem(id + 1, slot(1, 1))];
+        view(&*ledger, 4, Pass::Load, 1, &stacks);
+        let alerts = drain(&*ledger);
         assert!(
-            drain(&*ledger).is_empty(),
-            "the batch's first record was not applied"
+            alerts.iter().all(|alert| alert.id.raw() == id + 1),
+            "the batch's first record was not applied: {alerts:?}"
         );
-        view(&*ledger, 4, Pass::Load, 1, &[totem(id + 1, slot(1, 1))]);
-        assert!(assert_alert(&*ledger, id + 1, AlertKind::Resurrection).post_crash);
+        let alert = alerts.iter().find(|alert| alert.id.raw() == id + 1);
+        assert!(
+            alert.is_some_and(|alert| {
+                matches!(alert.kind, AlertKind::Resurrection) && alert.post_crash
+            }),
+            "{alerts:?}"
+        );
         assert!(standing(&*ledger).is_empty());
     }
 }
@@ -1959,4 +1967,457 @@ fn a_sighted_stack_that_moves_on_is_one_stack() {
     view(&*ledger, 19, Pass::Save, 9, &second);
     view(&*ledger, 20, Pass::Save, 10, &third);
     assert_alert(&*ledger, id, AlertKind::LocationCollision);
+}
+
+/// A death drops a stack, so its home is the item entity, and the server crashes before that
+/// entity's chunk is saved. The world comes back from its last save with the stack in its
+/// player's inventory: the reload takes the ID in, and a later copy of it collides.
+#[test]
+fn a_crash_after_a_drop_does_not_hide_a_later_copy() {
+    use horizon_core::provenance::Query;
+    let scratch = Scratch::new();
+    let ledger = scratch.configured(QUARANTINE);
+    let id = ledger.reserve(1).start;
+    let carried = [totem(id, slot(1, 0))];
+    view(&*ledger, 1, Pass::Load, 1, &carried);
+    // Player 1 dies: the totem lies on the ground, an entity no census has seen yet.
+    let ground = [at(&carried[0], Location::Entity { uuid: 99, slot: 0 })];
+    let mut died = transaction(2, &carried, &ground);
+    died.cause = Cause::Drop;
+    assert_eq!(ledger.transaction(&died), Verdict::Allow);
+    ledger.flush(Flush::Save);
+    // The server crashes before the item's chunk is saved: the ledger keeps the drop, and the
+    // world comes back from its last save, where player 1 still holds the totem.
+    let crashed = Scratch::new();
+    copy_store(&scratch.storage(), &crashed.storage());
+    drop(ledger);
+    let after = crashed.configured(QUARANTINE);
+    let back = carried.clone();
+    let chunk = Place::EntityChunk {
+        dim: 0,
+        cx: 0,
+        cz: 0,
+    };
+    view(&*after, 3, Pass::Load, 1, &back);
+    after.census(&Census {
+        tick: 3,
+        pass: Pass::Load,
+        place: chunk,
+        held: &[],
+    });
+    view(&*after, 4, Pass::Save, 1, &back);
+    after.flush(Flush::Save);
+    let reload = drain(&*after);
+    assert!(
+        !reload.is_empty() && reload.iter().all(|alert| alert.post_crash),
+        "{reload:?}"
+    );
+    // Player 2 shows up with a copy, and both stay on the server through a clean restart.
+    let copy = [totem(id, slot(2, 0))];
+    let mut alerts = Vec::new();
+    for tick in 5..8 {
+        view(&*after, tick, Pass::Load, 2, &copy);
+        view(&*after, tick, Pass::Save, 1, &back);
+        view(&*after, tick, Pass::Save, 2, &copy);
+        after.flush(Flush::Save);
+        alerts.extend(drain(&*after));
+    }
+    let trace = after.query(0, &Query::Trace(StackId::from_raw(id))).lines;
+    assert!(
+        (alerts.iter()).any(|alert| alert.id.raw() == id && !alert.post_crash),
+        "two players hold {id:#x} and the ledger raised no alert: {alerts:?}\n{trace:#?}"
+    );
+    after.flush(Flush::Shutdown);
+    drop(after);
+    let clean = crashed.configured(QUARANTINE);
+    let mut alerts = Vec::new();
+    for tick in 8..10 {
+        view(&*clean, tick, Pass::Load, 1, &back);
+        view(&*clean, tick, Pass::Load, 2, &copy);
+        view(&*clean, tick, Pass::Save, 1, &back);
+        view(&*clean, tick, Pass::Save, 2, &copy);
+        clean.flush(Flush::Save);
+        alerts.extend(drain(&*clean));
+    }
+    assert!(
+        (alerts.iter()).any(|alert| alert.id.raw() == id && !alert.post_crash),
+        "after a clean restart two players hold {id:#x} and the ledger raised nothing: {alerts:?}"
+    );
+}
+
+/// After a crash, a stack whose home no save confirmed is marked missing until it turns up. If
+/// it ends first, the state as the disk gave it still reads.
+#[test]
+fn the_replayed_state_reads_after_a_recovered_id_ends() {
+    use horizon_core::provenance::Destroy;
+
+    let scratch = Scratch::new();
+    let ledger = scratch.ledger();
+    let id = ledger.reserve(1).start;
+    let carried = [totem(id, slot(1, 0))];
+    // No save after the pickup confirms the home.
+    let _ = ledger.transaction(&Transaction::new(1, SURVIVAL, Cause::Pickup).after(&carried));
+    ledger.flush(Flush::Save);
+    let crashed = Scratch::new();
+    copy_store(&scratch.storage(), &crashed.storage());
+    drop(ledger);
+
+    let config = Config {
+        enabled: true,
+        log: String::new(),
+        ..Config::default()
+    };
+    let after = crate::ledger::Ledger::open(config, &crashed.world()).unwrap();
+    assert!(after.replayed(|state| state.active.contains_key(&id)));
+    let used = Transaction::new(2, SURVIVAL, Cause::Destroy(Destroy::Used)).destroyed(&carried);
+    let _ = after.transaction(&used);
+    assert!(!after.replayed(|state| state.active.contains_key(&id)));
+}
+
+/// A stack is used up and its holder is saved twice without it; then the server crashes, and
+/// the holder's first load still has it. No save held it there, so the crash did not bring it
+/// back: the ID stays ended, and after the next clean start the copy is held.
+#[test]
+fn a_crash_does_not_take_back_an_id_no_save_held() {
+    use horizon_core::provenance::{Destroy, Query};
+    // The holder keeps another stack, so its save lists that one, or nothing at all.
+    for keeps_another in [true, false] {
+        let scratch = Scratch::new();
+        let ledger = scratch.configured(QUARANTINE);
+        let ids = ledger.reserve(2);
+        let id = ids.start;
+        let carried = [totem(id, slot(1, 0))];
+        let rest: Vec<Held> = (keeps_another.then(|| totem(ids.start + 1, slot(1, 1))))
+            .into_iter()
+            .collect();
+        let both: Vec<Held> = carried.iter().chain(&rest).cloned().collect();
+        view(&*ledger, 1, Pass::Load, 1, &both);
+        view(&*ledger, 2, Pass::Save, 1, &both);
+        let used = Transaction::new(3, SURVIVAL, Cause::Destroy(Destroy::Used)).destroyed(&carried);
+        assert_eq!(ledger.transaction(&used), Verdict::Allow);
+        view(&*ledger, 4, Pass::Save, 1, &rest);
+        view(&*ledger, 5, Pass::Save, 1, &rest);
+        ledger.flush(Flush::Save);
+        let crashed = Scratch::new();
+        copy_store(&scratch.storage(), &crashed.storage());
+        drop(ledger);
+
+        let after = crashed.configured(QUARANTINE);
+        view(&*after, 6, Pass::Load, 1, &both);
+        view(&*after, 7, Pass::Save, 1, &both);
+        let alerts = drain(&*after);
+        assert!(alerts.iter().all(|alert| alert.post_crash), "{alerts:?}");
+        let trace = after.query(0, &Query::Trace(StackId::from_raw(id))).lines;
+        assert!(
+            !trace.iter().any(|line| line.contains("Adopted")),
+            "a copy no save held was taken back in: {trace:#?}"
+        );
+        after.flush(Flush::Shutdown);
+        drop(after);
+
+        let clean = crashed.configured(QUARANTINE);
+        view(&*clean, 8, Pass::Load, 1, &both);
+        assert!(!assert_alert(&*clean, id, AlertKind::Resurrection).post_crash);
+        assert!(standing(&*clean).contains(&(id, true)));
+    }
+}
+
+/// After a crash, a place's first load can hold an ID the log kept no record of: the save is
+/// newer than all the log kept of it. The ID is taken back in, so a clean restart raises nothing.
+#[test]
+fn a_crash_takes_back_an_id_the_log_lost() {
+    use horizon_core::provenance::Query;
+
+    let scratch = Scratch::new();
+    let ledger = scratch.configured(QUARANTINE);
+    let ids = ledger.reserve(2).start;
+    // The log keeps the later ID and so its high-water mark, but no record of the earlier one.
+    let (lost, kept) = (ids, ids + 1);
+    let other = [totem(kept, slot(2, 0))];
+    view(&*ledger, 1, Pass::Load, 2, &other);
+    view(&*ledger, 2, Pass::Save, 2, &other);
+    ledger.flush(Flush::Save);
+    let crashed = Scratch::new();
+    copy_store(&scratch.storage(), &crashed.storage());
+    drop(ledger);
+
+    let after = crashed.configured(QUARANTINE);
+    let found = [totem(lost, slot(1, 0))];
+    view(&*after, 3, Pass::Load, 1, &found);
+    view(&*after, 4, Pass::Save, 1, &found);
+    let alerts = drain(&*after);
+    assert!(alerts.iter().all(|alert| alert.post_crash), "{alerts:?}");
+    let trace = after.query(0, &Query::Trace(StackId::from_raw(lost))).lines;
+    assert!(
+        trace.iter().any(|line| line.contains("Adopted")),
+        "{trace:#?}"
+    );
+    after.flush(Flush::Shutdown);
+    drop(after);
+
+    let clean = crashed.configured(QUARANTINE);
+    view(&*clean, 5, Pass::Load, 1, &found);
+    let alerts = drain(&*clean);
+    assert!(alerts.is_empty(), "{alerts:?}");
+}
+
+/// Long after a crash, a stack its offline holder's save sealed turns up with another player.
+/// That copy is no crash's doing, so it is held, as it would be in a clean process.
+#[test]
+fn a_copy_long_after_a_crash_is_held() {
+    let scratch = Scratch::new();
+    let ledger = scratch.configured(QUARANTINE);
+    let id = ledger.reserve(1).start;
+    let carried = [totem(id, slot(3, 0))];
+    view(&*ledger, 1, Pass::Load, 3, &carried);
+    view(&*ledger, 2, Pass::Save, 3, &carried);
+    view(&*ledger, 2, Pass::Unload, 3, &carried);
+    ledger.flush(Flush::Save);
+    let crashed = Scratch::new();
+    copy_store(&scratch.storage(), &crashed.storage());
+    drop(ledger);
+
+    let after = crashed.configured(QUARANTINE);
+    view(&*after, 3, Pass::Load, 4, &[]);
+    assert!(drain(&*after).is_empty());
+    let copy = [totem(id, slot(4, 0))];
+    let _ = after.transaction(&transaction(100_000, &[], &copy));
+    view(&*after, 100_001, Pass::Save, 4, &copy);
+    let alerts = drain(&*after);
+    assert!(
+        alerts.iter().any(|alert| alert.id.raw() == id),
+        "{alerts:?}"
+    );
+    assert!(alerts.iter().all(|alert| !alert.post_crash), "{alerts:?}");
+    assert_eq!(standing(&*after), [(id, true)]);
+}
+
+/// After a crash, a mod's store can give back a stack it took after its holder's last save, in
+/// records the crash lost: the store outlives the crash. Until that holder loads, the copy is
+/// tagged, and held all the same. A player's copy of the same stack is held untagged: see the
+/// test above.
+#[test]
+fn a_mod_write_after_a_crash_is_held_and_tagged_until_the_home_loads() {
+    let scratch = Scratch::new();
+    let ledger = scratch.configured(QUARANTINE);
+    let id = ledger.reserve(1).start;
+    let carried = [totem(id, slot(3, 0))];
+    view(&*ledger, 1, Pass::Load, 3, &carried);
+    view(&*ledger, 2, Pass::Save, 3, &carried);
+    view(&*ledger, 2, Pass::Unload, 3, &carried);
+    ledger.flush(Flush::Save);
+    let crashed = Scratch::new();
+    copy_store(&scratch.storage(), &crashed.storage());
+    drop(ledger);
+
+    let after = crashed.configured(QUARANTINE);
+    view(&*after, 3, Pass::Load, 4, &[]);
+    let given = [totem(id, slot(4, 0))];
+    let write = Transaction::new(100_000, Actor::Mod, Cause::ModWrite).after(&given);
+    let _ = after.transaction(&write);
+    view(&*after, 100_001, Pass::Save, 4, &given);
+    let alerts = drain(&*after);
+    assert!(
+        alerts.iter().any(|alert| alert.id.raw() == id),
+        "{alerts:?}"
+    );
+    assert!(alerts.iter().all(|alert| alert.post_crash), "{alerts:?}");
+    assert_eq!(standing(&*after), [(id, true)]);
+
+    // Its holder loads with it: the crash made two copies. A later one is not tagged.
+    view(&*after, 100_002, Pass::Load, 3, &carried);
+    view(&*after, 100_003, Pass::Save, 3, &carried);
+    view(&*after, 100_003, Pass::Unload, 3, &carried);
+    let copy = [totem(id, slot(5, 0))];
+    let _ = after.transaction(&transaction(100_004, &[], &copy));
+    view(&*after, 100_005, Pass::Save, 5, &copy);
+    let alerts = drain(&*after);
+    assert!(
+        alerts
+            .iter()
+            .any(|alert| alert.id.raw() == id && !alert.post_crash),
+        "{alerts:?}"
+    );
+    assert!(standing(&*after).is_empty(), "the hold stays");
+}
+
+/// After a crash, the places whose first load is still to come are the ones the log knows.
+/// Each leaves the list at its first census, and places the log never knew never join it.
+#[test]
+fn a_crash_restores_each_known_place_once() {
+    let scratch = Scratch::new();
+    let ledger = scratch.ledger();
+    let carried = [totem(ledger.reserve(1).start, slot(1, 0))];
+    view(&*ledger, 1, Pass::Load, 1, &carried);
+    view(&*ledger, 2, Pass::Save, 1, &carried);
+    ledger.flush(Flush::Save);
+    let crashed = Scratch::new();
+    copy_store(&scratch.storage(), &crashed.storage());
+    drop(ledger);
+
+    let config = Config {
+        enabled: true,
+        log: String::new(),
+        ..Config::default()
+    };
+    let after = crate::ledger::Ledger::open(config, &crashed.world()).unwrap();
+    assert_eq!(after.places_to_restore(), 1);
+    for player in 100..1100 {
+        view(&after, 3, Pass::Load, player, &[]);
+        view(&after, 4, Pass::Save, player, &[]);
+    }
+    assert_eq!(after.places_to_restore(), 1);
+    view(&after, 5, Pass::Load, 1, &carried);
+    view(&after, 6, Pass::Save, 1, &carried);
+    assert_eq!(after.places_to_restore(), 0);
+}
+
+/// A checkpoint keeps none of the ledger's own ended IDs. After a crash, a first load that
+/// shows one that ended before the last checkpoint takes it back, as before the checkpoint,
+/// only when the holder's last save on record still lists it. A holder saved without it since
+/// keeps the copy held, untagged, as without the crash. A lost record of that later save leaves
+/// the same state as no save: the second leg.
+#[test]
+fn a_crash_does_not_take_back_an_id_ended_before_a_checkpoint() {
+    use horizon_core::provenance::{Destroy, Query};
+    for saved_without in [true, false] {
+        let scratch = Scratch::new();
+        let ledger = scratch.configured(QUARANTINE);
+        let id = ledger.reserve(1).start;
+        let carried = [totem(id, slot(1, 0))];
+        view(&*ledger, 1, Pass::Load, 1, &carried);
+        view(&*ledger, 2, Pass::Save, 1, &carried);
+        let used = Transaction::new(3, SURVIVAL, Cause::Destroy(Destroy::Used)).destroyed(&carried);
+        assert_eq!(ledger.transaction(&used), Verdict::Allow);
+        if saved_without {
+            view(&*ledger, 4, Pass::Save, 1, &[]);
+        }
+        ledger.flush(Flush::Shutdown);
+        drop(ledger);
+
+        let clean = scratch.configured(QUARANTINE);
+        if saved_without {
+            view(&*clean, 5, Pass::Load, 1, &[]);
+            view(&*clean, 6, Pass::Save, 1, &[]);
+        }
+        clean.flush(Flush::Save);
+        let crashed = Scratch::new();
+        copy_store(&scratch.storage(), &crashed.storage());
+        drop(clean);
+
+        let after = crashed.configured(QUARANTINE);
+        view(&*after, 7, Pass::Load, 1, &carried);
+        let alert = assert_alert(&*after, id, AlertKind::Resurrection);
+        let trace = after.query(0, &Query::Trace(StackId::from_raw(id))).lines;
+        let adopted = trace.iter().any(|line| line.contains("Adopted"));
+        if saved_without {
+            assert!(!alert.post_crash && !adopted, "{alert:?} {trace:#?}");
+            assert_eq!(standing(&*after), [(id, true)]);
+        } else {
+            // The holder's last save on record still lists it: the crash undid its use.
+            assert!(alert.post_crash && adopted, "{alert:?} {trace:#?}");
+            assert!(standing(&*after).is_empty());
+        }
+    }
+}
+
+/// After a crash, an ID from before it can end in the new process, and a checkpoint during the
+/// run then drops it from the log. As for one a checkpoint before the crash dropped, a later
+/// copy is held, untagged, and a first load takes it back only where the save on record lists it.
+#[test]
+fn a_checkpoint_after_a_crash_drops_an_ended_id_as_one_before_it() {
+    use horizon_core::provenance::{Destroy, Query};
+    let scratch = Scratch::new();
+    let ledger = scratch.configured(QUARANTINE);
+    let ids = ledger.reserve(2);
+    let (id, sealed) = (ids.start, ids.start + 1);
+    let carried = [totem(id, slot(1, 0))];
+    let kept = [totem(sealed, slot(4, 0))];
+    view(&*ledger, 1, Pass::Load, 1, &carried);
+    view(&*ledger, 2, Pass::Save, 1, &carried);
+    view(&*ledger, 1, Pass::Load, 4, &kept);
+    view(&*ledger, 2, Pass::Save, 4, &kept);
+    ledger.flush(Flush::Save);
+    let crashed = Scratch::new();
+    copy_store(&scratch.storage(), &crashed.storage());
+    drop(ledger);
+
+    let after = crashed.configured(&format!("{QUARANTINE}\ncheckpoint_mb=0"));
+    view(&*after, 3, Pass::Load, 1, &carried);
+    for (place, used) in [(1, &carried), (4, &kept)] {
+        let used = Transaction::new(4, SURVIVAL, Cause::Destroy(Destroy::Used)).destroyed(used);
+        assert_eq!(after.transaction(&used), Verdict::Allow);
+        if place == 1 {
+            view(&*after, 5, Pass::Save, 1, &[]);
+        }
+    }
+    // The second save waits for the first one's checkpoint, which drops both ended IDs.
+    after.flush(Flush::Save);
+    after.flush(Flush::Save);
+    assert!(drain(&*after).is_empty());
+
+    let copy = [totem(id, slot(2, 0))];
+    let _ = after.transaction(&transaction(100_000, &[], &copy));
+    let alerts = drain(&*after);
+    let own: Vec<_> = alerts.iter().filter(|alert| alert.id.raw() == id).collect();
+    assert!(
+        !own.is_empty() && own.iter().all(|alert| !alert.post_crash),
+        "{alerts:?}"
+    );
+    assert_eq!(standing(&*after), [(id, true)]);
+    view(&*after, 100_001, Pass::Load, 3, &[totem(id, slot(3, 0))]);
+    let alerts = drain(&*after);
+    assert!(alerts.iter().all(|alert| !alert.post_crash), "{alerts:?}");
+    let trace = |id| after.query(0, &Query::Trace(StackId::from_raw(id))).lines;
+    assert!(!trace(id).iter().any(|line| line.contains("Adopted")));
+
+    // Its holder's save on record still lists the other one: the crash undid its use.
+    view(&*after, 100_002, Pass::Load, 4, &kept);
+    let alerts = drain(&*after);
+    assert!(alerts.iter().all(|alert| alert.post_crash), "{alerts:?}");
+    assert!(trace(sealed).iter().any(|line| line.contains("Adopted")));
+    assert!(standing(&*after).is_empty());
+}
+
+/// A stack is used up after the last save, and the server crashes: the world comes back with
+/// it. The first load takes the ended ID back in, so it raises nothing after the next clean
+/// start, a hold finds it, and a later copy of it collides.
+#[test]
+fn a_crash_rollback_takes_an_ended_id_back_in() {
+    use horizon_core::provenance::{Destroy, Query};
+    let scratch = Scratch::new();
+    let ledger = scratch.configured(QUARANTINE);
+    let id = ledger.reserve(1).start;
+    let carried = [totem(id, slot(1, 0))];
+    view(&*ledger, 1, Pass::Load, 1, &carried);
+    view(&*ledger, 2, Pass::Save, 1, &carried);
+    let used = Transaction::new(3, SURVIVAL, Cause::Destroy(Destroy::Used)).destroyed(&carried);
+    assert_eq!(ledger.transaction(&used), Verdict::Allow);
+    ledger.flush(Flush::Save);
+    let crashed = Scratch::new();
+    copy_store(&scratch.storage(), &crashed.storage());
+    drop(ledger);
+    let after = crashed.configured(QUARANTINE);
+    view(&*after, 4, Pass::Load, 1, &carried);
+    view(&*after, 5, Pass::Save, 1, &carried);
+    let reload = drain(&*after);
+    assert!(
+        !reload.is_empty() && reload.iter().all(|alert| alert.post_crash),
+        "{reload:?}"
+    );
+    after.flush(Flush::Shutdown);
+    drop(after);
+    let clean = crashed.configured(QUARANTINE);
+    view(&*clean, 6, Pass::Load, 1, &carried);
+    view(&*clean, 7, Pass::Save, 1, &carried);
+    let alerts = drain(&*clean);
+    assert!(alerts.is_empty(), "{alerts:?}");
+    let copy = [totem(id, slot(2, 0))];
+    view(&*clean, 8, Pass::Load, 2, &copy);
+    view(&*clean, 8, Pass::Save, 2, &copy);
+    view(&*clean, 9, Pass::Save, 1, &carried);
+    assert!(!assert_alert(&*clean, id, AlertKind::LocationCollision).post_crash);
+    let hold = Query::Quarantine(StackId::from_raw(id));
+    let lines = clean.query_as(0, &hold, 10, Actor::Server).lines;
+    assert!(lines[0].ends_with(" already held."), "{lines:?}");
 }

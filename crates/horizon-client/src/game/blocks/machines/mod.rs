@@ -3654,6 +3654,70 @@ mod tests {
 
     #[test]
     #[ignore = "daily"]
+    fn provenance_a_pot_item_is_in_its_chunk_census() {
+        use crate::game::native_guest_turn_tests::with_guests;
+        use horizon_core::provenance::{Held, Loaded, Location, StackId};
+        with_guests(|game| {
+            let dir = tempfile::tempdir().unwrap();
+            let Loaded::Active(sink) = horizon_antidupe::load_from_server_toml(
+                "[antidupe]\nenabled=true\ntrack='all'\nlog=''",
+                dir.path(),
+            ) else {
+                panic!("ledger did not open");
+            };
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .set_provenance(Some(sink.clone()));
+            game.build_registries();
+            game.set_allow_commands(true);
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
+            let mut tracked = ItemStack::new("minecraft:diamond", 1);
+            tracked.stack_id = StackId::from_raw(sink.reserve(1).start);
+            let untracked = ItemStack::new("minecraft:emerald", 2);
+            for (x, item) in [(5, tracked.clone()), (6, untracked)] {
+                assert!(game.run_command(&format!("setblock {x} 64 5 decorated_pot")));
+                let mut tag = game.pot_data([x, 64, 5]).unwrap();
+                game.pot_store((x, 64, 5), &mut tag, Some(item));
+            }
+
+            let census = game.collect_chunk_provenance([(0, 0)]).unwrap();
+            let id = |x| {
+                let at = |held: &&Held| {
+                    matches!(held.at, Location::Block { pos, slot: 0, .. } if pos == [x, 64, 5])
+                };
+                (census[0].1.iter())
+                    .find(at)
+                    .unwrap_or_else(|| panic!("no pot item at {x} in {census:?}"))
+                    .id
+            };
+            assert!(id(5).same_id(tracked.stack_id));
+            // The census gives the untracked stack an ID, and the pot keeps it.
+            let minted = id(6);
+            assert!(minted.is_tracked());
+            let tag = spill::saved_entity(&game.world, [6, 64, 5]).unwrap();
+            let kept = game.pot_item_for_transfer(&tag).unwrap();
+            assert!(kept.stack_id.same_id(minted));
+
+            // A tag left where the block is no longer a pot holds nothing.
+            let stone = (game.pack.assets.registry)
+                .default_state("minecraft:stone")
+                .unwrap();
+            game.world.set(6, 64, 5, stone).unwrap();
+            assert!(spill::saved_entity(&game.world, [6, 64, 5]).is_some());
+            let census = game.collect_chunk_provenance([(0, 0)]).unwrap();
+            let at_six = |held: &Held| {
+                matches!(held.at, Location::Block { pos: [6, 64, 5], .. })
+            };
+            assert!(!census[0].1.iter().any(at_six), "{census:?}");
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
     fn provenance_hopper_partial_and_whole_transfers_round_trip() {
         use crate::game::native_guest_turn_tests::with_guests;
         use horizon_core::provenance::{Loaded, Pass, StackId};

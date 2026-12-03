@@ -100,6 +100,18 @@ pub(crate) struct ActiveEntry {
     pub(crate) missing_since_tick: Option<u64>,
 }
 
+/// The `missing_since_tick` of a stack that an unclean open found no save confirming: it may be
+/// anywhere it was since, but no census of its home has missed it.
+pub(crate) const UNCONFIRMED: u64 = u64::MAX;
+
+impl ActiveEntry {
+    /// A census of its home has missed it.
+    fn missed(&self) -> bool {
+        self.missing_since_tick
+            .is_some_and(|tick| tick != UNCONFIRMED)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum TerminalState {
     Retired,
@@ -128,6 +140,9 @@ pub(crate) struct PendingCollision {
 pub(crate) struct State {
     pub(crate) instance: u16,
     pub(crate) high_water_seq: u64,
+    /// The high-water mark of the last checkpoint, the one the store opened from or a later one
+    /// this process wrote: a checkpoint keeps none of this instance's ended IDs.
+    pub(crate) checkpoint_high_water: u64,
     pub(crate) held: HashSet<u64>,
     pub(crate) active: HashMap<u64, ActiveEntry>,
     pub(crate) minted: HashMap<u64, Minted>,
@@ -146,6 +161,7 @@ impl State {
         Self {
             instance,
             high_water_seq: 0,
+            checkpoint_high_water: 0,
             held: HashSet::new(),
             active: HashMap::new(),
             minted: HashMap::new(),
@@ -261,6 +277,8 @@ impl State {
                 id, entry, source, ..
             } => {
                 self.minted.remove(id);
+                // A crash's rollback brought back an ended ID: see `Inner::sight`.
+                self.terminal.remove(id);
                 self.sources.insert(*id, *source);
                 self.set_active(*id, entry.clone());
             }
@@ -358,11 +376,10 @@ impl State {
     fn mark_missing(&mut self, tick: u64, place: &PlaceKey, ids: &HashSet<u64>) {
         if let Some(home) = self.homes.get(place) {
             for id in home.difference(ids) {
-                self.active
-                    .get_mut(id)
-                    .unwrap()
-                    .missing_since_tick
-                    .get_or_insert(tick);
+                let entry = self.active.get_mut(id).unwrap();
+                if !entry.missed() {
+                    entry.missing_since_tick = Some(tick);
+                }
             }
         }
     }
@@ -381,6 +398,16 @@ struct Inner {
     allocator: Allocator,
     writer: Writer,
     recovery_bound: Option<u64>,
+    /// After a crash: the IDs whose home no save confirmed, which the open marked missing.
+    recovered: HashSet<u64>,
+    /// After a crash: the places the log knows to hold or to have held IDs, until their first
+    /// load in this process, which brings back what the crash left on the disk.
+    to_restore: HashSet<PlaceKey>,
+    /// Whether the census being observed is such a first load.
+    restoring: bool,
+    /// After a crash: the IDs it left in doubt, until the ledger next places them: a sighting
+    /// elsewhere that only the log or a first load showed, or a finding tagged post_crash.
+    unsure: HashSet<u64>,
     /// The places this process has a census of and has not unloaded. A load census of one
     /// of them shows live state, not what storage holds.
     live: HashSet<PlaceKey>,
@@ -408,6 +435,23 @@ struct Inner {
 impl Ledger {
     pub(crate) fn with_state<R>(&self, read: impl FnOnce(&State) -> R) -> R {
         read(&self.inner.lock().unwrap().state)
+    }
+
+    /// How many places' first load after a crash is still to come.
+    pub(crate) fn places_to_restore(&self) -> usize {
+        self.inner.lock().unwrap().to_restore.len()
+    }
+
+    /// The state as the disk gave it, before an unclean open marked unconfirmed homes missing.
+    pub(crate) fn replayed<R>(&self, read: impl FnOnce(&State) -> R) -> R {
+        let inner = self.inner.lock().unwrap();
+        let mut state = inner.state.for_checkpoint();
+        for id in &inner.recovered {
+            if let Some(entry) = state.active.get_mut(id) {
+                entry.missing_since_tick = None;
+            }
+        }
+        read(&state)
     }
 }
 
@@ -457,7 +501,7 @@ impl Ledger {
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect();
-        Ok(Self {
+        let mut ledger = Self {
             watched,
             mint_items,
             history: writer.history().clone(),
@@ -472,6 +516,10 @@ impl Ledger {
                 allocator,
                 writer,
                 recovery_bound,
+                recovered: HashSet::new(),
+                to_restore: HashSet::new(),
+                restoring: false,
+                unsure: HashSet::new(),
                 alert_log,
                 alerts: Vec::new(),
                 alert_count: 0,
@@ -486,7 +534,19 @@ impl Ledger {
                 stopped: false,
             }),
             config,
-        })
+        };
+        if post_crash {
+            let inner = ledger.inner.get_mut().unwrap();
+            let state = &inner.state;
+            inner.to_restore = (state.sealed_places.keys())
+                .chain(state.homes.keys())
+                .chain(state.departed.values())
+                .cloned()
+                .collect();
+            inner.unsure = state.pending_collisions.keys().copied().collect();
+            inner.mark_unconfirmed();
+        }
+        Ok(ledger)
     }
 }
 
@@ -494,14 +554,93 @@ const MAX_HELD: usize = 65_536;
 
 impl Inner {
     fn record(&mut self, tick: u64, records: &mut Vec<RecordKind>, record: RecordKind) {
+        if let RecordKind::Move { id, .. }
+        | RecordKind::Mint { id, .. }
+        | RecordKind::Split { id, .. } = &record
+        {
+            self.unsure.remove(id);
+        }
         self.state.apply(tick, &record);
         records.push(record);
     }
 
+    /// Whether the crash can explain a sighting of `id`, an ID from before it: seen by a place's
+    /// first load since, one the log has no record of, one whose home no save confirmed and
+    /// that has not turned up since, or one with a sighting elsewhere that only the log or a
+    /// first load showed. Later in the process a copy of a known ID is no crash's doing, and so
+    /// is one the log ended before its last checkpoint.
     fn recovery_ambiguous(&self, id: u64) -> bool {
+        self.before_crash(id)
+            && !self.compacted(id)
+            && (self.restoring
+                || self.unrecorded(id)
+                || self.recovered.contains(&id)
+                || self.unsure.contains(&id))
+    }
+
+    /// Whether `id` was issued before the crash this process opened after.
+    fn before_crash(&self, id: u64) -> bool {
         let id = StackId::from_raw(id);
         self.recovery_bound
             .is_some_and(|bound| id.instance() != self.state.instance || id.seq() <= bound)
+    }
+
+    /// Whether the log has no record of `id` at all.
+    fn unrecorded(&self, id: u64) -> bool {
+        !self.state.active.contains_key(&id)
+            && !self.state.terminal.contains_key(&id)
+            && !self.state.minted.contains_key(&id)
+    }
+
+    /// Whether `id` is this instance's, at or below the last checkpoint's high-water mark, and
+    /// the log has no record of it: it ended before that checkpoint, or the log never had it.
+    /// A record the crash lost can leave only a later ID unknown.
+    fn compacted(&self, id: u64) -> bool {
+        let stack = StackId::from_raw(id);
+        stack.instance() == self.state.instance
+            && stack.seq() <= self.state.checkpoint_high_water
+            && self.unrecorded(id)
+    }
+
+    /// Whether a copy of `id` in `place`'s data on the disk can be that place's last save: the
+    /// save listed it, or, for a place with no save on record, the log last had it there. Of
+    /// an ID whose records the crash lost, the save can be newer than all the log kept.
+    fn saved_in(&self, id: u64, place: &PlaceKey) -> bool {
+        if self.unrecorded(id) && !self.compacted(id) {
+            return true;
+        }
+        match self.state.sealed_places.get(place) {
+            Some(saved) => saved.ids.contains(&id),
+            None => {
+                self.state
+                    .active
+                    .get(&id)
+                    .is_some_and(|entry| &entry.place == place)
+                    || self.state.departed.get(&id) == Some(place)
+            }
+        }
+    }
+
+    /// After a crash the world comes back from its last save, and the log can be ahead of it:
+    /// a stack whose home no save holds may be anywhere it was since. It is marked missing, so
+    /// its next sighting takes the ID in and a later copy collides with that one.
+    fn mark_unconfirmed(&mut self) {
+        let mut unconfirmed: Vec<_> = (self.state.active.iter())
+            .filter(|(id, entry)| {
+                entry.missing_since_tick.is_none()
+                    && !(self.state.sealed_places.get(&entry.place))
+                        .is_some_and(|saved| saved.ids.contains(id))
+            })
+            .map(|(&id, entry)| (id, entry.clone()))
+            .collect();
+        unconfirmed.sort_unstable_by_key(|&(id, _)| id);
+        let mut records = Vec::new();
+        for (id, mut entry) in unconfirmed {
+            entry.missing_since_tick = Some(UNCONFIRMED);
+            self.recovered.insert(id);
+            self.record(0, &mut records, RecordKind::Move { id, entry });
+        }
+        self.append(Batch::census(0), records);
     }
 
     fn hold_live(&mut self, tick: u64, records: &mut Vec<RecordKind>, id: u64, post_crash: bool) {
@@ -542,7 +681,9 @@ impl Inner {
     ) {
         let post_crash = match kind {
             AlertKind::Resurrection | AlertKind::LocationCollision => self.recovery_ambiguous(id),
-            AlertKind::CountInflation => actor.is_none() && self.recovery_bound.is_some(),
+            AlertKind::CountInflation => {
+                actor.is_none() && self.recovery_bound.is_some() && self.restoring
+            }
             _ => false,
         };
         self.alert_with_recovery(tick, kind, id, item, (actor, post_crash), detail);
@@ -557,6 +698,10 @@ impl Inner {
         (actor, post_crash): (Option<Actor>, bool),
         detail: String,
     ) {
+        if post_crash && id != 0 {
+            // The same doubt holds the next time it is seen, until a move settles it.
+            self.unsure.insert(id);
+        }
         if self.alert_tick != tick {
             self.reported.clear();
             self.alert_tick = tick;
@@ -779,30 +924,42 @@ impl Inner {
                     )
                     && matches!(entry.place, PlaceKey::Player(_))
                     && matches!(place, PlaceKey::EntityChunk(..));
-                !restored_player_vehicle
-                    && (entry.place != place || entry.missing_since_tick.is_some())
+                !restored_player_vehicle && (entry.place != place || entry.missed())
             })
             && self.state.sealed_places.get(&place).map_or_else(
                 || self.state.departed.get(&id) == Some(&place),
                 |saved| !saved.ids.contains(&id),
             );
         let terminal = self.state.terminal.contains_key(&id);
-        if terminal || stale {
-            self.hold_live(tick, records, id, self.recovery_ambiguous(id));
+        // After a crash, a place's first load can bring back what the log has since ended or
+        // moved: the world is older than the log. A copy that place's last save held is the
+        // only one the ledger can know of, so the ID is taken back in, and a later copy
+        // collides with it. One the save did not hold did not come from the crash.
+        // A checkpoint only compacts the log: an ID it dropped after it ended still comes back,
+        // as before the checkpoint, with a save on record that lists it.
+        let rollback = context.restored
+            && (self.recovery_ambiguous(id) || self.compacted(id))
+            && self.saved_in(id, &place);
+        let by_crash = rollback || self.recovery_ambiguous(id);
+        let resurrected = terminal || stale;
+        if resurrected {
+            self.hold_live(tick, records, id, by_crash);
             let detail = if terminal {
                 format!("{loc:?} contains a terminal ID")
             } else {
                 format!("{loc:?} reloaded in {place:?} after a save without this ID")
             };
-            self.alert(
+            self.alert_with_recovery(
                 tick,
                 AlertKind::Resurrection,
                 id,
                 stack.item.clone(),
-                actor,
+                (actor, by_crash),
                 detail,
             );
-            return;
+            if !rollback {
+                return;
+            }
         }
         let mut entry = ActiveEntry {
             item: stack.item.clone(),
@@ -818,16 +975,20 @@ impl Inner {
         if let Some(old) = self.state.active.get(&id) {
             entry.parent = old.parent;
             if old == &entry {
+                if context.restored {
+                    // The crash's last save holds it where the log does: no doubt is left.
+                    self.unsure.remove(&id);
+                }
                 return;
             }
             // A matching before slot proves a move even when a saved copy of that place exists.
             // Entity/nested transactions can also refine a provisional place on their first census.
-            if old.home != loc
-                && old.place != entry.place
-                && !context.before.iter().any(|before| {
-                    before.id.raw() == id && LocationKey::from_location(before.at) == Some(old.home)
-                })
-            {
+            let proven = context.before.iter().any(|before| {
+                before.id.raw() == id && LocationKey::from_location(before.at) == Some(old.home)
+            });
+            let (from, elsewhere) = (old.home, old.place != entry.place);
+            let adopted = old.missing_since_tick.is_some() && !proven && !resurrected;
+            if old.home != loc && elsewhere && !proven {
                 if self
                     .state
                     .sealed_places
@@ -835,13 +996,24 @@ impl Inner {
                     .is_some_and(|saved| saved.sealed && saved.ids.contains(&id))
                 {
                     let detail = format!("{loc:?} conflicts with sealed home {:?}", old.home);
-                    self.hold_live(tick, records, id, self.recovery_ambiguous(id));
-                    self.alert(
+                    // A mod's own store outlives a crash, and the home's save does not: what it
+                    // gives back can be a stack it took after that save, in records the crash
+                    // lost. Until the home loads, the log's seal can be the stale one.
+                    let mod_write = matches!(actor, Some(Actor::Mod))
+                        || matches!(context.cause, Some(Cause::ModWrite));
+                    // It is tagged, and held all the same: an operator can release it.
+                    let ambiguous = self.recovery_ambiguous(id);
+                    let post_crash = ambiguous
+                        || (mod_write
+                            && self.before_crash(id)
+                            && self.to_restore.contains(&old.place));
+                    self.hold_live(tick, records, id, ambiguous);
+                    self.alert_with_recovery(
                         tick,
                         AlertKind::LocationCollision,
                         id,
                         stack.item.clone(),
-                        actor,
+                        (actor, post_crash),
                         detail,
                     );
                     return;
@@ -857,6 +1029,10 @@ impl Inner {
                             })
                         })
                     {
+                        if self.restoring {
+                            // The copy may be the crash's: see `recovery_ambiguous`.
+                            self.unsure.insert(id);
+                        }
                         self.record(
                             tick,
                             records,
@@ -873,22 +1049,36 @@ impl Inner {
                     return;
                 }
             }
+            if self.recovered.remove(&id) && adopted && elsewhere {
+                self.alert_with_recovery(
+                    tick,
+                    AlertKind::LocationCollision,
+                    id,
+                    stack.item.clone(),
+                    (actor, true),
+                    format!("{loc:?} found after a crash; no save held its home {from:?}"),
+                );
+            }
             self.record(tick, records, RecordKind::Move { id, entry });
             return;
         }
         match self.acquire(stack.id, context.previous_high_water) {
             Ok(true) => {}
             Ok(false) => {
-                self.hold_live(tick, records, id, self.recovery_ambiguous(id));
-                self.alert(
-                    tick,
-                    AlertKind::Resurrection,
-                    id,
-                    stack.item.clone(),
-                    actor,
-                    format!("{loc:?} contains an unknown previously observed ID"),
-                );
-                return;
+                if !resurrected {
+                    self.hold_live(tick, records, id, by_crash);
+                    self.alert_with_recovery(
+                        tick,
+                        AlertKind::Resurrection,
+                        id,
+                        stack.item.clone(),
+                        (actor, by_crash),
+                        format!("{loc:?} contains an unknown previously observed ID"),
+                    );
+                }
+                if !rollback {
+                    return;
+                }
             }
             Err(err) => {
                 log::error!("persist anti-dupe ID bound: {err}");
@@ -975,8 +1165,9 @@ impl Inner {
             self.record(tick, records, RecordKind::ClearPending { id });
             if ids.contains(&id) {
                 let home = self.state.active[&id].home;
+                let unsure = self.recovery_ambiguous(id);
                 for sight in sights {
-                    let post_crash = !(live && sight.live) && self.recovery_ambiguous(id);
+                    let post_crash = !(live && sight.live) && unsure;
                     self.hold_live(tick, records, id, post_crash);
                     self.alert_with_recovery(
                         tick,
@@ -1042,6 +1233,8 @@ struct Observation<'a, 'b> {
     loading: bool,
     /// The view is of a place that comes back from storage, where a stale copy can be.
     stored: bool,
+    /// After a crash, the view is the first this process has of a place loaded from the disk.
+    restored: bool,
     previous_high_water: u64,
 }
 
@@ -1169,6 +1362,7 @@ impl Sink for Ledger {
             view: &view,
             loading: false,
             stored: false,
+            restored: false,
             previous_high_water: inner.state.high_water_seq,
         };
         for before in t.before {
@@ -1254,7 +1448,7 @@ impl Sink for Ledger {
                 .flat_map(|home| home.difference(&ids))
                 .filter_map(|&id| {
                     let mut entry = inner.state.active[&id].clone();
-                    if entry.missing_since_tick.is_some() {
+                    if entry.missed() {
                         return None;
                     }
                     entry.missing_since_tick = Some(t.tick);
@@ -1655,6 +1849,20 @@ impl Ledger {
         if inner.stopped {
             return;
         }
+        let loading = matches!(c.pass, Pass::Load);
+        // As with `live` below: a restored vehicle's census is not its chunk's own first load.
+        let first = if restore.is_none() {
+            inner.to_restore.remove(&place)
+        } else {
+            inner.to_restore.contains(&place)
+        };
+        // A place the log has no save or stack of brings back only what the records the crash
+        // lost would have shown.
+        let unknown = inner.recovery_bound.is_some()
+            && !inner.state.sealed_places.contains_key(&place)
+            && !inner.state.homes.contains_key(&place);
+        let restored = loading && (first || unknown);
+        inner.restoring = restored;
         let (watched, vehicles) = if self.watched.is_empty() {
             (None, VehicleCounts::new())
         } else {
@@ -1727,7 +1935,6 @@ impl Ledger {
             }
         }
         let mut records = Vec::new();
-        let loading = matches!(c.pass, Pass::Load);
         // A summoned entity or a restored vehicle brings a load census of a chunk that never
         // left: what reached that chunk since its last save is no stale copy.
         let stored = loading && !inner.live.contains(&place);
@@ -1753,6 +1960,7 @@ impl Ledger {
             view: &view,
             loading,
             stored,
+            restored,
             previous_high_water: inner.state.high_water_seq,
         };
         for &(stack, loc) in view.values() {
@@ -1761,7 +1969,7 @@ impl Ledger {
         let current = inner.state.sealed_places.get(&place);
         let missing = inner.state.homes.get(&place).is_some_and(|home| {
             home.difference(&ids)
-                .any(|id| inner.state.active[id].missing_since_tick.is_none())
+                .any(|id| !inner.state.active[id].missed())
         });
         match c.pass {
             Pass::Save
@@ -1801,6 +2009,7 @@ impl Ledger {
             _ => {}
         }
         inner.append(Batch::census(c.tick), records);
+        inner.restoring = false;
     }
 }
 

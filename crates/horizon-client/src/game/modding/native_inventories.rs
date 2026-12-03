@@ -14,7 +14,7 @@ use horizon_client::{
 };
 use horizon_core::{
     nbt::{JavaString, Tag},
-    provenance::{StackId, with_disk_codec},
+    provenance::{Actor, Cause, Location, StackId, Transaction, with_disk_codec},
 };
 use horizon_protocol::packets::{
     Empty,
@@ -70,6 +70,21 @@ fn file_slot(i: usize) -> Option<u8> {
         41 => Some(BODY_SLOT),
         42 => Some(SADDLE_SLOT),
         _ => None,
+    }
+}
+
+/// Where the ledger finds slot `i` of player `uuid`'s inventory of `kind`: a file's slot numbers
+/// are the ones a player's census uses.
+fn slot_location(uuid: u128, kind: NativeInventoryKind, i: usize) -> Option<Location> {
+    match kind {
+        NativeInventoryKind::Player => file_slot(i).map(|slot| Location::PlayerSlot {
+            player: uuid,
+            slot: u16::from(slot),
+        }),
+        NativeInventoryKind::Ender => Some(Location::EnderChest {
+            player: uuid,
+            slot: i as u16,
+        }),
     }
 }
 
@@ -441,6 +456,7 @@ impl Game<'_> {
         };
         let mut src = read(&a, from_kind);
         let mut dst = read(b.as_ref().unwrap_or(&a), to_kind);
+        let before = [src.clone(), dst.clone()];
         let source = src.get_mut(from_slot).ok_or(Error::StackChanged)?;
         let stack = source.take().ok_or(Error::StackChanged)?;
         if !matches(&stack)? {
@@ -490,6 +506,12 @@ impl Game<'_> {
                 (a, Some(b))
             }
         };
+        // A live inventory reports its change at the end of the turn, a file never: the ledger
+        // is told of the move itself, or a stack leaving a file it sealed collides with it.
+        if matches!(a, Side::File(_)) || matches!(b, Some(Side::File(_))) {
+            let sides = [(from_uuid, from_kind), (to_uuid, to_kind)];
+            self.report_inventory_move(sides, &before, [&src, &dst]);
+        }
         let host = self.lan.as_mut().expect("checked");
         if let Side::Live(i) = a {
             host.hub
@@ -508,6 +530,40 @@ impl Game<'_> {
                 .update(i, |g| set_guest_slots(g, to_kind, dst));
         }
         Ok(())
+    }
+
+    /// The ledger's record of a move between two inventories, `sides`, as their slots were and are.
+    fn report_inventory_move(
+        &self,
+        sides: [(u128, NativeInventoryKind); 2],
+        before: &[Vec<Option<ItemStack>>; 2],
+        after: [&[Option<ItemStack>]; 2],
+    ) {
+        let Some(host) = self.lan.as_ref() else {
+            return;
+        };
+        let Some(provenance) = host.hub.provenance_host() else {
+            return;
+        };
+        let max_stack = |stack: &ItemStack| stack.max_stack_size(world_items!(self));
+        let held = |slots: [&[Option<ItemStack>]; 2]| {
+            let mut view = provenance.snapshot(&max_stack);
+            for ((uuid, kind), slots) in sides.into_iter().zip(slots) {
+                for (i, stack) in slots.iter().enumerate() {
+                    if let (Some(at), Some(stack)) = (slot_location(uuid, kind, i), stack) {
+                        view.stack(at, &mut stack.clone());
+                    }
+                }
+            }
+            view.finish()
+        };
+        let before = held([&before[0], &before[1]]);
+        let after = held(after);
+        provenance.transaction(
+            &Transaction::new(host.hub.ticks, Actor::Mod, Cause::ModWrite)
+                .before(&before)
+                .after(&after),
+        );
     }
 
     /// Sends the player `uuid` the whole picture of map `map_id`: 128 x 128
@@ -763,6 +819,72 @@ mod tests {
         let slots: Vec<u8> = level.inventory.iter().map(|e| e.0).collect();
         assert_eq!(slots, [0, 35, 100, 103, 150]);
         assert_eq!(level_slots(&level, NativeInventoryKind::Player), s);
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn provenance_a_stack_moved_out_of_a_sealed_file_is_a_move() {
+        use horizon_core::provenance::{Census, Held, Loaded, Location, Origin, Pass, Place};
+
+        with_guests(|game| {
+            let dir = tempfile::tempdir().unwrap();
+            game.world_root = dir.path().to_owned();
+            let ledger = tempfile::tempdir().unwrap();
+            let Loaded::Active(sink) = horizon_antidupe::load_from_server_toml(
+                "[antidupe]\nenabled=true\nmode='quarantine'\nlog=''",
+                ledger.path(),
+            ) else {
+                panic!("expected quarantine ledger")
+            };
+            let mut totem = stack("minecraft:totem_of_undying", 1);
+            totem.stack_id = StackId::from_raw(sink.reserve(1).start);
+            let mut level = Level::default();
+            let mut ender = vec![None; 27];
+            ender[0] = Some(totem.clone());
+            set_level_slots(&mut level, NativeInventoryKind::Ender, ender);
+            let file = playerdata::path(dir.path(), 42);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            with_disk_codec(|| write_dat(&file, level.player_tag())).unwrap();
+            // Player 42 was on the server once: the ledger sealed their file with the totem.
+            let held = [Held {
+                at: Location::EnderChest {
+                    player: 42,
+                    slot: 0,
+                },
+                id: totem.stack_id,
+                item: totem.item.clone(),
+                count: 1,
+                max: 1,
+                origin: Origin::Kept,
+            }];
+            for pass in [Pass::Load, Pass::Save, Pass::Unload] {
+                sink.census(&Census {
+                    tick: 1,
+                    pass,
+                    place: Place::Player(42),
+                    held: &held,
+                });
+            }
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .set_provenance(Some(sink.clone()));
+
+            let from = (42, NativeInventoryKind::Ender, 0);
+            let to = (12, NativeInventoryKind::Ender);
+            game.move_inventory_stack(from, to, |stack| Ok(stack.stack_id == totem.stack_id))
+                .unwrap();
+            // Guest 12's turn ends: the ledger sees the totem in their ender chest.
+            let index = game.guest_index(12).unwrap();
+            let max = |stack: &ItemStack| stack.max_stack_size(world_items!(game));
+            game.lan.as_mut().unwrap().hub.provenance_turn(index, &max);
+            let mut alerts = Vec::new();
+            sink.alerts(&mut alerts);
+            assert!(alerts.is_empty(), "{alerts:#?}");
+            let received = game.lan.as_ref().unwrap().hub.guest(12).unwrap().ender_items[0].clone();
+            assert_eq!(received.unwrap().stack_id, totem.stack_id);
+        });
     }
 
     #[test]

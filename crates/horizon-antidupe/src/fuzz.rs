@@ -2391,7 +2391,7 @@ impl Harness {
         };
         self.count("reopen_recovered");
         if let Some(expected) = expected {
-            let recovered = ledger.with_state(|state| digest(state, true));
+            let recovered = ledger.replayed(|state| digest(state, true));
             assert_eq!(
                 recovered, expected,
                 "the reopened store is not the state at the last whole batch"

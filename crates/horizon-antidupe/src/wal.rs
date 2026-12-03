@@ -278,6 +278,7 @@ fn open_inner(
         Err(err) if err.kind() == io::ErrorKind::NotFound => (State::new(instance), 0),
         Err(err) => return Err(err),
     };
+    state.checkpoint_high_water = state.high_water_seq;
     let mut file = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -532,7 +533,7 @@ enum Work {
     Checkpoint {
         state: Box<State>,
         shutdown: bool,
-        ack: mpsc::Sender<io::Result<Vec<u64>>>,
+        ack: mpsc::Sender<io::Result<(Vec<u64>, u64)>>,
     },
 }
 
@@ -563,7 +564,7 @@ pub(crate) struct Writer {
     join: Option<JoinHandle<()>>,
     health: Arc<Mutex<WriterHealth>>,
     history: History,
-    checkpoint: Option<Receiver<io::Result<Vec<u64>>>>,
+    checkpoint: Option<Receiver<io::Result<(Vec<u64>, u64)>>>,
 }
 
 impl Writer {
@@ -667,10 +668,11 @@ impl Writer {
     pub(crate) fn collect_checkpoint(&mut self, state: &mut State) {
         if let Some(reply) = &self.checkpoint {
             match reply.try_recv() {
-                Ok(Ok(compacted)) => {
+                Ok(Ok((compacted, mark))) => {
                     for id in compacted {
                         state.terminal.remove(&id);
                     }
+                    state.checkpoint_high_water = state.checkpoint_high_water.max(mark);
                 }
                 Err(mpsc::TryRecvError::Empty) => return,
                 _ => {}
@@ -717,7 +719,7 @@ impl Writer {
         &self,
         state: &State,
         shutdown: bool,
-    ) -> io::Result<Receiver<io::Result<Vec<u64>>>> {
+    ) -> io::Result<Receiver<io::Result<(Vec<u64>, u64)>>> {
         let (ack, reply) = mpsc::channel();
         self.send(Work::Checkpoint {
             state: Box::new(state.for_checkpoint()),
@@ -918,7 +920,7 @@ fn run_writer(
                             .filter(|id| StackId::from_raw(*id).instance() == state.instance)
                             .collect();
                         index_writer.refresh();
-                        let _ = ack.send(Ok(compacted));
+                        let _ = ack.send(Ok((compacted, state.high_water_seq)));
                     }
                     Err(err) => {
                         report("checkpoint", &err);

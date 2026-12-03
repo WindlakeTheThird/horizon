@@ -17,6 +17,7 @@ pub(in crate::game) struct PlayerObservation {
     pickup: Option<(u32, u128)>,
     blocks: Vec<(i32, i32, i32)>,
     mount: Option<(u32, u128)>,
+    holder: Option<(u32, u128)>,
     pub(in crate::game) closed: bool,
     pub(in crate::game) consumed_inputs: bool,
     pub(in crate::game) mint: MintSource,
@@ -217,6 +218,7 @@ impl Game<'_> {
             pickup,
             blocks: Vec::new(),
             mount: None,
+            holder: None,
             closed: false,
             consumed_inputs: false,
             mint: MintSource::Unattributed,
@@ -311,6 +313,37 @@ impl Game<'_> {
         self.provenance_player_after_with(observation, cause, None, |view| {
             provenance_menu_inputs(view, player, slots)
         });
+    }
+
+    /// Guest `conn`'s stacks and those of the armor stand or item frame `id`, before a use of
+    /// the guest's hand on it swaps a stack between the two. None for any other target.
+    pub(in crate::game) fn provenance_holder_before(
+        &mut self,
+        conn: u32,
+        id: i32,
+    ) -> Option<PlayerObservation> {
+        if !self.provenance_on() {
+            return None;
+        }
+        let id = u32::try_from(id).ok()?;
+        let stands = self.armor_stands.iter().any(|stand| stand.id == id);
+        if !stands && !self.item_frames.iter().any(|frame| frame.id == id) {
+            return None;
+        }
+        let mut observation = self.provenance_player_before(conn, None)?;
+        let uuid = self.provenance_entity_uuid(id);
+        let max = |stack: &ItemStack| stack.max_stack_size(world_items!(self));
+        let host = self.lan.as_mut()?.hub.provenance_host_mut()?;
+        let mut view = host.snapshot(&max);
+        provenance_holder(
+            &mut view,
+            (id, uuid),
+            &mut self.armor_stands,
+            &mut self.item_frames,
+        );
+        observation.before.extend(view.finish());
+        observation.holder = Some((id, uuid));
+        Some(observation)
     }
 
     pub(in crate::game) fn provenance_mount_before(
@@ -427,6 +460,14 @@ impl Game<'_> {
                         && let Some(mob) = self.mobs.iter_mut().find(|mob| mob.id == id)
                     {
                         provenance_mount(view, uuid, mob);
+                    }
+                    if let Some(holder) = before.holder {
+                        provenance_holder(
+                            view,
+                            holder,
+                            &mut self.armor_stands,
+                            &mut self.item_frames,
+                        );
                     }
                     for item in self.dropped.iter_mut() {
                         if let Some(&uuid) = locations.get(&item.id) {
@@ -997,6 +1038,24 @@ impl Game<'_> {
         hand: Hand,
         location: [f64; 3],
     ) -> Result<bool, ActionRefused> {
+        // An armor stand or an item frame swaps a stack with the hand: the ledger sees both
+        // sides, so the stack's move off the entity is proven.
+        let observation = self.provenance_holder_before(conn, id);
+        let used = self.guest_interact_unobserved(conn, gi, id, hand, location);
+        if let Some(observation) = observation {
+            self.provenance_player_after(observation, Cause::Place, None);
+        }
+        used
+    }
+
+    fn guest_interact_unobserved(
+        &mut self,
+        conn: u32,
+        gi: usize,
+        id: i32,
+        hand: Hand,
+        location: [f64; 3],
+    ) -> Result<bool, ActionRefused> {
         if self.refuse_quarantined_hand(gi, hand) {
             return Ok(false);
         }
@@ -1299,6 +1358,29 @@ fn provenance_mount(
             },
             stack,
         );
+    }
+}
+
+/// The slots of the armor stand or item frame `id`, as its entity census reports them.
+fn provenance_holder(
+    view: &mut horizon_client::lan::provenance::View<'_>,
+    (id, uuid): (u32, u128),
+    stands: &mut horizon_client::join_seq::JoinList<horizon_client::entities::ArmorStand>,
+    frames: &mut horizon_client::join_seq::JoinList<horizon_client::entities::ItemFrame>,
+) {
+    if let Some(stand) = stands.iter_mut().find(|stand| stand.id == id) {
+        for (slot, stack) in stand.equipment.iter_mut().enumerate() {
+            view.slot(
+                Location::Entity {
+                    uuid,
+                    slot: slot as u16,
+                },
+                stack,
+            );
+        }
+    }
+    if let Some(frame) = frames.iter_mut().find(|frame| frame.id == id) {
+        view.slot(Location::Entity { uuid, slot: 0 }, &mut frame.item);
     }
 }
 
@@ -2035,17 +2117,19 @@ mod display_provenance_tests {
                 stack.map(|stack| (stack.count, stack.stack_id.raw()))
             };
 
-            // One of three: the hand keeps the ID, the item on display has none of its own yet.
+            // One of three: the hand keeps the ID, the item on display gets one of its own.
             let diamonds = take(game, Some(ItemStack::new("minecraft:diamond", 3)));
             assert_ne!(diamonds, 0);
             interact(game, stand, 1.0);
             assert_eq!(hand(game), Some((2, diamonds)));
-            assert_eq!(shown(&game.armor_stands[0].equipment[0]), Some((1, 0)));
+            let one = shown(&game.armor_stands[0].equipment[0]);
+            assert!(matches!(one, Some((1, id)) if id != 0 && id != diamonds), "{one:x?}");
             let emeralds = take(game, Some(ItemStack::new("minecraft:emerald", 2)));
             assert_ne!(emeralds, 0);
             interact(game, frame, 0.5);
             assert_eq!(hand(game), Some((1, emeralds)));
-            assert_eq!(shown(&game.item_frames[0].item), Some((1, 0)));
+            let one = shown(&game.item_frames[0].item);
+            assert!(matches!(one, Some((1, id)) if id != 0 && id != emeralds), "{one:x?}");
 
             // A whole stack takes its ID along.
             let ingot = take(game, Some(ItemStack::new("minecraft:netherite_ingot", 1)));
@@ -2083,6 +2167,34 @@ mod display_provenance_tests {
             take(game, None);
             interact(game, stand, 1.8);
             assert_eq!((hand(game), head(game)), (Some((1, helmet)), None));
+        });
+    }
+
+    /// A stack taken off an armor stand leaves the stand in the ledger too: dropped beside it,
+    /// it is one stack at the next save, not the stand's and the ground's.
+    #[test]
+    #[ignore = "daily"]
+    fn provenance_a_stack_taken_off_a_stand_is_not_still_on_it() {
+        with_displays(|game, sink| {
+            let stand = game.armor_stands[0].id;
+            let ingot = take(game, Some(ItemStack::new("minecraft:netherite_ingot", 1)));
+            assert_ne!(ingot, 0);
+            interact(game, stand, 1.0);
+            assert_eq!(hand(game), None);
+            census(game, sink);
+            interact(game, stand, 1.0);
+            assert_eq!(hand(game), Some((1, ingot)));
+            packet(
+                game,
+                S::PlayerAction(play::PlayerAction {
+                    action: 4,
+                    pos: [0, 0, 0],
+                    direction: 0,
+                    sequence: 1,
+                }),
+            );
+            assert_eq!(hand(game), None);
+            assert!(game.dropped.iter().any(|item| item.stack.stack_id.raw() == ingot));
         });
     }
 

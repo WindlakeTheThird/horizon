@@ -102,7 +102,7 @@ impl Game<'_> {
     }
 
     /// A shutdown callback can panic inside a player's turn too: the players saved after it
-    /// leave that turn out, as a crash's save does.
+    /// are kept as a crash's save keeps them.
     fn keep_players_after_shutdown_panic(&mut self) {
         if let Some(warning) = self.keep_interrupted_players() {
             log::warn!("{warning}");
@@ -115,13 +115,15 @@ impl Game<'_> {
         }
     }
 
-    /// Before a crash's save: a player whose turn the panic interrupted keeps their last
-    /// saved file, not the half-done turn. That is the player still swapped in
+    /// Before a crash's save. A turn the panic ended has written its state back to the
+    /// player's record (`leave_guest`), and that player is saved with the world, from the
+    /// same moment: what they moved between the two is in exactly one save. A player whose
+    /// record holds another state keeps their last saved file: the player still swapped in
     /// (`lan_acting`), one whose record a swap still displaces (`lan_guest_swaps`: an outer
-    /// turn, or a turn the panic hit while it was being entered), or one whose turn wrote its
-    /// state back on the way out (`lan_interrupted_turns`). They are unplaced, so `save_guest`
-    /// skips them. If the network tick lost the hub, only world state can be saved. Returns
-    /// the warning to log.
+    /// turn, or a turn the panic hit while it was being entered or put back), or one whose
+    /// raw turn the panic left open inside another (`lan_interrupted_turns`). They are
+    /// unplaced, so `save_guest` skips them. If the network tick lost the hub, only world
+    /// state can be saved. Returns the warning to log.
     pub(in crate::game) fn keep_interrupted_players(&mut self) -> Option<&'static str> {
         let interrupted: Vec<u32> = self
             .lan_acting

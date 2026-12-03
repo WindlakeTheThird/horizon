@@ -5,8 +5,19 @@
 //! a client carries an ID.
 //!
 //! `ANTIDUPE_FUZZ_STEPS` sets the step count and `ANTIDUPE_FUZZ_SEED` the seed.
-//! `ANTIDUPE_FUZZ_TRACK=all` gives every stack an ID, stackable ones too. A seed fixes the
-//! choices the test makes, not every outcome of the game: two runs of one seed can differ.
+//! `ANTIDUPE_FUZZ_TRACK=all` gives every stack an ID, stackable ones too.
+//!
+//! A seed fixes the whole run: every step draws from a random of its own, made from the seed
+//! and the step's number, the game's unseeded randoms repeat (`random_source::repeat_seeds`),
+//! and the test reads the game's maps in a fixed order. Two runs of one seed print the same
+//! `ANTIDUPE_FUZZ_DIGEST`, in one process or in two. `ANTIDUPE_FUZZ_TRACE` names a file for
+//! every note and every step's state, part by part, and `ANTIDUPE_FUZZ_DUMP` a step whose
+//! state is written there in full.
+//!
+//! A run that fails is shrunk: steps are left out, in parallel runs (`ANTIDUPE_FUZZ_JOBS`),
+//! while the same assertion still fails, and the steps that are left are printed as
+//! `ANTIDUPE_FUZZ_KEEP`, which replays them. `ANTIDUPE_FUZZ_SHRINK=0` skips that.
+//!
 //! For a failure, `ANTIDUPE_FUZZ_LOG` sets how many of the last notes are printed,
 //! `ANTIDUPE_FUZZ_SLOTS` notes every change of a player's slots with the IDs in them, and
 //! `ANTIDUPE_FUZZ_WATCH` names an ID, as a decimal number, whose place and ledger entry are
@@ -24,6 +35,7 @@ use horizon_core::provenance::{
 };
 use std::{
     collections::{BTreeMap, VecDeque},
+    io::Write as _,
     ops::Range,
     sync::{Arc, Mutex, atomic::AtomicUsize, mpsc::Receiver},
 };
@@ -108,8 +120,18 @@ const DISPLAYS: [(&str, (i32, i32, i32), &str, usize); 7] = [
     ("jukebox", (2, 64, 4), "minecraft:music_disc_13", 1),
     ("decorated_pot", (4, 64, 4), "minecraft:diamond", 5),
     ("lectern", (5, 64, 4), "minecraft:written_book", 3),
-    ("chiseled_bookshelf[facing=south]", (6, 64, 4), "minecraft:book", 5),
-    ("oak_shelf[facing=south]", (7, 64, 4), "minecraft:totem_of_undying", 1),
+    (
+        "chiseled_bookshelf[facing=south]",
+        (6, 64, 4),
+        "minecraft:book",
+        5,
+    ),
+    (
+        "oak_shelf[facing=south]",
+        (7, 64, 4),
+        "minecraft:totem_of_undying",
+        1,
+    ),
     (POWERED_SHELF, (3, 64, 4), "minecraft:totem_of_undying", 1),
 ];
 /// A shelf over a block of redstone, which swaps its slots with the last three of the hotbar.
@@ -117,7 +139,10 @@ const POWERED_SHELF: &str = "oak_shelf[facing=south,powered=true]";
 /// What the villager sells: the payment, one stack or two, and the result.
 const OFFERS: [(&[(&str, u32)], (&str, u32)); 4] = [
     (&[("minecraft:diamond", 2)], ("minecraft:emerald", 1)),
-    (&[("minecraft:totem_of_undying", 1)], ("minecraft:diamond", 3)),
+    (
+        &[("minecraft:totem_of_undying", 1)],
+        ("minecraft:diamond", 3),
+    ),
     (
         &[("minecraft:netherite_ingot", 2), ("minecraft:coal", 1)],
         ("minecraft:elytra", 1),
@@ -226,6 +251,8 @@ enum Owner {
     Ground(u32),
     /// An armor stand or an item frame.
     Entity(u32),
+    /// What a mob carries: a donkey's chest, its saddle, a villager's inventory.
+    Mob(u32),
 }
 
 /// What the armor stands and the item frames hold.
@@ -239,6 +266,18 @@ fn displayed(game: &Game<'_>) -> Vec<(Owner, ItemStack)> {
         item.map(|stack| (Owner::Entity(frame.id), stack.clone()))
     });
     stands.chain(frames).collect()
+}
+
+/// What the mobs carry: a donkey's chest, what they wear and hold, their inventories.
+fn mob_stacks(game: &Game<'_>) -> Vec<(Owner, ItemStack)> {
+    let mut out = Vec::new();
+    for mob in &game.mobs {
+        let chest = mob.extra.items.iter().flatten();
+        let worn = mob.extra.equipment.iter().flatten();
+        let stacks = chest.chain(worn).chain(&mob.extra.inventory);
+        out.extend(stacks.map(|stack| (Owner::Mob(mob.id), stack.clone())));
+    }
+    out
 }
 
 /// A held ID's holder and the whole top-level stack around it.
@@ -291,10 +330,13 @@ fn placed(game: &Game<'_>) -> Vec<(Owner, String, ItemStack)> {
 }
 
 /// What the blocks keep: the stacks of their block entities, and the one a decorated pot
-/// has in its saved data.
+/// has in its saved data. The blocks come in the order of their places, not in the order of
+/// the map that keeps them, which changes from run to run.
 fn block_stacks(game: &Game<'_>) -> Vec<((i32, i32, i32), ItemStack)> {
     let mut out = Vec::new();
-    for (&pos, entity) in &game.world.block_entities {
+    let mut entities: Vec<_> = game.world.block_entities.iter().collect();
+    entities.sort_by_key(|(pos, _)| **pos);
+    for (&pos, entity) in entities {
         out.extend(entity.contents().into_iter().map(|stack| (pos, stack)));
     }
     // A guest places a pot too, when a pot is the block in their hand.
@@ -326,6 +368,7 @@ fn stacks(game: &Game<'_>) -> Vec<(Owner, ItemStack)> {
         out.push((Owner::Ground(item.id), item.stack.clone()));
     }
     out.extend(displayed(game));
+    out.extend(mob_stacks(game));
     for kind in [NativeInventoryKind::Player, NativeInventoryKind::Ender] {
         let away = game.native_inventory(AWAY, kind).unwrap();
         out.extend(
@@ -335,7 +378,9 @@ fn stacks(game: &Game<'_>) -> Vec<(Owner, ItemStack)> {
                 .map(|stack| (Owner::Away, stack)),
         );
     }
-    for (&conn, menus) in &game.lan.as_ref().unwrap().menus {
+    let mut open: Vec<_> = game.lan.as_ref().unwrap().menus.iter().collect();
+    open.sort_by_key(|(conn, _)| **conn);
+    for (&conn, menus) in open {
         let station = menus.station.as_ref().map(|station| &*station.menu);
         let table = menus.crafting.table.as_ref().map(|(_, _, menu, _)| &**menu);
         for menu in station.into_iter().chain(table) {
@@ -394,7 +439,7 @@ fn kept(game: &Game<'_>) -> Kept {
     for item in &game.dropped {
         add(&item.stack, &mut kept);
     }
-    for (_, stack) in displayed(game) {
+    for (_, stack) in displayed(game).into_iter().chain(mob_stacks(game)) {
         add(&stack, &mut kept);
     }
     for kind in [NativeInventoryKind::Player, NativeInventoryKind::Ender] {
@@ -421,7 +466,10 @@ fn kept(game: &Game<'_>) -> Kept {
 }
 
 /// The trade a guest has open with the villager: two payment slots and the result.
-fn trading<'a>(game: &'a Game<'_>, conn: u32) -> Option<&'a crate::game::lan_trading::GuestMerchant> {
+fn trading<'a>(
+    game: &'a Game<'_>,
+    conn: u32,
+) -> Option<&'a crate::game::lan_trading::GuestMerchant> {
     let play = game.lan.as_ref().unwrap().play.get(&conn)?;
     play.merchant.as_ref()
 }
@@ -435,6 +483,8 @@ fn window(game: &Game<'_>, conn: u32) -> (i32, i32, usize) {
         (menu.window, menu.state, menu.size)
     } else if let Some(trade) = trading(game, conn) {
         (trade.window, 0, 3)
+    } else if let Some(mount) = (host.play.get(&conn)).and_then(|play| play.mount_window.as_ref()) {
+        (mount.window, 0, mount.own_slots())
     } else if let Some(station) = menus.and_then(|menus| menus.station.as_ref()) {
         (station.window, 0, station.menu.slot_count() - 36)
     } else if let Some((window, state, menu, _)) =
@@ -480,11 +530,30 @@ struct Fuzz {
     watch: Option<(u64, String)>,
     /// The entity ID of the villager.
     villager: i32,
+    /// The entity ID of the donkey, while it lives.
+    donkey: Option<u32>,
+    /// The last clicks each guest sent, to send again.
+    clicks: BTreeMap<u32, VecDeque<play::ContainerClick>>,
+    /// What the last save left on the disk.
+    saved: Option<crash::Saved>,
+    /// Something wrote to the disk after the last save.
+    dirty: bool,
+    /// The ledger's folder, and its configuration, for a reopen after a crash.
+    ledger: tempfile::TempDir,
+    toml: String,
+    /// A crash left a stack in two places: the run ends there.
+    ended: bool,
+    /// Where every note and every step's state goes, for a comparison of two runs.
+    trace: Option<std::fs::File>,
+    /// A digest of every note and of the state after every step.
+    digest: u64,
+    /// A run of the shrinker prints nothing of its failure.
+    quiet: bool,
 }
 
 impl Drop for Fuzz {
     fn drop(&mut self) {
-        if std::thread::panicking() {
+        if std::thread::panicking() && !self.quiet {
             eprintln!("gameplay fuzz failed; the last steps were:");
             for line in &self.log {
                 eprintln!("  {line}");
@@ -495,6 +564,10 @@ impl Drop for Fuzz {
 
 impl Fuzz {
     fn note(&mut self, line: String) {
+        self.digest = fnv(self.digest, &line);
+        if let Some(trace) = &mut self.trace {
+            writeln!(trace, "{line}").unwrap();
+        }
         if self.log.len() == self.lines {
             self.log.pop_front();
         }
@@ -516,26 +589,53 @@ impl Fuzz {
 
     fn packet(&mut self, game: &mut Game<'_>, conn: u32, packet: play::Serverbound) {
         self.note(format!("guest{conn} {packet:?}"));
+        let respawn = Self::dead(game, conn)
+            && matches!(
+                packet,
+                play::Serverbound::ClientCommand(play::ClientCommand { action: 0 })
+            );
+        // The hub reads a client's input itself (handlePlayerInput), and the game never sees
+        // it: the keys, and the sneak once the client is loaded.
+        if let play::Serverbound::PlayerInput(input) = &packet {
+            let flags = input.flags;
+            let hub = &mut game.lan.as_mut().unwrap().hub;
+            hub.update_guest(conn, |guest| {
+                guest.input = flags;
+                if guest.client_loaded() {
+                    guest.sneaking = flags & 0x20 != 0;
+                }
+            })
+            .unwrap();
+        }
         game.lan_guest_packet(conn, packet);
+        if respawn && !Self::dead(game, conn) {
+            // They walk back from the world's spawn point to the blocks.
+            let hub = &mut game.lan.as_mut().unwrap().hub;
+            hub.update_guest(conn, |guest| guest.place([3.0, 64.0, 5.0]))
+                .unwrap();
+            Self::client_loaded(game, conn);
+        }
         let index = game.guest_index(conn).unwrap();
         game.observe_finished_guest(index);
     }
 
     fn click(&mut self, game: &mut Game<'_>, conn: u32, slot: i16, button: i8, input: i32) {
         let (container, state, _) = window(game, conn);
-        self.packet(
-            game,
-            conn,
-            play::Serverbound::ContainerClick(play::ContainerClick {
-                container,
-                state,
-                slot,
-                button,
-                input,
-                changed: vec![],
-                carried: None,
-            }),
-        );
+        let click = play::ContainerClick {
+            container,
+            state,
+            slot,
+            button,
+            input,
+            changed: vec![],
+            carried: None,
+        };
+        let sent = self.clicks.entry(conn).or_default();
+        if sent.len() == 8 {
+            sent.pop_front();
+        }
+        sent.push_back(click.clone());
+        self.packet(game, conn, play::Serverbound::ContainerClick(click));
     }
 
     /// A slot of the open window, biased to the slots that hold something held.
@@ -1084,9 +1184,25 @@ impl Fuzz {
                 let guest = game.lan.as_ref().unwrap().hub.guest(conn).unwrap();
                 let hand = guest.inventory[guest.selected].iter().flat_map(ids);
                 let held = hand.into_iter().any(|id| self.held.contains_key(&id));
+                let villager = game.mobs.iter().find(|mob| mob.id as i32 == self.villager);
+                let offers = villager.and_then(|mob| mob.extra.trade.as_ref());
+                let offers = offers.map(|trader| trader.offers.len());
+                let at = villager.map(|mob| (mob.bounds(), mob.alive()));
+                let hand = guest.inventory[guest.selected]
+                    .as_ref()
+                    .map(|stack| &stack.item);
                 assert!(
                     held || Self::dead(game, conn) || trading(game, other).is_some(),
-                    "the villager does not trade with guest{conn}"
+                    "the villager does not trade with guest{conn}: its offers {offers:?}, its box and \
+                     life {at:?}, the hand {hand:?}; the guest at {:?} in {}, mode {}, menu {:?}, \
+                     placed {}, mounted {:?}",
+                    guest.position,
+                    guest.dimension,
+                    guest.game_mode,
+                    guest.menu.as_ref().map(|menu| menu.window),
+                    guest.placed,
+                    (game.lan.as_ref().unwrap().play.get(&conn))
+                        .map(|play| play.mount_window.as_ref().map(|mount| mount.window)),
                 );
                 return;
             }
@@ -1216,6 +1332,19 @@ impl Fuzz {
         }
     }
 
+    /// The client of guest `conn` says it shows the level (handleAcceptPlayerLoad), as a real
+    /// one does after a join or a respawn. The hub drops a client's uses and interactions until
+    /// then, and its input's sneak, but the fuzz's packets don't pass through the hub.
+    pub(super) fn client_loaded(game: &mut Game<'_>, conn: u32) {
+        let hub = &mut game.lan.as_mut().unwrap().hub;
+        hub.update_guest(conn, |guest| {
+            guest.loaded = true;
+            guest.loading = false;
+            guest.load_timeout = 0;
+        })
+        .unwrap();
+    }
+
     fn respawn(&mut self, game: &mut Game<'_>, conn: u32) {
         self.packet(
             game,
@@ -1223,10 +1352,6 @@ impl Fuzz {
             play::Serverbound::ClientCommand(play::ClientCommand { action: 0 }),
         );
         assert!(!Self::dead(game, conn));
-        // They walk back from the world's spawn point to the blocks.
-        let hub = &mut game.lan.as_mut().unwrap().hub;
-        hub.update_guest(conn, |guest| guest.place([3.0, 64.0, 5.0]))
-            .unwrap();
         self.count("respawn");
     }
 
@@ -1305,7 +1430,7 @@ impl Fuzz {
         if self.drags.contains_key(&conn) && self.rng.chance(55) {
             return self.drag_packet(game, conn);
         }
-        match self.rng.below(186) {
+        match self.rng.below(212) {
             0..=8 => {
                 let (item, max) = ITEMS[self.rng.below(ITEMS.len())];
                 let count = 1 + self.rng.below(max.min(12) as usize);
@@ -1575,6 +1700,11 @@ impl Fuzz {
             97..=99 => {
                 let index = game.guest_index(conn).unwrap();
                 game.observe_finished_guest(index);
+                // The server's tick closes the menus no longer in reach.
+                if self.rng.chance(50) {
+                    game.lan_containers_tick();
+                    game.tick_lan_mount_menus();
+                }
                 self.count("turn");
             }
             100..=105 => {
@@ -1685,7 +1815,13 @@ impl Fuzz {
                 }
             }
             125..=127 => self.rejoin(game, conn),
-            _ => self.chunk_reload(game),
+            185 => self.chunk_reload(game),
+            186..=193 => self.hostile(game, conn),
+            194..=199 => self.shared(game),
+            200..=203 => self.donkey(game, conn),
+            204..=205 => self.wander(game, conn),
+            206..=209 => self.save_all(game),
+            _ => self.crash(game),
         }
     }
 
@@ -1708,6 +1844,8 @@ impl Fuzz {
         let slot = filled[self.rng.below(filled.len())];
         let expected = slots[slot].clone().unwrap();
         let moved = game.native_move_stack((from, from_kind, slot), &expected, (to, to_kind));
+        // The away player's file is written at once.
+        self.dirty |= moved.is_ok() && (from == AWAY || to == AWAY);
         self.note(format!(
             "mod moves player {from} {from_kind:?}[{slot}] to player {to} {to_kind:?}: {moved:?}"
         ));
@@ -1763,6 +1901,7 @@ impl Fuzz {
         let mut guest = game.lan.as_mut().unwrap().hub.guests.take_for_save(index);
         game.take_parent_vehicle(&mut guest);
         game.save_guest(&mut guest);
+        self.dirty = true;
         let hub = &mut game.lan.as_mut().unwrap().hub;
         hub.guests.insert(index, guest);
         hub.update_guest(conn, |guest| {
@@ -1773,6 +1912,7 @@ impl Fuzz {
         })
         .unwrap();
         game.lan_guest_joined(conn, &[], [3.0, 64.0, 5.0]);
+        Self::client_loaded(game, conn);
         let index = game.guest_index(conn).unwrap();
         game.observe_finished_guest(index);
         Self::same_identities(game, &before, &format!("a leave and join of guest{conn}"));
@@ -1789,8 +1929,8 @@ impl Fuzz {
         let resident = game.world.chunks.get(&(0, 0)).unwrap();
         let chunks = game.with_entities([resident]);
         let (registry, biomes) = (game.pack.assets.registry, game.res.biomes());
-        game.save.set_provenance(true);
         game.save.save(&chunks, registry, biomes).unwrap();
+        self.dirty = true;
         let mut loaded = game.save.load(0, 0, registry, biomes).unwrap();
         game.world.block_entities.clear();
         game.world.install_chunk_block_entities(&mut loaded);
@@ -1841,7 +1981,10 @@ impl Fuzz {
             .collect();
         // Half of the holds go to what no player carries, where machines and pickups reach.
         let loose = |(owner, _): &(Owner, u64)| {
-            matches!(owner, Owner::Block(_) | Owner::Ground(_) | Owner::Entity(_))
+            matches!(
+                owner,
+                Owner::Block(_) | Owner::Ground(_) | Owner::Entity(_) | Owner::Mob(_)
+            )
         };
         if self.rng.chance(50) && candidates.iter().any(loose) {
             candidates.retain(loose);
@@ -1859,6 +2002,7 @@ impl Fuzz {
             Owner::Ground(_) => "hold_on_the_ground",
             Owner::Entity(_) => "hold_on_a_display",
             Owner::Guest(_) | Owner::Away => "hold_with_a_player",
+            Owner::Mob(_) => "hold_with_a_mob",
         });
         let tick = game.lan.as_ref().unwrap().hub.ticks;
         let query = Query::Quarantine(StackId::from_raw(id));
@@ -1890,12 +2034,15 @@ impl Fuzz {
     }
 
     fn check(&mut self, game: &mut Game<'_>) {
+        if self.ended {
+            return;
+        }
         let hub = &mut game.lan.as_mut().unwrap().hub;
         hub.drain_provenance_alerts();
         hub.ticks += 1;
         let alerts = std::mem::take(&mut *self.sink.alerts.lock().unwrap());
         if !alerts.is_empty() {
-            let tick = hub.ticks;
+            let tick = game.lan.as_ref().unwrap().hub.ticks;
             let entries: Vec<_> = (alerts.iter())
                 .map(|alert| {
                     let query = Query::Trace(alert.id);
@@ -1994,6 +2141,72 @@ impl Fuzz {
     }
 }
 
+/// FNV-1a over a line, carried on from `seed`.
+fn fnv(seed: u64, line: &str) -> u64 {
+    let step = |hash: u64, byte: &u8| (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3);
+    line.as_bytes().iter().chain(b"\n").fold(seed, step)
+}
+
+/// The state a step leaves behind, part by part and in a fixed order, so that the first
+/// step at which two runs of one seed differ names the part that differs.
+fn parts(game: &Game<'_>) -> Vec<(&'static str, String)> {
+    let players = placed(game).into_iter();
+    let players: Vec<_> = players
+        .map(|(owner, slot, stack)| format!("{owner:?} {slot} {stack:?}"))
+        .collect();
+    let blocks: Vec<_> = (block_stacks(game).into_iter())
+        .map(|(pos, stack)| format!("{pos:?} {stack:?}"))
+        .collect();
+    let ground: Vec<_> = (game.dropped.iter())
+        .map(|item| {
+            let (at, speed) = (item.position, item.velocity);
+            let (age, delay) = (item.age, item.pickup_delay);
+            format!("{} {at:?} {speed:?} {age} {delay} {:?}", item.id, item.stack)
+        })
+        .collect();
+    let displays: Vec<_> = (displayed(game).into_iter())
+        .map(|(owner, stack)| format!("{owner:?} {stack:?}"))
+        .collect();
+    let mut away = Vec::new();
+    for kind in [NativeInventoryKind::Player, NativeInventoryKind::Ender] {
+        away.push(format!("{:?}", game.native_inventory(AWAY, kind).unwrap().slots));
+    }
+    let host = game.lan.as_ref().unwrap();
+    let mut menus = Vec::new();
+    for conn in [12, 13] {
+        let (window, state, size) = window(game, conn);
+        menus.push(format!("guest{conn} window {window} state {state} size {size}"));
+        let Some(open) = host.menus.get(&conn) else {
+            continue;
+        };
+        let station = open.station.as_ref().map(|station| &*station.menu);
+        let table = open.crafting.table.as_ref().map(|(_, _, menu, _)| &**menu);
+        for menu in station.into_iter().chain(table) {
+            let slots: Vec<_> = (0..menu.slot_count() - 36).map(|n| menu.slot(n)).collect();
+            menus.push(format!("guest{conn} {slots:?}"));
+        }
+        let trade = trading(game, conn).map(|trade| &trade.slots);
+        menus.push(format!("guest{conn} trade {trade:?}"));
+    }
+    let mobs: Vec<_> = (mob_stacks(game).into_iter())
+        .map(|(owner, stack)| format!("{owner:?} {stack:?}"))
+        .collect();
+    let world = format!(
+        "next entity {} time {}",
+        game.next_entity, game.world.game_time
+    );
+    vec![
+        ("players", players.join("\n")),
+        ("blocks", blocks.join("\n")),
+        ("ground", ground.join("\n")),
+        ("displays", displays.join("\n")),
+        ("mobs", mobs.join("\n")),
+        ("away", away.join("\n")),
+        ("menus", menus.join("\n")),
+        ("world", world),
+    ]
+}
+
 fn custody(game: &Game<'_>, id: u64) -> Option<Custody> {
     stacks(game).into_iter().find_map(|(owner, stack)| {
         let ids = ids(&stack);
@@ -2017,11 +2230,283 @@ fn env(name: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
+/// One run: the seed, how many steps it has and which of them it makes.
+#[derive(Clone)]
+struct Plan {
+    seed: u64,
+    steps: u64,
+    /// The steps to make, in rising order; every step without it.
+    keep: Option<Vec<u64>>,
+    quiet: bool,
+    /// A fault of the test's own, for the test of the shrinker.
+    planted: Option<fn(&Game<'_>) -> bool>,
+}
+
+/// What a run that passed leaves.
+#[derive(Debug)]
+struct Done {
+    digest: u64,
+    wire_bytes: u64,
+    stats: BTreeMap<&'static str, u64>,
+}
+
+/// Where a run failed: the place of the assertion in the source, and its message.
+#[derive(Clone, Debug)]
+struct Failure {
+    at: String,
+    step: u64,
+    message: String,
+}
+
+/// The place of the last panic of every thread that runs a plan.
+static PANICS: Mutex<Vec<(std::thread::ThreadId, String)>> = Mutex::new(Vec::new());
+
+thread_local! {
+    /// This thread runs a plan of the shrinker, whose failures are not printed.
+    static QUIET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs a plan on a thread of its own, with seeds that repeat, and catches its failure.
+fn attempt(plan: Plan) -> Result<Done, Failure> {
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| {
+        let print = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |panic| {
+            let at = panic.location().map(|at| format!("{}:{}", at.file(), at.line()));
+            let thread = std::thread::current().id();
+            let mut panics = PANICS.lock().unwrap_or_else(|poison| poison.into_inner());
+            panics.retain(|(other, _)| *other != thread);
+            panics.push((thread, at.unwrap_or_default()));
+            drop(panics);
+            if !QUIET.with(std::cell::Cell::get) {
+                print(panic);
+            }
+        }));
+    });
+    let step = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let (at_step, seed, quiet) = (step.clone(), plan.seed, plan.quiet);
+    // The game's turns are deep: the stack of a test's thread is not enough for every one.
+    let thread = std::thread::Builder::new().stack_size(64 << 20);
+    let thread = thread.spawn(move || {
+        QUIET.with(|flag| flag.set(quiet));
+        horizon_client::random_source::repeat_seeds(seed as i64, || run(&plan, &at_step))
+    });
+    let thread = thread.unwrap();
+    let id = thread.thread().id();
+    thread.join().map_err(|panic| {
+        let message = (panic.downcast_ref::<String>().cloned())
+            .or_else(|| panic.downcast_ref::<&str>().map(|text| (*text).to_owned()));
+        let mut panics = PANICS.lock().unwrap_or_else(|poison| poison.into_inner());
+        let at = panics.iter().position(|(thread, _)| *thread == id);
+        Failure {
+            at: at.map(|at| panics.swap_remove(at).1).unwrap_or_default(),
+            step: step.load(std::sync::atomic::Ordering::Relaxed),
+            message: message.unwrap_or_default(),
+        }
+    })
+}
+
+/// The fewest steps of a failed run that still fail at the same assertion, found by leaving
+/// out ever smaller parts of them (delta debugging), `jobs` runs at a time.
+fn shrink(plan: &Plan, failure: &Failure, jobs: usize) -> Vec<u64> {
+    let all = plan.keep.clone();
+    let mut keep = all.unwrap_or_else(|| (0..plan.steps).collect());
+    keep.retain(|step| *step <= failure.step);
+    let mut parts = 2;
+    let mut runs = 0;
+    while keep.len() >= 2 {
+        let size = keep.len().div_ceil(parts);
+        // Each candidate leaves one part out.
+        let candidates: Vec<Vec<u64>> = (0..keep.len().div_ceil(size))
+            .map(|part| {
+                let (from, to) = (part * size, (part * size + size).min(keep.len()));
+                [&keep[..from], &keep[to..]].concat()
+            })
+            .collect();
+        let mut found = None;
+        for batch in candidates.chunks(jobs.max(1)) {
+            let results: Vec<_> = std::thread::scope(|scope| {
+                let runs: Vec<_> = (batch.iter())
+                    .map(|candidate| {
+                        let plan = Plan {
+                            keep: Some(candidate.clone()),
+                            quiet: true,
+                            ..plan.clone()
+                        };
+                        scope.spawn(move || attempt(plan))
+                    })
+                    .collect();
+                runs.into_iter().map(|run| run.join().unwrap()).collect()
+            });
+            runs += batch.len();
+            // The first that fails in the list's order, so that a shrink repeats too.
+            let same = |result: &Result<Done, Failure>| {
+                result.as_ref().is_err_and(|other| other.at == failure.at)
+            };
+            if let Some(at) = results.iter().position(same) {
+                found = Some(batch[at].clone());
+                break;
+            }
+        }
+        match found {
+            Some(candidate) => {
+                keep = candidate;
+                parts = (parts - 1).max(2);
+            }
+            None if size == 1 => break,
+            None => parts = (parts * 2).min(keep.len()),
+        }
+        eprintln!("shrinking: {} steps left after {runs} runs", keep.len());
+    }
+    keep
+}
+
+fn list(steps: &[u64]) -> String {
+    let steps: Vec<_> = steps.iter().map(u64::to_string).collect();
+    steps.join(",")
+}
+
 #[test]
 #[ignore = "daily"]
 fn provenance_fuzz_real_play_keeps_custody_and_raises_no_false_alert() {
     let seed = env("ANTIDUPE_FUZZ_SEED", 1);
     let steps = env("ANTIDUPE_FUZZ_STEPS", 400);
+    let keep = std::env::var("ANTIDUPE_FUZZ_KEEP").ok().map(|keep| {
+        let steps = keep.split(',').filter(|step| !step.is_empty());
+        steps.map(|step| step.trim().parse().unwrap()).collect()
+    });
+    let replay = keep.is_some();
+    let plan = Plan {
+        seed,
+        steps,
+        keep,
+        quiet: false,
+        planted: None,
+    };
+    let track = std::env::var("ANTIDUPE_FUZZ_TRACK").unwrap_or("valuables".into());
+    let done = match attempt(plan.clone()) {
+        Ok(done) => done,
+        Err(failure) => {
+            let Failure { at, step, message } = &failure;
+            if !replay && env("ANTIDUPE_FUZZ_SHRINK", 1) != 0 {
+                let keep = shrink(&plan, &failure, env("ANTIDUPE_FUZZ_JOBS", 4) as usize);
+                println!(
+                    "ANTIDUPE_FUZZ_SHRUNK seed={seed} track={track} at={at} steps={} \
+                     replay with ANTIDUPE_FUZZ_SEED={seed} ANTIDUPE_FUZZ_KEEP={}",
+                    keep.len(),
+                    list(&keep)
+                );
+            }
+            panic!("seed {seed} failed at step {step}, {at}: {message}");
+        }
+    };
+    println!("ANTIDUPE_FUZZ_DIGEST seed={seed} steps={steps} {:016x}", done.digest);
+    println!(
+        "ANTIDUPE_GAMEPLAY_FUZZ track={track} seed={seed} steps={steps} wire_bytes={} {:?}",
+        done.wire_bytes, done.stats
+    );
+    // A long run reaches every kind of step: the rarest comes up six times in 2000 steps.
+    if steps >= 8_000 && !replay {
+        for name in EVERY_KIND {
+            assert!(
+                done.stats.get(name).is_some_and(|&n| n > 0),
+                "{name} never ran"
+            );
+        }
+        assert!(done.wire_bytes > 0);
+    }
+}
+
+/// One seed gives one run: twice at the same time in one process, with every step or with
+/// the list of all of them, and another seed gives another run.
+#[test]
+#[ignore = "daily"]
+fn provenance_fuzz_repeats_a_seed() {
+    let plan = |seed, keep| Plan {
+        seed,
+        steps: 300,
+        keep,
+        quiet: false,
+        planted: None,
+    };
+    let plans = [
+        plan(7, None),
+        plan(7, None),
+        plan(7, Some((0..300).collect())),
+        plan(8, None),
+    ];
+    let digests: Vec<u64> = std::thread::scope(|scope| {
+        let runs: Vec<_> = (plans.into_iter())
+            .map(|plan| scope.spawn(move || attempt(plan).map(|done| done.digest)))
+            .collect();
+        let digests = runs.into_iter().map(|run| run.join().unwrap().unwrap());
+        digests.collect()
+    });
+    assert_eq!(digests[0], digests[1], "one seed gave two runs");
+    assert_eq!(digests[0], digests[2], "the list of every step gave another run");
+    assert_ne!(digests[0], digests[3], "two seeds gave one run");
+}
+
+#[path = "provenance_fuzz/crash.rs"]
+mod crash;
+#[path = "provenance_fuzz/hostile.rs"]
+mod hostile;
+#[path = "provenance_fuzz/teardown.rs"]
+mod teardown;
+
+fn a_stack_on_the_ground(game: &Game<'_>) -> bool {
+    game.dropped.iter().any(|item| item.stack.count > 1)
+}
+
+/// A fault of the test's own, that a stack of more than one item lies on the ground, is
+/// shrunk to the few steps that put it there, and those steps replay it.
+#[test]
+#[ignore = "daily"]
+fn provenance_fuzz_shrinks_a_failure_to_a_few_steps_that_replay_it() {
+    // The first seed that drops a stack before a crash's duplicate ends its run.
+    let (plan, failure) = (1..=32)
+        .find_map(|seed| {
+            let plan = Plan {
+                seed,
+                steps: 400,
+                keep: None,
+                quiet: true,
+                planted: Some(a_stack_on_the_ground),
+            };
+            let failure = attempt(plan.clone()).err()?;
+            (failure.message == "the planted fault").then_some((plan, failure))
+        })
+        .expect("no seed dropped a stack in 400 steps");
+    let keep = shrink(&plan, &failure, 4);
+    println!(
+        "ANTIDUPE_FUZZ_SHRUNK seed {} from {} steps to {keep:?}",
+        plan.seed,
+        failure.step + 1
+    );
+    assert!(keep.len() <= 4, "{keep:?}");
+    for _ in 0..2 {
+        let replay = Plan {
+            keep: Some(keep.clone()),
+            ..plan.clone()
+        };
+        let again = attempt(replay).expect_err("the shrunk steps pass");
+        assert_eq!((again.at.as_str(), again.step), (&*failure.at, *keep.last().unwrap()));
+    }
+    // One step less no longer fails.
+    for left_out in 0..keep.len() {
+        let mut fewer = keep.clone();
+        fewer.remove(left_out);
+        let replay = Plan {
+            keep: Some(fewer),
+            ..plan.clone()
+        };
+        assert!(!attempt(replay).is_err_and(|other| other.at == failure.at));
+    }
+}
+
+fn run(plan: &Plan, at_step: &std::sync::atomic::AtomicU64) -> Done {
+    let (seed, steps) = (plan.seed, plan.steps);
+    let mut done = None;
     with_guests(|game| {
         game.build_registries();
         game.set_allow_commands(true);
@@ -2124,7 +2609,8 @@ fn provenance_fuzz_real_play_keeps_custody_and_raises_no_false_alert() {
         let toml = format!(
             "[antidupe]\nenabled=true\ntrack='{track}'\nmode='quarantine'\nlog=''\ninstance={INSTANCE}"
         );
-        let Loaded::Active(inner) = horizon_antidupe::load_from_server_toml(&toml, scratch.path())
+        let ledger = tempfile::tempdir().unwrap();
+        let Loaded::Active(inner) = horizon_antidupe::load_from_server_toml(&toml, ledger.path())
         else {
             panic!("expected quarantine ledger")
         };
@@ -2132,6 +2618,8 @@ fn provenance_fuzz_real_play_keeps_custody_and_raises_no_false_alert() {
             inner,
             alerts: Mutex::default(),
         });
+        // As a dedicated server with the ledger on: the saves keep the stacks' IDs.
+        game.save.set_provenance(true);
         let hub = &mut game.lan.as_mut().unwrap().hub;
         hub.set_provenance(Some(sink.clone()));
         let mut wire = Vec::new();
@@ -2145,8 +2633,10 @@ fn provenance_fuzz_real_play_keeps_custody_and_raises_no_false_alert() {
         }
         game.refresh_provenance_commands();
 
+        // Every step has a random of its own, so that a step left out moves no other.
+        let base = Rng(seed).next();
         let mut fuzz = Fuzz {
-            rng: Rng(seed),
+            rng: Rng(base),
             sink,
             wire,
             held: BTreeMap::new(),
@@ -2169,89 +2659,140 @@ fn provenance_fuzz_real_play_keeps_custody_and_raises_no_false_alert() {
                 .and_then(|id| id.parse().ok())
                 .map(|id| (id, String::new())),
             villager,
+            trace: (std::env::var_os("ANTIDUPE_FUZZ_TRACE"))
+                .filter(|_| !plan.quiet)
+                .map(|path| std::fs::File::create(path).unwrap()),
+            digest: 0,
+            quiet: plan.quiet,
+            donkey: None,
+            clicks: BTreeMap::new(),
+            saved: None,
+            dirty: false,
+            ledger,
+            toml,
+            ended: false,
         };
+        // Guests may not use the creative inventory's packets.
+        for conn in [12, 13] {
+            assert!(
+                !game
+                    .lan
+                    .as_ref()
+                    .unwrap()
+                    .hub
+                    .guest(conn)
+                    .unwrap()
+                    .creative()
+            );
+            Fuzz::client_loaded(game, conn);
+        }
+        fuzz.summon_donkey(game);
+        let dump = (std::env::var("ANTIDUPE_FUZZ_DUMP").ok()).and_then(|step| step.parse().ok());
         // The two halves open as one large chest.
         assert!(game.lan_open_container(12, DOUBLE[0]));
         assert_eq!(window(game, 12).2, 54);
         game.guest_close_menus_and_tell(12);
-        for step in 0..steps {
+        let kept: Vec<u64> = match &plan.keep {
+            Some(keep) => keep.iter().copied().filter(|step| *step < steps).collect(),
+            None => (0..steps).collect(),
+        };
+        for step in kept {
+            at_step.store(step, std::sync::atomic::Ordering::Relaxed);
+            fuzz.rng = Rng(base ^ step.wrapping_mul(0xd134_2543_de82_ef95));
             fuzz.note(format!("step {step}"));
             fuzz.step(game);
             fuzz.check(game);
-        }
-        println!(
-            "ANTIDUPE_GAMEPLAY_FUZZ track={track} seed={seed} steps={steps} wire_bytes={} {:?}",
-            fuzz.wire_bytes, fuzz.stats
-        );
-        // A long run reaches every kind of step: the rarest comes up six times in 2000 steps.
-        if steps >= 8_000 {
-            for name in [
-                "give",
-                "give_filled",
-                "steps_that_moved_a_stack",
-                "click_pickup",
-                "click_quick_move",
-                "click_swap",
-                "click_throw",
-                "click_pickup_all",
-                "click_quick_craft",
-                "open_menu",
-                "close_menu",
-                "drop",
-                "swap_hands",
-                "pickup",
-                "furnace_tick",
-                "save_load",
-                "hold_top_level",
-                "hold_nested",
-                "release",
-                "steps_with_a_hold",
-                "use_item",
-                "use_item_on",
-                "native_move",
-                "command_clear",
-                "command_clone",
-                "leave_and_join",
-                "packets_scanned_at_a_join",
-                "chunk_save_and_load",
-                "hopper_ticks",
-                "ground_ticks",
-                "hold_in_a_block",
-                "hold_on_the_ground",
-                "native_move_to_a_file",
-                "native_move_from_a_file",
-                "brewing_tick",
-                "crafter_tick",
-                "use_on_a_station",
-                "opened_a_station",
-                "steps_checked_for_conservation",
-                "drop_one",
-                "swapped_hands",
-                "click_quick_craft_over_steps",
-                "click_quick_craft_out_of_order",
-                "opened_the_ender_chest",
-                "opened_the_large_chest",
-                "opened_a_dropper",
-                "opened_a_hopper",
-                "opened_the_furnace",
-                "dispense",
-                "craft",
-                "station_work",
-                "place_recipe",
-                "interact",
-                "select_bundle_item",
-                "use_on_a_display",
-                "attack",
-                "opened_a_trade",
-                "select_trade",
-                "traded",
-            ] {
-                assert!(
-                    fuzz.stats.get(name).is_some_and(|&n| n > 0),
-                    "{name} never ran"
-                );
+            if plan.planted.is_some_and(|planted| planted(game)) {
+                panic!("the planted fault");
             }
-            assert!(fuzz.wire_bytes > 0);
+            if fuzz.ended {
+                fuzz.note(format!("the run ends at step {step}"));
+                break;
+            }
+            let parts = parts(game);
+            let state: Vec<_> = (parts.iter())
+                .map(|(name, part)| format!("{name}={:016x}", fnv(0, part)))
+                .collect();
+            let rng = fuzz.rng.0;
+            let line = format!("state {step} rng={rng:016x} {}", state.join(" "));
+            fuzz.digest = fnv(fuzz.digest, &line);
+            if let Some(trace) = &mut fuzz.trace {
+                writeln!(trace, "{line}").unwrap();
+                if dump == Some(step) {
+                    for (name, part) in &parts {
+                        writeln!(trace, "--- {name}\n{part}").unwrap();
+                    }
+                }
+            }
         }
+        done = Some(Done {
+            digest: fuzz.digest,
+            wire_bytes: fuzz.wire_bytes,
+            stats: std::mem::take(&mut fuzz.stats),
+        });
     });
+    done.unwrap()
 }
+
+/// The kinds of step a long run must reach.
+const EVERY_KIND: [&str; 59] = [
+    "give",
+    "give_filled",
+    "steps_that_moved_a_stack",
+    "click_pickup",
+    "click_quick_move",
+    "click_swap",
+    "click_throw",
+    "click_pickup_all",
+    "click_quick_craft",
+    "open_menu",
+    "close_menu",
+    "drop",
+    "swap_hands",
+    "pickup",
+    "furnace_tick",
+    "save_load",
+    "hold_top_level",
+    "hold_nested",
+    "release",
+    "steps_with_a_hold",
+    "use_item",
+    "use_item_on",
+    "native_move",
+    "command_clear",
+    "command_clone",
+    "leave_and_join",
+    "packets_scanned_at_a_join",
+    "chunk_save_and_load",
+    "hopper_ticks",
+    "ground_ticks",
+    "hold_in_a_block",
+    "hold_on_the_ground",
+    "native_move_to_a_file",
+    "native_move_from_a_file",
+    "brewing_tick",
+    "crafter_tick",
+    "use_on_a_station",
+    "opened_a_station",
+    "steps_checked_for_conservation",
+    "drop_one",
+    "swapped_hands",
+    "click_quick_craft_over_steps",
+    "click_quick_craft_out_of_order",
+    "opened_the_ender_chest",
+    "opened_the_large_chest",
+    "opened_a_dropper",
+    "opened_a_hopper",
+    "opened_the_furnace",
+    "dispense",
+    "craft",
+    "station_work",
+    "place_recipe",
+    "interact",
+    "select_bundle_item",
+    "use_on_a_display",
+    "attack",
+    "opened_a_trade",
+    "select_trade",
+    "traded",
+];
