@@ -1855,7 +1855,7 @@ mod tests {
         for _ in 0..20 {
             assert!(shared.count(public).is_none());
         }
-        assert_eq!(shared.flood.lock().unwrap().strikes(public), 0);
+        assert_eq!(shared.flood.lock().unwrap().len(), 0, "no strike recorded");
         assert_eq!(counted_outcome(shared, flood::Outcome::CapRefused), 20);
         drop(held);
         for _ in 0..flood::STRIKES * 2 {
