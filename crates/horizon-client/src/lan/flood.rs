@@ -199,6 +199,10 @@ impl Tally {
     pub(super) fn count(&self, outcome: Outcome) -> usize {
         self.outcomes[outcome as usize]
     }
+    #[cfg(test)]
+    pub(super) fn places(&self) -> usize {
+        self.places
+    }
 }
 
 impl Report {

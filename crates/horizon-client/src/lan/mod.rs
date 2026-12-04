@@ -1086,6 +1086,15 @@ struct Pending {
     first_byte: AtomicBool,
 }
 
+/// Held by a connection's worker: an exit that recorded no outcome (a panic) is counted as
+/// other, so the minute's counts and the waiting gauge stay right.
+struct Unrecorded(Arc<Shared>, Arc<Pending>);
+impl Drop for Unrecorded {
+    fn drop(&mut self) {
+        self.0.close_before_play(&self.1, flood::Outcome::Other);
+    }
+}
+
 /// An accepted connection, uncounted once its thread ends (or couldn't start).
 struct Counted(Arc<Shared>, IpAddr, u64, Arc<Pending>);
 impl Drop for Counted {
@@ -1195,7 +1204,7 @@ impl Shared {
         self.give_back(&counted.3);
     }
 
-    /// `counted` plays now: a full server no longer closes it, and its time before play ends.
+    /// `counted` enters play: a full server no longer closes it.
     fn entered_play(&self, counted: Option<&Counted>) {
         let Some(counted) = counted else {
             return;
@@ -1204,8 +1213,12 @@ impl Shared {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|w| w.pending.id != counted.2);
-        self.give_back(&counted.3);
-        self.close_before_play(&counted.3, flood::Outcome::ReachedPlay);
+    }
+
+    /// `pending`'s player was handed to the game: its time before play ends.
+    fn reached_play(&self, pending: &Pending) {
+        self.give_back(pending);
+        self.close_before_play(pending, flood::Outcome::ReachedPlay);
     }
 
     /// `pending`'s time before play ended with `outcome`, unless it already had: counted once.
@@ -1405,6 +1418,7 @@ fn admit(
     let pending = counted.3.clone();
     // Configuration payload handlers of wasm mods run on this thread.
     let thread = horizon_guest_stack::spawn("horizon-lan-conn".into(), move || {
+        let _unrecorded = Unrecorded(counted.0.clone(), counted.3.clone());
         handle(stream, addr, counted);
     });
     if thread.is_err() {
@@ -1867,6 +1881,12 @@ mod tests {
         shared.tally.lock().unwrap().count(outcome)
     }
 
+    /// As `conn::play` does: out of the waiting list, then handed to the game.
+    fn played(shared: &Shared, counted: &Counted) {
+        shared.entered_play(Some(counted));
+        shared.reached_play(&counted.3);
+    }
+
     /// A refusal past [`BEFORE_PLAY_PER_ADDRESS`] is no strike, and in this build nothing is
     /// refused for strikes: an address that would be blocked still gets in.
     #[test]
@@ -1911,7 +1931,7 @@ mod tests {
         shared.verified(joins[0].as_ref().unwrap());
         let _retry = shared.count(public).expect("after a verified session");
         assert!(shared.count(public).is_none());
-        shared.entered_play(joins[1].as_ref());
+        played(shared, joins[1].as_ref().unwrap());
         let _again = shared.count(public).expect("after one plays");
         assert!(shared.count(public).is_none());
         let _local: Vec<Counted> = (0..PER_ADDRESS + 2)
@@ -1962,7 +1982,7 @@ mod tests {
         shared.waiting.lock().unwrap()[0].since -= MAKE_ROOM_AFTER * 2;
         let newcomer = shared.count(ip("198.51.100.3")).expect("room made");
         shared.close_before_play(&evicted.3, flood::Outcome::LoginTimeout);
-        shared.entered_play(Some(&newcomer));
+        played(shared, &newcomer);
         shared.close_before_play(&newcomer.3, flood::Outcome::Other);
         rest.drain(..4);
         for outcome in [
@@ -2087,13 +2107,13 @@ mod tests {
             .collect();
         assert!(shared.count(ip("203.0.113.24")).is_none(), "full");
         for counted in &fill {
-            shared.entered_play(Some(counted));
+            played(shared, counted);
         }
         drop(fill);
         assert!(lines.lock().unwrap().is_empty(), "within the first minute");
         shared.clock.advance(flood::REPORT_EVERY);
         let player = shared.count(ip("198.51.100.30")).unwrap();
-        shared.entered_play(Some(&player));
+        played(shared, &player);
         shared.clock.advance(flood::REPORT_EVERY);
         let counted = shared.count(ip("203.0.113.22")).unwrap();
         shared.close_before_play(&counted.3, flood::Outcome::Silent);
@@ -2170,6 +2190,37 @@ mod tests {
         }
         assert_eq!(counted_outcome(shared, flood::Outcome::Evicted), 1);
         assert_eq!(counted_outcome(shared, flood::Outcome::EvictedSilent), 1);
+    }
+
+    /// A login that leaves the waiting list but fails before the game takes the player (no id,
+    /// no outbox, the server closing) didn't reach play: its end counts as it is.
+    #[test]
+    fn leaving_the_waiting_list_is_not_reaching_play() {
+        let (lan, _) = flood_lan(true);
+        let shared = &lan.shared;
+        let counted = shared.count(ip("203.0.113.28")).unwrap();
+        shared.entered_play(Some(&counted));
+        shared.close_before_play(&counted.3, flood::Outcome::Other);
+        assert_eq!(counted_outcome(shared, flood::Outcome::ReachedPlay), 0);
+        assert_eq!(counted_outcome(shared, flood::Outcome::Other), 1);
+    }
+
+    /// A worker that panics before recording how its connection ended is still counted, and
+    /// gives back its place in the waiting gauge.
+    #[test]
+    fn a_worker_that_panics_is_counted() {
+        let (lan, _) = flood_lan(true);
+        let counted = lan.shared.count(ip("203.0.113.27")).unwrap();
+        assert_eq!(lan.shared.tally.lock().unwrap().places(), 1);
+        let worker = std::thread::spawn(move || {
+            let _unrecorded = Unrecorded(counted.0.clone(), counted.3.clone());
+            let _counted = counted;
+            panic!("a worker panics");
+        });
+        assert!(worker.join().is_err());
+        assert_eq!(counted_outcome(&lan.shared, flood::Outcome::Other), 1);
+        assert_eq!(lan.shared.tally.lock().unwrap().places(), 0);
+        assert!(lan.shared.reserved.lock().unwrap().is_empty());
     }
 
     /// Server-list pings, however many, are answered and never strikes.

@@ -2294,6 +2294,8 @@ fn play(
         return;
     };
     shared.entered_play(counted.as_ref());
+    // Counted as reaching play once the game has the player, below.
+    let before_play = counted.as_ref().map(|counted| counted.3.clone());
     let pending = Arc::new(AtomicUsize::new(0));
     let outbox = match io_pool::Outbox::new(pending.clone(), !c.is_memory()) {
         Ok(outbox) => outbox,
@@ -2372,6 +2374,9 @@ fn play(
         session.left("server closed".to_owned());
         session.closed();
         return;
+    }
+    if let Some(before_play) = &before_play {
+        shared.reached_play(before_play);
     }
     let (socket, reader, writer) = c.detach();
     io_pool::adopt(socket, (reader, writer), outbox, session, READ_TIMEOUT);
