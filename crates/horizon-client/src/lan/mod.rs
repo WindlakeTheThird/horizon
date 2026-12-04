@@ -1639,6 +1639,35 @@ mod tests {
         assert_eq!(lan.shared.connections.load(Ordering::Acquire), 0);
     }
 
+    /// A socket that never sends its first byte is closed by the handshake's timeout, as a slow
+    /// handshake is, instead of holding its thread until a full server makes room.
+    #[test]
+    #[ignore = "daily"]
+    fn a_silent_socket_times_out() {
+        let config = NetConfig {
+            announce: false,
+            listen: false,
+            ..NetConfig::loopback(0, "Silent".into(), 1)
+        };
+        let lan = Lan::start_with(Arc::new(data::SyncData::empty()), config).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let _silent = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server_side, peer) = listener.accept().unwrap();
+        let counted = lan.shared.count(peer.ip()).unwrap();
+        let (done, ended) = std::sync::mpsc::channel();
+        let shared = lan.shared.clone();
+        std::thread::spawn(move || {
+            let _ = done.send(conn::serve(server_side, peer, shared, counted));
+        });
+        let result = ended
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the silent socket is still served");
+        assert_eq!(
+            result,
+            Err(horizon_protocol::Error::timed_out().to_string())
+        );
+    }
+
     #[test]
     #[ignore = "daily"]
     fn a_full_server_closes_the_connection_that_waited_longest() {
