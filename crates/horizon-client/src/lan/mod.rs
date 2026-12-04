@@ -1809,7 +1809,10 @@ mod tests {
         }
         assert!(shared.count(public).is_none(), "a fourth waiting");
         assert_eq!(shared.flood.lock().unwrap().strikes(public), 1);
-        assert!(shared.count(ip("198.51.100.2")).is_some(), "another address");
+        assert!(
+            shared.count(ip("198.51.100.2")).is_some(),
+            "another address"
+        );
         // One plays: another may wait.
         WAITING.set(Some(kept[0].2.2));
         shared.entered_play();
@@ -1857,7 +1860,9 @@ mod tests {
             shared.strike(ip("10.0.0.5"));
         }
         assert!(!shared.refuse_blocked(ip("10.0.0.5")));
-        shared.clock.advance(flood::BLOCK_FOR - Duration::from_secs(5));
+        shared
+            .clock
+            .advance(flood::BLOCK_FOR - Duration::from_secs(5));
         assert!(shared.refuse_blocked(public));
         shared.clock.advance(Duration::from_secs(5));
         assert!(!shared.refuse_blocked(public), "the block ended");
@@ -1946,6 +1951,25 @@ mod tests {
         assert_eq!(lan.shared.flood.lock().unwrap().strikes(public.ip()), 0);
     }
 
+    /// A waiting connection a full server closes to make room is a strike against its address.
+    #[test]
+    fn a_connection_closed_to_make_room_is_a_strike() {
+        let (lan, _) = flood_lan(true);
+        let shared = &lan.shared;
+        let public = ip("203.0.113.14");
+        let most = shared.max_players() + SPARE_CONNECTIONS;
+        let (_client, server) = socket_pair();
+        let oldest = shared.count(public).unwrap();
+        shared.wait(&oldest, &server);
+        let rest: Vec<Counted> = (1..most)
+            .map(|_| shared.count(ip("127.0.0.1")).unwrap())
+            .collect();
+        shared.waiting.lock().unwrap()[0].since -= MAKE_ROOM_AFTER * 2;
+        let newcomer = shared.count(ip("198.51.100.3")).expect("room made");
+        assert_eq!(shared.flood.lock().unwrap().strikes(public), 1);
+        drop((rest, oldest, newcomer));
+    }
+
     /// A login that reaches play from an address with strikes against it is no strike, however
     /// its connection later ends.
     #[test]
@@ -1961,11 +1985,17 @@ mod tests {
         shared.wait(&counted, &server);
         WAITING.set(Some(counted.2));
         shared.entered_play();
-        shared.served(public, &Err(horizon_protocol::Error::timed_out().to_string()));
+        shared.served(
+            public,
+            &Err(horizon_protocol::Error::timed_out().to_string()),
+        );
         assert!(!shared.refuse_blocked(public));
         // The same end before play is the strike that blocks.
         WAITING.set(Some(counted.2));
-        shared.served(public, &Err(horizon_protocol::Error::timed_out().to_string()));
+        shared.served(
+            public,
+            &Err(horizon_protocol::Error::timed_out().to_string()),
+        );
         assert!(shared.refuse_blocked(public));
     }
 
@@ -2001,8 +2031,10 @@ mod tests {
         }
         assert_eq!(
             *lines.lock().unwrap(),
-            ["[lan] blocked <ip address withheld> for 10 min: 8 connections in 60 s never got \
-              past login"]
+            [
+                "[lan] blocked <ip address withheld> for 10 min: 8 connections in 60 s never got \
+              past login"
+            ]
         );
         for _ in 0..5 {
             let (_client, server) = socket_pair();
@@ -2015,7 +2047,10 @@ mod tests {
                 && logged[1].ends_with("; 1 refused from 1 blocked address(es)"),
             "{logged:?}"
         );
-        assert!(!logged.iter().any(|l| l.contains("203.0.113")), "{logged:?}");
+        assert!(
+            !logged.iter().any(|l| l.contains("203.0.113")),
+            "{logged:?}"
+        );
     }
 
     /// A socket that never sends its first byte is closed by the handshake's timeout, as a slow

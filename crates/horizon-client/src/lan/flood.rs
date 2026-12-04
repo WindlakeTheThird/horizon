@@ -198,7 +198,10 @@ mod tests {
         assert!(guard.strike(ip(1), start + Duration::from_secs(7)));
         let blocked = start + Duration::from_secs(7);
         assert!(guard.refuse(ip(1), blocked + BLOCK_FOR - Duration::from_secs(1)));
-        assert!(!guard.refuse(ip(2), blocked), "another address isn't blocked");
+        assert!(
+            !guard.refuse(ip(2), blocked),
+            "another address isn't blocked"
+        );
         // Strikes of connections from before the block don't lengthen it.
         assert!(!guard.strike(ip(1), blocked + Duration::from_secs(30)));
         assert!(!guard.refuse(ip(1), blocked + BLOCK_FOR));
@@ -244,7 +247,10 @@ mod tests {
             guard.strike(ip(n), start + Duration::from_millis(u64::from(n)));
             assert!(guard.len() <= TRACKED);
         }
-        assert!(guard.refuse(ip(0), start + Duration::from_secs(10)), "the block stays");
+        assert!(
+            guard.refuse(ip(0), start + Duration::from_secs(10)),
+            "the block stays"
+        );
         assert_eq!(guard.strikes(ip(1)), 0, "the oldest strike went");
         // Once expired, entries go as soon as room is needed.
         let later = start + BLOCK_FOR + WINDOW;
@@ -264,6 +270,9 @@ mod tests {
         assert!(!ends_in_strike(&timed_out), "a status answer, then idle");
         struck();
         assert!(ends_in_strike(&Ok(())), "a session that didn't verify");
-        assert!(!ends_in_strike(&Ok(())), "taken: the next connection starts unknown");
+        assert!(
+            !ends_in_strike(&Ok(())),
+            "taken: the next connection starts unknown"
+        );
     }
 }
