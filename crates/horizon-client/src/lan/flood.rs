@@ -67,7 +67,7 @@ impl Outcome {
     ];
     fn label(self) -> &'static str {
         match self {
-            Self::Silent => "silent first byte",
+            Self::Silent => "timeout with first byte not seen",
             Self::LoginTimeout => "login timeout",
             Self::ConfigTimeout => "configuration timeout",
             Self::VerifyFailed => "verification failed",
@@ -75,7 +75,7 @@ impl Outcome {
             Self::CapRefused => "cap refused",
             Self::PerAddressRefused => "per-address refused",
             Self::FullRefused => "full refused",
-            Self::EvictedSilent => "evicted before first byte",
+            Self::EvictedSilent => "evicted with first byte not seen",
             Self::Evicted => "evicted after bytes",
             Self::StatusAnswered => "status answered",
             Self::ReachedPlay => "reached play",
@@ -207,7 +207,7 @@ impl Tally {
 
 impl Report {
     /// The report's line; at this moment, `waiting`: public addresses with 1, 2 and 3
-    /// connections waiting, and `silent`: open connections that sent no byte yet.
+    /// connections waiting, and `silent`: open connections whose first byte wasn't seen yet.
     pub(super) fn line(&self, waiting: [usize; 3], silent: usize) -> String {
         let outcomes = Outcome::ALL
             .iter()
@@ -215,8 +215,8 @@ impl Report {
             .collect::<Vec<_>>()
             .join(", ");
         format!(
-            "[lan] before play last minute: {outcomes}; peak {} waiting; now {silent} without a \
-             first byte, public addresses waiting with 1/2/3: {}/{}/{}; {} address(es) crossed \
+            "[lan] before play last minute: {outcomes}; peak {} waiting; now {silent} with first \
+             byte not seen, public addresses waiting with 1/2/3: {}/{}/{}; {} address(es) crossed \
              the would-block mark",
             self.peak, waiting[0], waiting[1], waiting[2], self.crossed,
         )

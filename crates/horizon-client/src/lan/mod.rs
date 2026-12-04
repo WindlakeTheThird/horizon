@@ -2119,7 +2119,7 @@ mod tests {
 
     /// Once a minute, when anything ended before play, one line counts the outcomes (refusals
     /// by limit among them), the peak of waiting connections, and at that moment the open
-    /// connections without a first byte, the public addresses by how many they have waiting and
+    /// connections whose first byte wasn't seen, the public addresses by how many they have waiting and
     /// those that crossed the would-block mark in the minute: no address.
     #[test]
     fn the_minute_report_counts_without_addresses() {
@@ -2163,17 +2163,17 @@ mod tests {
         assert_eq!(
             *lines.lock().unwrap(),
             [
-                "[lan] before play last minute: silent first byte 8, login timeout 0, \
+                "[lan] before play last minute: timeout with first byte not seen 8, login timeout 0, \
                  configuration timeout 0, verification failed 0, verification unavailable 0, \
-                 cap refused 1, per-address refused 1, full refused 1, evicted before first \
-                 byte 0, evicted after bytes 0, status answered 0, reached play 71, other 0; peak \
-                 84 waiting; now 1 without a first byte, public addresses waiting with 1/2/3: \
+                 cap refused 1, per-address refused 1, full refused 1, evicted with first byte not \
+                 seen 0, evicted after bytes 0, status answered 0, reached play 71, other 0; peak \
+                 84 waiting; now 1 with first byte not seen, public addresses waiting with 1/2/3: \
                  1/0/1; 1 address(es) crossed the would-block mark",
-                "[lan] before play last minute: silent first byte 1, login timeout 0, \
+                "[lan] before play last minute: timeout with first byte not seen 1, login timeout 0, \
                  configuration timeout 0, verification failed 0, verification unavailable 0, \
-                 cap refused 0, per-address refused 0, full refused 0, evicted before first \
-                 byte 0, evicted after bytes 0, status answered 0, reached play 0, other 0; peak \
-                 15 waiting; now 1 without a first byte, public addresses waiting with 1/2/3: \
+                 cap refused 0, per-address refused 0, full refused 0, evicted with first byte not \
+                 seen 0, evicted after bytes 0, status answered 0, reached play 0, other 0; peak \
+                 15 waiting; now 1 with first byte not seen, public addresses waiting with 1/2/3: \
                  2/0/1; 0 address(es) crossed the would-block mark",
             ]
         );
