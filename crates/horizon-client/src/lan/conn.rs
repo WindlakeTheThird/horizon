@@ -790,24 +790,28 @@ pub(super) fn serve(
     counted: super::Counted,
 ) -> Result<(), String> {
     let e = |e: horizon_protocol::Error| e.to_string();
-    // LegacyQueryHandler, ahead of the frame decoder while status is on. The peek waits for
-    // the first byte as long as the handshake may: without a timeout a silent socket would hold
-    // its thread and its place until the server, full, closed it to make room.
+    // The first byte, waited for as long as the handshake may: without a timeout a silent
+    // socket would hold its thread and its place until the server, full, closed it to make
+    // room. Only a socket that sent none is silent; one that sent part of a handshake isn't.
+    // LegacyQueryHandler, ahead of the frame decoder while status is on, reads it too.
     let _ = stream.set_read_timeout(Some(LOGIN_TIMEOUT));
     let mut first = [0u8; 1];
-    if shared.enable_status() {
-        match stream.peek(&mut first) {
-            Ok(1) if first[0] == 0xFE => return serve_legacy(stream, &shared),
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-                ) =>
-            {
-                return Err(horizon_protocol::Error::timed_out().to_string());
+    match stream.peek(&mut first) {
+        Ok(1) => {
+            super::flood::reached(super::flood::Stage::FirstByte);
+            if first[0] == 0xFE && shared.enable_status() {
+                return serve_legacy(stream, &shared);
             }
-            _ => {}
         }
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            ) =>
+        {
+            return Err(horizon_protocol::Error::timed_out().to_string());
+        }
+        _ => {}
     }
     // A peer that stops reading (a frozen game, a dropped network) would otherwise hold
     // its writer in a full send buffer for good, or until TCP gives up minutes later, and

@@ -2048,6 +2048,36 @@ mod tests {
         );
     }
 
+    /// A socket that sent part of a handshake and then nothing is closed by the same timeout, as
+    /// a login timeout: it isn't silent, and no strike. With status off as with it on.
+    #[test]
+    #[ignore = "daily"]
+    fn a_partial_handshake_is_no_silent_socket() {
+        use std::io::Write;
+        let runs: Vec<_> = [true, false]
+            .into_iter()
+            .map(|status| {
+                let (lan, _) = flood_lan(true);
+                lan.shared.set_enable_status(status);
+                let public = SocketAddr::new(ip("203.0.113.15"), 40000);
+                let (mut client, server) = socket_pair();
+                client.write_all(&[0x10]).unwrap();
+                let thread = admit(&lan.shared, server, public).expect("served");
+                (lan, client, thread, public)
+            })
+            .collect();
+        for (lan, client, thread, public) in runs {
+            thread.join().unwrap();
+            drop(client);
+            assert_eq!(
+                counted_outcome(&lan.shared, flood::Outcome::LoginTimeout),
+                1
+            );
+            assert_eq!(counted_outcome(&lan.shared, flood::Outcome::Silent), 0);
+            assert_eq!(lan.shared.flood.lock().unwrap().strikes(public.ip()), 0);
+        }
+    }
+
     /// A socket that never sends its first byte is closed by the handshake's timeout, as a slow
     /// handshake is, instead of holding its thread until a full server makes room; it counts as
     /// silent, a strike against its address.

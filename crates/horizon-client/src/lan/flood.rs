@@ -78,6 +78,8 @@ pub(super) enum Stage {
     /// Nothing received yet.
     #[default]
     Silent,
+    /// A first byte came, not yet a whole handshake.
+    FirstByte,
     /// The handshake came: a status exchange or a login.
     Login,
     Configuration,
@@ -106,7 +108,7 @@ pub(super) fn outcome(result: &Result<(), String>) -> Outcome {
         (Stage::VerifyFailed, _) => Outcome::VerifyFailed,
         (Stage::VerifyUnavailable, _) => Outcome::VerifyUnavailable,
         (Stage::Silent, true) => Outcome::Silent,
-        (Stage::Login, true) => Outcome::LoginTimeout,
+        (Stage::FirstByte | Stage::Login, true) => Outcome::LoginTimeout,
         (Stage::Configuration, true) => Outcome::ConfigTimeout,
         _ => Outcome::Other,
     }
@@ -343,6 +345,7 @@ mod tests {
         assert_eq!(outcome(&timed_out), Outcome::Silent);
         assert_eq!(outcome(&closed), Outcome::Other);
         for (stage, end, expected) in [
+            (Stage::FirstByte, &timed_out, Outcome::LoginTimeout),
             (Stage::Login, &timed_out, Outcome::LoginTimeout),
             (Stage::Configuration, &timed_out, Outcome::ConfigTimeout),
             (Stage::Answered, &timed_out, Outcome::StatusAnswered),
