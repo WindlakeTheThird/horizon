@@ -1233,39 +1233,65 @@ impl Shared {
             .retain(|w| w.pending.id != counted.2);
     }
 
-    /// `pending`'s player was handed to the game: its time before play ends.
-    fn reached_play(&self, pending: &Pending) {
+    /// `pending`'s player was handed to the game: its time before play ends. A minute's report
+    /// that came due is the caller's to write, once the socket is posted.
+    #[must_use]
+    fn reached_play(&self, pending: &Pending) -> Option<flood::Report> {
         self.give_back(pending);
-        self.close_before_play(pending, flood::Outcome::ReachedPlay);
+        self.claim_before_play(pending, flood::Outcome::ReachedPlay)
     }
 
     /// `pending`'s time before play ended with `outcome`, unless it already had: counted once.
     fn close_before_play(&self, pending: &Pending, outcome: flood::Outcome) {
+        if let Some(report) = self.claim_before_play(pending, outcome) {
+            self.write_report(report);
+        }
+    }
+
+    /// [`Self::close_before_play`], leaving a report that came due to the caller.
+    fn claim_before_play(
+        &self,
+        pending: &Pending,
+        outcome: flood::Outcome,
+    ) -> Option<flood::Report> {
         if !pending.open.swap(false, Ordering::AcqRel) {
-            return;
+            return None;
         }
         let crossed = outcome == flood::Outcome::Silent && !shared_address(pending.ip) && {
             let mut guard = self.flood.lock().unwrap_or_else(|e| e.into_inner());
             let now = self.clock.now();
             guard.strike(pending.ip, now)
         };
-        self.ended_before_play(outcome, true, crossed);
+        self.tally_before_play(outcome, true, crossed)
+    }
+
+    /// Counts `outcome` and writes the minute's report when it is due.
+    fn ended_before_play(&self, outcome: flood::Outcome, place: bool, crossed: bool) {
+        if let Some(report) = self.tally_before_play(outcome, place, crossed) {
+            self.write_report(report);
+        }
     }
 
     /// Counts `outcome` (`place`: of a connection that held a place; `crossed`: its address
-    /// crossed the would-block mark) and writes the report when it is due: the counts since the
-    /// last, and at this moment the open connections without a first byte and the public
-    /// addresses by how many connections they have waiting. No addresses.
-    fn ended_before_play(&self, outcome: flood::Outcome, place: bool, crossed: bool) {
+    /// crossed the would-block mark); the minute's report when it is due.
+    fn tally_before_play(
+        &self,
+        outcome: flood::Outcome,
+        place: bool,
+        crossed: bool,
+    ) -> Option<flood::Report> {
         let mut tally = self.tally.lock().unwrap_or_else(|e| e.into_inner());
         tally.closed(outcome, place);
         if crossed {
             tally.crossed();
         }
-        let Some(report) = tally.due(self.clock.now()) else {
-            return;
-        };
-        drop(tally);
+        tally.due(self.clock.now())
+    }
+
+    /// Writes `report`: the counts since the last, and at this moment the open connections
+    /// whose first byte wasn't seen and the public addresses by how many connections they have
+    /// waiting. No addresses.
+    fn write_report(&self, report: flood::Report) {
         let Some(log) = &self.config.log else {
             return;
         };
@@ -1905,7 +1931,9 @@ mod tests {
     /// As `conn::play` does: out of the waiting list, then handed to the game.
     fn played(shared: &Shared, counted: &Counted) {
         shared.entered_play(Some(counted));
-        shared.reached_play(&counted.3);
+        if let Some(report) = shared.reached_play(&counted.3) {
+            shared.write_report(report);
+        }
     }
 
     /// A refusal past [`BEFORE_PLAY_PER_ADDRESS`] is no strike, and in this build nothing is
@@ -2218,6 +2246,26 @@ mod tests {
         shared.close_before_play(&counted.3, flood::Outcome::Other);
         assert_eq!(counted_outcome(shared, flood::Outcome::ReachedPlay), 0);
         assert_eq!(counted_outcome(shared, flood::Outcome::Other), 1);
+    }
+
+    /// Reaching play writes no report itself: one that came due is written by `conn::play` once
+    /// the socket is posted to the I/O pool.
+    #[test]
+    fn reaching_play_leaves_the_report_to_its_caller() {
+        let (lan, lines) = flood_lan(true);
+        let shared = &lan.shared;
+        let first = shared.count(ip("203.0.113.29")).unwrap();
+        shared.close_before_play(&first.3, flood::Outcome::Other);
+        shared.clock.advance(flood::REPORT_EVERY);
+        let player = shared.count(ip("198.51.100.31")).unwrap();
+        shared.entered_play(Some(&player));
+        let report = shared.reached_play(&player.3).expect("a report came due");
+        assert!(
+            lines.lock().unwrap().is_empty(),
+            "before the socket is posted"
+        );
+        shared.write_report(report);
+        assert_eq!(lines.lock().unwrap().len(), 1);
     }
 
     /// A worker that panics before recording how its connection ended is still counted, and

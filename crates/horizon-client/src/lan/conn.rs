@@ -2397,11 +2397,15 @@ fn play(
         session.closed();
         return;
     }
-    if let Some(before_play) = &before_play {
-        shared.reached_play(before_play);
-    }
+    let report = before_play
+        .as_ref()
+        .and_then(|before_play| shared.reached_play(before_play));
     let (socket, reader, writer) = c.detach();
     io_pool::adopt(socket, (reader, writer), outbox, session, READ_TIMEOUT);
+    // The minute's report, if reaching play made it due, waits until the socket is posted.
+    if let Some(report) = report {
+        shared.write_report(report);
+    }
 }
 
 /// A player's play state on its network thread.
