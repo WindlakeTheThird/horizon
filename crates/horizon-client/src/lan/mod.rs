@@ -1080,7 +1080,7 @@ fn after_close() {
 #[cfg(not(test))]
 fn after_close() {}
 
-/// A network connection not playing yet.
+/// A network connection not admitted as a player yet ([`Shared::admitted`]).
 struct Waiting {
     pending: Arc<Pending>,
     since: Instant,
@@ -1217,8 +1217,10 @@ impl Shared {
         self.give_back(&counted.3);
     }
 
-    /// `counted` enters play: a full server no longer closes it.
-    fn entered_play(&self, counted: Option<&Counted>) {
+    /// `counted`'s login was admitted ([`Shared::try_admit`]): it holds a player's place now,
+    /// through configuration and play, and a full server no longer closes it. Its time before
+    /// play still ends only at play ([`Self::reached_play`]).
+    fn admitted(&self, counted: Option<&Counted>) {
         let Some(counted) = counted else {
             return;
         };
@@ -1319,7 +1321,7 @@ impl Shared {
     /// The server is full: closes the connection that has waited longest, if for more than
     /// [`MAKE_ROOM_AFTER`] (a login or a server-list ping takes a fraction of that), so that a
     /// crowd of sockets that never finish can't keep players out. Its thread ends at once. A
-    /// player in the game is never closed.
+    /// connection admitted as a player (configuring or in the game) is never closed.
     fn make_room(&self) -> bool {
         let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
         let Some(oldest) = waiting
@@ -1365,7 +1367,7 @@ impl Shared {
             return;
         };
         let most = self.max_players().saturating_add(SPARE_CONNECTIONS);
-        let before_play = self.waiting.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let not_admitted = self.waiting.lock().unwrap_or_else(|e| e.into_inner()).len();
         let closing = self.closing.load(Ordering::Acquire);
         let mut held: Vec<(IpAddr, usize)> = self
             .by_address
@@ -1393,7 +1395,7 @@ impl Shared {
             "WARN",
             &format!(
                 "Turned away {count} connection(s), or closed one that waited to make room: {} of \
-                 {most} places taken ({before_play} before play, {closing} closing), by \
+                 {most} places taken ({not_admitted} not yet admitted, {closing} closing), by \
                  {addresses} address(es), most by {top} (at most {PER_ADDRESS} an address)",
                 self.connections.load(Ordering::Acquire)
             ),
@@ -2006,7 +2008,7 @@ mod tests {
 
     /// As `conn::play` does: out of the waiting list, then handed to the game.
     fn played(shared: &Shared, counted: &Counted) {
-        shared.entered_play(Some(counted));
+        shared.admitted(Some(counted));
         if let Some(report) = shared.reached_play(&counted.3) {
             shared.write_report(report);
         }
@@ -2318,7 +2320,7 @@ mod tests {
         let (lan, _) = flood_lan(true);
         let shared = &lan.shared;
         let counted = shared.count(ip("203.0.113.28")).unwrap();
-        shared.entered_play(Some(&counted));
+        shared.admitted(Some(&counted));
         shared.close_before_play(&counted.3, flood::Outcome::Other);
         assert_eq!(counted_outcome(shared, flood::Outcome::ReachedPlay), 0);
         assert_eq!(counted_outcome(shared, flood::Outcome::Other), 1);
@@ -2334,7 +2336,7 @@ mod tests {
         shared.close_before_play(&first.3, flood::Outcome::Other);
         shared.clock.advance(flood::REPORT_EVERY);
         let player = shared.count(ip("198.51.100.31")).unwrap();
-        shared.entered_play(Some(&player));
+        shared.admitted(Some(&player));
         let report = shared.reached_play(&player.3).expect("a report came due");
         assert!(
             lines.lock().unwrap().is_empty(),
@@ -2593,6 +2595,87 @@ mod tests {
         assert_eq!(lan.shared.flood.lock().unwrap().strikes(public.ip()), 1);
     }
 
+    /// An admitted login holds a player's place through configuration (a resource pack may take
+    /// minutes): a full server doesn't close it to make room, and it goes on configuring.
+    #[test]
+    #[ignore = "daily"]
+    fn a_full_server_never_closes_an_admitted_login() {
+        use horizon_protocol::{
+            connection::Connection,
+            crypto::offline_uuid,
+            packets::{Empty, configuration as cfg, handshake, login},
+        };
+        let config = NetConfig {
+            announce: false,
+            listen: false,
+            ..NetConfig::loopback(0, "Admitted".into(), 1)
+        };
+        let lan = Lan::start_with(Arc::new(data::SyncData::empty()), config).unwrap();
+        let shared = &lan.shared;
+        let (client, server) = socket_pair();
+        let thread = admit(shared, server, SocketAddr::new(ip("198.51.100.42"), 40000))
+            .expect("served");
+        let most = shared.max_players() + SPARE_CONNECTIONS;
+        let rest: Vec<Counted> = (1..most)
+            .map(|_| shared.count(ip("127.0.0.1")).unwrap())
+            .collect();
+        let mut c = Connection::from_stream(client).unwrap();
+        c.reader
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        for packet in [
+            handshake::Serverbound::Intention(handshake::Intention {
+                protocol: horizon_protocol::PROTOCOL_VERSION,
+                host: "127.0.0.1".into(),
+                port: 0,
+                intent: handshake::LOGIN,
+            })
+            .encode(),
+            login::Serverbound::Hello(login::ServerHello {
+                name: "Guest".into(),
+                uuid: offline_uuid("Guest"),
+            })
+            .encode(),
+        ] {
+            c.send(&packet).unwrap();
+        }
+        loop {
+            let (id, body) = c.recv().unwrap();
+            match login::Clientbound::decode(id, &body).unwrap() {
+                login::Clientbound::Compression(p) => c.set_compression(p.threshold),
+                login::Clientbound::LoginFinished(_) => break,
+                other => panic!("unexpected login packet {other:?}"),
+            }
+        }
+        c.send(&login::Serverbound::LoginAcknowledged(Empty).encode())
+            .unwrap();
+        let packs = loop {
+            let (id, body) = c.recv().unwrap();
+            match cfg::Clientbound::decode(id, &body).unwrap() {
+                cfg::Clientbound::SelectKnownPacks(p) => break p,
+                cfg::Clientbound::Disconnect(d) => panic!("refused: {d:?}"),
+                _ => {}
+            }
+        };
+        // Configuring, and long enough that a waiting connection would be closed.
+        for w in shared.waiting.lock().unwrap().iter_mut() {
+            w.since -= MAKE_ROOM_AFTER * 2;
+        }
+        assert!(
+            shared.count(ip("203.0.113.42")).is_none(),
+            "a full server closed an admitted login to make room"
+        );
+        c.send(&cfg::Serverbound::SelectKnownPacks(packs).encode())
+            .unwrap();
+        let (id, body) = c.recv().expect("still configuring");
+        assert!(!matches!(
+            cfg::Clientbound::decode(id, &body).unwrap(),
+            cfg::Clientbound::Disconnect(_)
+        ));
+        drop((c, rest));
+        thread.join().unwrap();
+    }
+
     #[test]
     #[ignore = "daily"]
     fn a_full_server_closes_the_connection_that_waited_longest() {
@@ -2639,10 +2722,10 @@ mod tests {
         let logged = lines.lock().unwrap().clone();
         assert_eq!(logged.len(), 1, "one report a minute: {logged:?}");
         assert!(logged[0].contains("127.0.0.1"), "{logged:?}");
-        // Its thread ends and uncounts it; a connection that plays is never closed.
+        // Its thread ends and uncounts it; an admitted connection is never closed.
         held.remove(1);
         shared.wait(&newcomer, &server_side);
-        shared.entered_play(Some(&newcomer));
+        shared.admitted(Some(&newcomer));
         assert!(shared.waiting.lock().unwrap().is_empty());
         drop((held, newcomer));
         assert_eq!(shared.connections.load(Ordering::Acquire), 0);

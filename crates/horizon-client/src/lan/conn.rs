@@ -1413,6 +1413,9 @@ fn serve_login(
     // Holds the admitted uuid until the login reaches play. A panic in a mod listener or in a
     // later login step drops it, which releases the uuid.
     let mut admitted = Admission::new(shared.as_ref(), uuid);
+    // A player's place now: a full server no longer closes this connection to make room while
+    // it configures. Configuration's own limits end one that stalls there.
+    shared.admitted(counted.as_ref());
     // The mods may change the profile the login success carries, before it is sent: a skin mod
     // replaces the `textures` property here. A list past the profile limits keeps the login's own.
     if mod_api::__private::listened(mod_api::HookId::PlayerLoginProfile) {
@@ -2348,7 +2351,6 @@ fn play(
         shared.release(parts.uuid);
         return;
     };
-    shared.entered_play(counted.as_ref());
     // Counted as reaching play once the game has the player, below.
     let before_play = counted.as_ref().map(|counted| counted.3.clone());
     let pending = Arc::new(AtomicUsize::new(0));
