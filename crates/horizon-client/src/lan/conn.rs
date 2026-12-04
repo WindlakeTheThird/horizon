@@ -793,10 +793,26 @@ pub(super) fn serve(
     // The first byte, waited for as long as the handshake may: without a timeout a silent
     // socket would hold its thread and its place until the server, full, closed it to make
     // room. Only a socket that sent none is silent; one that sent part of a handshake isn't.
-    // LegacyQueryHandler, ahead of the frame decoder while status is on, reads it too.
-    let _ = stream.set_read_timeout(Some(LOGIN_TIMEOUT));
+    // LegacyQueryHandler, ahead of the frame decoder while status is on, reads it too. A
+    // socket whose timeout can't be set is closed: the peek would wait for good.
+    let timeout = |stream: &TcpStream, wait| stream.set_read_timeout(Some(wait));
+    timeout(&stream, LOGIN_TIMEOUT).map_err(|err| err.to_string())?;
+    let deadline = Instant::now() + LOGIN_TIMEOUT;
     let mut first = [0u8; 1];
-    match stream.peek(&mut first) {
+    let peeked = loop {
+        match stream.peek(&mut first) {
+            // A signal cut the wait short: wait out what is left of it.
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break Err(std::io::ErrorKind::TimedOut.into());
+                }
+                timeout(&stream, left).map_err(|err| err.to_string())?;
+            }
+            peeked => break peeked,
+        }
+    };
+    match peeked {
         Ok(1) => {
             counted.3.first_byte.store(true, Ordering::Release);
             super::flood::reached(super::flood::Stage::FirstByte);
@@ -847,7 +863,13 @@ fn serve_connection(
 ) -> Result<(), String> {
     let e = |e: horizon_protocol::Error| e.to_string();
     c.reader.set_read_timeout(Some(LOGIN_TIMEOUT)).map_err(e)?;
-    let (id, payload) = c.recv().map_err(e)?;
+    let (id, payload) = c.recv().map_err(|err| {
+        // Whatever the peek saw: a byte read means the socket wasn't silent.
+        if c.reader.counters.bytes_in.load(Ordering::Relaxed) > 0 {
+            super::flood::reached(super::flood::Stage::FirstByte);
+        }
+        e(err)
+    })?;
     super::flood::reached(super::flood::Stage::Login);
     // Proxy forwarding carries data after the host (for example Floodgate's).
     let forwarding = shared.config.forwarding_secret.is_some()
@@ -4618,6 +4640,35 @@ mod outgoing_budget_tests {
 #[cfg(test)]
 #[path = "datapack_offer_tests.rs"]
 mod datapack_offer_tests;
+
+#[cfg(test)]
+mod first_byte_tests {
+    use super::*;
+
+    /// Past the peek (a fallback), a timeout after some bytes is still no silent socket: the
+    /// reader's byte count says so.
+    #[test]
+    #[ignore = "daily"]
+    fn a_timeout_after_bytes_read_is_no_silent_socket() {
+        use crate::lan::flood;
+        use std::io::Write;
+        let config = crate::lan::NetConfig {
+            announce: false,
+            listen: false,
+            ..crate::lan::NetConfig::loopback(0, "Bytes".into(), 8)
+        };
+        let lan =
+            crate::lan::Lan::start_with(Arc::new(crate::lan::data::SyncData::empty()), config)
+                .unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, peer) = listener.accept().unwrap();
+        client.write_all(&[0x10]).unwrap();
+        let c = Connection::from_stream(server).unwrap();
+        let result = serve_connection(c, peer, lan.shared.clone(), None);
+        assert_eq!(flood::outcome(&result), flood::Outcome::LoginTimeout);
+    }
+}
 
 #[cfg(test)]
 mod handshake_hook_tests {
