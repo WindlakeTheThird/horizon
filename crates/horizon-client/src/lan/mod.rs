@@ -1067,6 +1067,24 @@ const TURNED_AWAY_EVERY: Duration = Duration::from_secs(60);
 /// How long a connection may wait before a full server closes it for a new one.
 const MAKE_ROOM_AFTER: Duration = Duration::from_secs(2);
 
+#[cfg(test)]
+thread_local! {
+    /// Run by [`Shared::make_room`] right after it closes a socket: a test's stand-in for the
+    /// worker the close wakes.
+    static AFTER_CLOSE: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn after_close() {
+    if let Some(worker) = AFTER_CLOSE.take() {
+        worker();
+    }
+}
+
+#[cfg(not(test))]
+fn after_close() {}
+
 /// A network connection not playing yet.
 struct Waiting {
     pending: Arc<Pending>,
@@ -1298,6 +1316,7 @@ impl Shared {
             flood::Outcome::EvictedSilent
         };
         let _ = oldest.stream.shutdown(std::net::Shutdown::Both);
+        after_close();
         waiting.remove(0);
         drop(waiting);
         if claimed {
@@ -2008,10 +2027,9 @@ mod tests {
     }
 
     /// The worker of a connection a full server closes wakes as its socket closes and records its
-    /// own end at once: the eviction, claimed before the close, is what is counted, every time.
+    /// own end: the eviction, claimed before the close, is what is counted.
     #[test]
     fn an_eviction_is_counted_before_its_worker_wakes() {
-        const ROUNDS: usize = 200;
         let config = NetConfig {
             announce: false,
             listen: false,
@@ -2023,29 +2041,18 @@ mod tests {
         let _rest: Vec<Counted> = (1..most)
             .map(|_| shared.count(ip("127.0.0.1")).unwrap())
             .collect();
-        for _ in 0..ROUNDS {
-            let (_client, server) = socket_pair();
-            let evicted = shared.count(ip("203.0.113.16")).unwrap();
-            shared.wait(&evicted, &server);
-            shared.waiting.lock().unwrap()[0].since -= MAKE_ROOM_AFTER * 2;
-            server.set_nonblocking(true).unwrap();
-            let (pending, worker_shared) = (evicted.3.clone(), lan.shared.clone());
-            let worker = std::thread::spawn(move || {
-                let mut byte = [0u8; 1];
-                while matches!(server.peek(&mut byte), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
-                {
-                    std::hint::spin_loop();
-                }
-                worker_shared.close_before_play(&pending, flood::Outcome::Other);
-            });
-            let newcomer = shared.count(ip("198.51.100.3")).expect("room made");
-            worker.join().unwrap();
-            drop((evicted, newcomer));
-        }
-        assert_eq!(
-            counted_outcome(shared, flood::Outcome::EvictedSilent),
-            ROUNDS
-        );
+        let (_client, server) = socket_pair();
+        let evicted = shared.count(ip("203.0.113.16")).unwrap();
+        shared.wait(&evicted, &server);
+        shared.waiting.lock().unwrap()[0].since -= MAKE_ROOM_AFTER * 2;
+        let (pending, worker) = (evicted.3.clone(), lan.shared.clone());
+        // The woken worker, at its earliest: right after the close.
+        AFTER_CLOSE.set(Some(Box::new(move || {
+            worker.close_before_play(&pending, flood::Outcome::Other);
+        })));
+        let _newcomer = shared.count(ip("198.51.100.3")).expect("room made");
+        assert!(AFTER_CLOSE.take().is_none(), "the worker ran");
+        assert_eq!(counted_outcome(shared, flood::Outcome::EvictedSilent), 1);
         assert_eq!(counted_outcome(shared, flood::Outcome::Other), 0);
     }
 
