@@ -1308,7 +1308,8 @@ impl Shared {
             return false;
         };
         // Claimed before the close wakes its worker, which then finds it counted. Its place
-        // among its address's waiting ones stays until it ends: it may be verifying.
+        // among its address's waiting ones is given back at once: the socket is gone, though
+        // its worker may still wait for the session check, and a retry must not wait for it.
         let claimed = oldest.pending.open.swap(false, Ordering::AcqRel);
         let outcome = if oldest.pending.first_byte.load(Ordering::Acquire) {
             flood::Outcome::Evicted
@@ -1317,8 +1318,9 @@ impl Shared {
         };
         let _ = oldest.stream.shutdown(std::net::Shutdown::Both);
         after_close();
-        waiting.remove(0);
+        let pending = waiting.remove(0).pending;
         drop(waiting);
+        self.give_back(&pending);
         if claimed {
             self.ended_before_play(outcome, true, false);
         }
@@ -2056,10 +2058,11 @@ mod tests {
         assert_eq!(counted_outcome(shared, flood::Outcome::Other), 0);
     }
 
-    /// A connection a full server closes keeps its place among its address's waiting ones until
-    /// its worker ends: it may be inside the session check.
+    /// A connection a full server closes gives back its place among its address's waiting ones at
+    /// once: a retry from the address gets in while the evicted worker still runs (it may be
+    /// inside the session check), and its end gives nothing back twice.
     #[test]
-    fn an_evicted_connection_keeps_its_place_until_it_ends() {
+    fn an_eviction_gives_back_its_place_at_once() {
         let (lan, _) = flood_lan(true);
         let shared = &lan.shared;
         let public = ip("203.0.113.17");
@@ -2069,16 +2072,21 @@ mod tests {
             .map(|_| shared.count(public).unwrap())
             .collect();
         shared.wait(&held[0], &server);
-        let _rest: Vec<Counted> = (BEFORE_PLAY_PER_ADDRESS..most)
+        let mut rest: Vec<Counted> = (BEFORE_PLAY_PER_ADDRESS..most)
             .map(|_| shared.count(ip("127.0.0.1")).unwrap())
             .collect();
         shared.waiting.lock().unwrap()[0].since -= MAKE_ROOM_AFTER * 2;
         let newcomer = shared.count(ip("198.51.100.4")).expect("room made");
         assert_eq!(counted_outcome(shared, flood::Outcome::EvictedSilent), 1);
-        assert_eq!(shared.reserved.lock().unwrap().get(&public), Some(&3));
-        drop(newcomer);
-        held.remove(0);
         assert_eq!(shared.reserved.lock().unwrap().get(&public), Some(&2));
+        // The pool has room again; the evicted worker (held[0]) still runs.
+        drop(newcomer);
+        rest.pop();
+        let retry = shared.count(public).expect("a retry gets in");
+        assert_eq!(shared.reserved.lock().unwrap().get(&public), Some(&3));
+        held.remove(0);
+        assert_eq!(shared.reserved.lock().unwrap().get(&public), Some(&3));
+        drop(retry);
     }
 
     /// Once a minute, when anything ended before play, one line counts the outcomes (refusals
