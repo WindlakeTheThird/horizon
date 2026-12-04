@@ -776,7 +776,7 @@ fn serve_legacy(mut stream: TcpStream, shared: &Shared) -> Result<(), String> {
         out.extend_from_slice(&u.to_be_bytes());
     }
     stream.write_all(&out).map_err(|e| e.to_string())?;
-    super::flood::answered();
+    super::flood::reached(super::flood::Stage::Answered);
     let _ = stream.shutdown(std::net::Shutdown::Both);
     Ok(())
 }
@@ -843,6 +843,7 @@ fn serve_connection(
     let e = |e: horizon_protocol::Error| e.to_string();
     c.reader.set_read_timeout(Some(LOGIN_TIMEOUT)).map_err(e)?;
     let (id, payload) = c.recv().map_err(e)?;
+    super::flood::reached(super::flood::Stage::Login);
     // Proxy forwarding carries data after the host (for example Floodgate's).
     let forwarding = shared.config.forwarding_secret.is_some()
         && shared.config.online.is_none()
@@ -965,8 +966,8 @@ fn serve_status(
                     &status::Clientbound::StatusResponse(status::StatusResponse { json }).encode(),
                 )
                 .map_err(e)?;
-                // The list got its entry: however the ping ends now, it is no strike.
-                super::flood::answered();
+                // The list got its entry: what the ping came for, however it ends now.
+                super::flood::reached(super::flood::Stage::Answered);
             }
             status::Serverbound::PingRequest(p) => {
                 c.send(&status::Clientbound::PongResponse(p).encode())
@@ -1114,9 +1115,7 @@ fn authenticate(
             Ok(Ok((profile.uuid, profile.properties)))
         }
         Ok(None) => {
-            // A real client joins the session before it answers: a bot-join tool's fake
-            // accounts end here, a strike against the address.
-            super::flood::struck();
+            super::flood::reached(super::flood::Stage::VerifyFailed);
             let text = refuse(
                 c,
                 shared,
@@ -1131,6 +1130,7 @@ fn authenticate(
             Ok(Err(text))
         }
         Err(_) => {
+            super::flood::reached(super::flood::Stage::VerifyUnavailable);
             let text = refuse(
                 c,
                 shared,
@@ -1308,7 +1308,12 @@ fn serve_login(
     let (uuid, mut properties) = match (online, forwarding) {
         (Some(online), _) => {
             match authenticate(&mut c, shared, online, &hello.name, address, &user) {
-                Ok(Ok(profile)) => profile,
+                Ok(Ok(profile)) => {
+                    if let Some(counted) = &counted {
+                        shared.verified(counted);
+                    }
+                    profile
+                }
                 Ok(Err(refused)) => {
                     lost(shared, &user, &refused);
                     return Ok(());
@@ -1520,6 +1525,7 @@ fn login_and_configure(
         _ => return Err("unexpected packet during login".into()),
     }
     c.reader.set_read_timeout(Some(READ_TIMEOUT)).map_err(e)?;
+    super::flood::reached(super::flood::Stage::Configuration);
     // Configuration.
     let payload_transport = Transport::new(shared.payload_local.clone(), Side::Server);
     let mut config_io =
@@ -2282,7 +2288,7 @@ fn play(
         shared.release(parts.uuid);
         return;
     };
-    shared.entered_play();
+    shared.entered_play(counted.as_ref());
     let pending = Arc::new(AtomicUsize::new(0));
     let outbox = match io_pool::Outbox::new(pending.clone(), !c.is_memory()) {
         Ok(outbox) => outbox,

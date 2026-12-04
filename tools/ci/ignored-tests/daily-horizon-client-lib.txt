@@ -96,6 +96,8 @@ horizon-client-lib lan::prediction::tests::item_uses_a_few_ticks_apart_from_the_
 horizon-client-lib lan::tests::a_flood_of_silent_sockets_is_turned_away lib daily network
 horizon-client-lib lan::tests::a_full_server_closes_the_connection_that_waited_longest lib daily network
 horizon-client-lib lan::tests::a_local_server_accepts_only_the_requested_loopback_address lib daily network
+horizon-client-lib lan::tests::a_silent_socket_times_out lib daily network
+horizon-client-lib lan::tests::a_status_answer_then_silence_counts_as_answered lib daily network
 horizon-client-lib lan::tests::actor_ids_never_wrap lib daily network
 horizon-client-lib lan::viewed_levels::tests::a_viewed_sound_reaches_a_viewer_holding_its_chunk_within_its_distance lib daily network
 horizon-client-lib lan::viewed_levels::tests::with_no_viewer_no_copy_is_built lib daily network
