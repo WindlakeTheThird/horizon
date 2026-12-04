@@ -2370,6 +2370,131 @@ mod tests {
         }
     }
 
+    /// A minute's report that comes due as a player reaches play is written once the socket is
+    /// posted to the I/O pool: while the log blocks, the player's socket is already served.
+    #[test]
+    #[ignore = "daily"]
+    fn a_blocked_report_leaves_the_players_socket_served() {
+        use horizon_protocol::{
+            connection::Connection,
+            crypto::offline_uuid,
+            packets::{Empty, configuration as cfg, handshake, login, play},
+        };
+        use std::sync::{Condvar, mpsc};
+        let (blocked, writing) = mpsc::channel();
+        let blocked = Mutex::new(blocked);
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let held = gate.clone();
+        let config = NetConfig {
+            announce: false,
+            listen: false,
+            log: Some(NetLog {
+                write: Arc::new(move |_, _, line| {
+                    if line.contains("before play last minute") {
+                        let _ = blocked.lock().unwrap().send(());
+                        let (open, wake) = &*held;
+                        let mut open = open.lock().unwrap();
+                        while !*open {
+                            open = wake.wait(open).unwrap();
+                        }
+                    }
+                }),
+                lang: Arc::new(Default::default()),
+                log_ips: true,
+            }),
+            ..NetConfig::loopback(0, "Flood".into(), 20)
+        };
+        let lan = Lan::start_with(Arc::new(data::SyncData::empty()), config).unwrap();
+        // Something ended and a minute went by: the next end, the player's, makes the report due.
+        let first = lan.shared.count(ip("203.0.113.41")).unwrap();
+        lan.shared
+            .close_before_play(&first.3, flood::Outcome::Other);
+        lan.shared.clock.advance(flood::REPORT_EVERY);
+        let (client, server) = socket_pair();
+        let thread = admit(
+            &lan.shared,
+            server,
+            SocketAddr::new(ip("198.51.100.41"), 40000),
+        )
+        .expect("served");
+        let mut c = Connection::from_stream(client).unwrap();
+        c.reader
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        for packet in [
+            handshake::Serverbound::Intention(handshake::Intention {
+                protocol: horizon_protocol::PROTOCOL_VERSION,
+                host: "127.0.0.1".into(),
+                port: 0,
+                intent: handshake::LOGIN,
+            })
+            .encode(),
+            login::Serverbound::Hello(login::ServerHello {
+                name: "Guest".into(),
+                uuid: offline_uuid("Guest"),
+            })
+            .encode(),
+        ] {
+            c.send(&packet).unwrap();
+        }
+        loop {
+            let (id, body) = c.recv().unwrap();
+            match login::Clientbound::decode(id, &body).unwrap() {
+                login::Clientbound::Compression(p) => c.set_compression(p.threshold),
+                login::Clientbound::LoginFinished(_) => break,
+                other => panic!("unexpected login packet {other:?}"),
+            }
+        }
+        c.send(&login::Serverbound::LoginAcknowledged(Empty).encode())
+            .unwrap();
+        loop {
+            let (id, body) = c.recv().unwrap();
+            match cfg::Clientbound::decode(id, &body).unwrap() {
+                cfg::Clientbound::SelectKnownPacks(p) => {
+                    c.send(&cfg::Serverbound::SelectKnownPacks(p).encode())
+                        .unwrap();
+                }
+                cfg::Clientbound::FinishConfiguration(_) => {
+                    c.send(&cfg::Serverbound::FinishConfiguration(Empty).encode())
+                        .unwrap();
+                    break;
+                }
+                cfg::Clientbound::Disconnect(d) => panic!("refused: {d:?}"),
+                _ => {}
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let joined = 'joined: loop {
+            assert!(Instant::now() < deadline, "the player never reached play");
+            for receipt in lan.poll() {
+                if let (NetEvent::Joined(joined), _) = receipt.into_parts() {
+                    break 'joined joined;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        writing
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the report is being written");
+        joined
+            .sender
+            .send(play::Clientbound::KeepAlive(cfg::KeepAlive { id: 41 }).encode());
+        c.reader
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let served = c.recv();
+        let (open, wake) = &*gate;
+        *open.lock().unwrap() = true;
+        wake.notify_all();
+        let (id, body) = served.expect("the player's socket is served while the log blocks");
+        assert!(matches!(
+            play::Clientbound::decode(id, &body).unwrap(),
+            play::Clientbound::KeepAlive(cfg::KeepAlive { id: 41 })
+        ));
+        drop((joined, c));
+        thread.join().unwrap();
+    }
+
     /// A socket that never sends its first byte is closed by the handshake's timeout, as a slow
     /// handshake is, instead of holding its thread until a full server makes room; it counts as
     /// silent, a strike against its address.
