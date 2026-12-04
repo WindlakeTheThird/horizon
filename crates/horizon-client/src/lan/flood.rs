@@ -34,7 +34,13 @@ pub(super) enum Outcome {
     VerifyUnavailable,
     /// Refused at once: its address had as many waiting as it may.
     CapRefused,
-    /// Closed by a full server to make room.
+    /// Refused at once: its address had as many connections as it may, playing or not.
+    PerAddressRefused,
+    /// Refused at once: the server was full and no waiting connection could be closed.
+    FullRefused,
+    /// Closed by a full server to make room, before its first byte.
+    EvictedSilent,
+    /// Closed by a full server to make room, after some bytes.
     Evicted,
     /// A status or legacy ping that got its answer.
     StatusAnswered,
@@ -44,13 +50,16 @@ pub(super) enum Outcome {
 }
 
 impl Outcome {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 13] = [
         Self::Silent,
         Self::LoginTimeout,
         Self::ConfigTimeout,
         Self::VerifyFailed,
         Self::VerifyUnavailable,
         Self::CapRefused,
+        Self::PerAddressRefused,
+        Self::FullRefused,
+        Self::EvictedSilent,
         Self::Evicted,
         Self::StatusAnswered,
         Self::ReachedPlay,
@@ -64,7 +73,10 @@ impl Outcome {
             Self::VerifyFailed => "verification failed",
             Self::VerifyUnavailable => "verification unavailable",
             Self::CapRefused => "cap refused",
-            Self::Evicted => "evicted",
+            Self::PerAddressRefused => "per-address refused",
+            Self::FullRefused => "full refused",
+            Self::EvictedSilent => "evicted before first byte",
+            Self::Evicted => "evicted after bytes",
             Self::StatusAnswered => "status answered",
             Self::ReachedPlay => "reached play",
             Self::Other => "other",
@@ -138,6 +150,8 @@ pub(super) struct Tally {
     /// Network connections not playing yet, and the most of them since the last report.
     places: usize,
     peak: usize,
+    /// Public addresses that crossed the would-block mark.
+    crossed: usize,
     since: Option<Instant>,
 }
 
@@ -145,6 +159,7 @@ pub(super) struct Tally {
 pub(super) struct Report {
     outcomes: [usize; Outcome::ALL.len()],
     peak: usize,
+    crossed: usize,
 }
 
 impl Tally {
@@ -159,6 +174,10 @@ impl Tally {
         }
         self.outcomes[outcome as usize] += 1;
     }
+    /// A public address crossed the would-block mark.
+    pub(super) fn crossed(&mut self) {
+        self.crossed += 1;
+    }
     /// The counts to report, once [`REPORT_EVERY`] has passed since the last report and any
     /// connection ended; the next counts start from now.
     pub(super) fn due(&mut self, now: Instant) -> Option<Report> {
@@ -169,10 +188,12 @@ impl Tally {
         self.since = Some(now);
         let peak = std::mem::replace(&mut self.peak, self.places);
         let outcomes = std::mem::take(&mut self.outcomes);
-        outcomes
-            .iter()
-            .any(|&n| n > 0)
-            .then_some(Report { outcomes, peak })
+        let crossed = std::mem::take(&mut self.crossed);
+        outcomes.iter().any(|&n| n > 0).then_some(Report {
+            outcomes,
+            peak,
+            crossed,
+        })
     }
     #[cfg(test)]
     pub(super) fn count(&self, outcome: Outcome) -> usize {
@@ -181,17 +202,19 @@ impl Tally {
 }
 
 impl Report {
-    /// The report's line; `waiting`: public addresses with 1, 2 and 3 connections waiting.
-    pub(super) fn line(&self, waiting: [usize; 3], would_block: usize) -> String {
+    /// The report's line; at this moment, `waiting`: public addresses with 1, 2 and 3
+    /// connections waiting, and `silent`: open connections that sent no byte yet.
+    pub(super) fn line(&self, waiting: [usize; 3], silent: usize) -> String {
         let outcomes = Outcome::ALL
             .iter()
             .map(|&o| format!("{} {}", o.label(), self.outcomes[o as usize]))
             .collect::<Vec<_>>()
             .join(", ");
         format!(
-            "[lan] before play last minute: {outcomes}; peak {} waiting; public addresses \
-             waiting with 1/2/3: {}/{}/{}; would block {would_block} address(es)",
-            self.peak, waiting[0], waiting[1], waiting[2],
+            "[lan] before play last minute: {outcomes}; peak {} waiting; now {silent} without a \
+             first byte, public addresses waiting with 1/2/3: {}/{}/{}; {} address(es) crossed \
+             the would-block mark",
+            self.peak, waiting[0], waiting[1], waiting[2], self.crossed,
         )
     }
 }
@@ -225,27 +248,30 @@ pub(super) struct Guard {
 }
 
 impl Guard {
-    /// A silent first-byte timeout from `ip` at `now`. Those of an address that would already
-    /// be blocked don't lengthen it.
-    pub(super) fn strike(&mut self, ip: IpAddr, now: Instant) {
+    /// A silent first-byte timeout from `ip` at `now`; true when it makes the address cross the
+    /// would-block mark. Those of an address that would already be blocked don't lengthen it.
+    pub(super) fn strike(&mut self, ip: IpAddr, now: Instant) -> bool {
         if !self.entries.contains_key(&ip) && self.entries.len() >= TRACKED {
             self.make_room(now);
         }
         let entry = self.entries.entry(ip).or_default();
         if entry.would_block(now) {
-            return;
+            return false;
         }
         entry
             .strikes
             .retain(|&at| now.saturating_duration_since(at) < WINDOW);
         entry.strikes.push_back(now);
-        if entry.strikes.len() >= STRIKES {
-            entry.strikes.clear();
-            entry.would_block_until = Some(now + BLOCK_FOR);
+        if entry.strikes.len() < STRIKES {
+            return false;
         }
+        entry.strikes.clear();
+        entry.would_block_until = Some(now + BLOCK_FOR);
+        true
     }
 
     /// The addresses a block would act on at `now`.
+    #[cfg(test)]
     pub(super) fn would_block(&self, now: Instant) -> usize {
         self.entries
             .values()
@@ -294,17 +320,20 @@ mod tests {
         let mut guard = Guard::default();
         let start = Instant::now();
         for n in 0..STRIKES as u64 - 1 {
-            guard.strike(ip(1), start + Duration::from_secs(n));
+            assert!(!guard.strike(ip(1), start + Duration::from_secs(n)));
         }
         assert_eq!(guard.would_block(start + Duration::from_secs(7)), 0);
-        guard.strike(ip(1), start + Duration::from_secs(7));
+        assert!(
+            guard.strike(ip(1), start + Duration::from_secs(7)),
+            "crossed"
+        );
         let blocked = start + Duration::from_secs(7);
         assert_eq!(
             guard.would_block(blocked + BLOCK_FOR - Duration::from_secs(1)),
             1
         );
-        // Strikes while it would be blocked don't lengthen it.
-        guard.strike(ip(1), blocked + Duration::from_secs(30));
+        // Strikes while it would be blocked don't lengthen it, nor cross again.
+        assert!(!guard.strike(ip(1), blocked + Duration::from_secs(30)));
         assert_eq!(guard.would_block(blocked + BLOCK_FOR), 0);
         guard.strike(ip(1), blocked + BLOCK_FOR);
         assert_eq!(guard.strikes(ip(1)), 1, "after it, the count starts over");
