@@ -1961,10 +1961,12 @@ impl Game<'_> {
         keys: &HashSet<(i32, i32)>,
         remove: bool,
     ) -> Vec<((i32, i32), Vec<Tag>)> {
-        let active = self
-            .lan
-            .as_ref()
-            .is_some_and(|host| host.hub.provenance_on());
+        // The save's own switch too: a panic in the network tick saves with the hub out.
+        let active = self.save.provenance_on()
+            || self
+                .lan
+                .as_ref()
+                .is_some_and(|host| host.hub.provenance_on());
         let out = horizon_client::lan::provenance::maybe_disk_codec(active, || {
             self.encode_entity_chunks(keys, remove)
         });
