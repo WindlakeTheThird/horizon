@@ -776,6 +776,7 @@ fn serve_legacy(mut stream: TcpStream, shared: &Shared) -> Result<(), String> {
         out.extend_from_slice(&u.to_be_bytes());
     }
     stream.write_all(&out).map_err(|e| e.to_string())?;
+    super::flood::answered();
     let _ = stream.shutdown(std::net::Shutdown::Both);
     Ok(())
 }
@@ -964,6 +965,8 @@ fn serve_status(
                     &status::Clientbound::StatusResponse(status::StatusResponse { json }).encode(),
                 )
                 .map_err(e)?;
+                // The list got its entry: however the ping ends now, it is no strike.
+                super::flood::answered();
             }
             status::Serverbound::PingRequest(p) => {
                 c.send(&status::Clientbound::PongResponse(p).encode())
@@ -1111,6 +1114,9 @@ fn authenticate(
             Ok(Ok((profile.uuid, profile.properties)))
         }
         Ok(None) => {
+            // A real client joins the session before it answers: a bot-join tool's fake
+            // accounts end here, a strike against the address.
+            super::flood::struck();
             let text = refuse(
                 c,
                 shared,
