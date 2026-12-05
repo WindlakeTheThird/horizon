@@ -597,8 +597,9 @@ pub(crate) fn continues(dir: &Path, bindings: &[Binding]) -> io::Result<bool> {
         }
     }
     // A log that holds no more than its generation's marker, torn or written anew by an open
-    // after the crash, continues the snapshot a binding names.
-    if matched {
+    // after the crash, continues the snapshot a binding names: one on the disk, since two
+    // missing snapshots name no save.
+    if matched && snapshot.is_some() {
         return marker_only(dir);
     }
     Ok(false)

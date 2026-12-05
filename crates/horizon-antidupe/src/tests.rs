@@ -3447,6 +3447,32 @@ fn a_checkpoint_after_a_failed_log_sync_keeps_the_crash_state_through_a_power_lo
     }
 }
 
+/// A store that never wrote a snapshot, killed with only its log's marker, and a crash state from
+/// another store whose binding names no snapshot either: the dirty open drops it.
+#[test]
+fn a_crash_state_without_a_snapshot_isnt_carried_by_the_marker_rule() {
+    let (config, _) = crash_chunk();
+    let fresh = Scratch::new();
+    let ledger = crate::ledger::Ledger::open(config.clone(), &fresh.world()).unwrap();
+    let crashed = Scratch::new();
+    copy_store(&fresh.storage(), &crashed.storage());
+    ledger.flush(Flush::Shutdown);
+    drop(ledger);
+    let store = crashed.storage();
+    assert!(!store.join("snapshot.bin").exists());
+    let own = crate::ledger::PlaceKey::Chunk(0, 99, 99);
+    let doubt = crate::wal::CrashDoubt {
+        bound: 1,
+        bindings: vec![crate::wal::Binding([None, Some((4096, [7; 32])), None])],
+        places: HashSet::from([own.clone()]),
+    };
+    crate::wal::craft_crash_doubt(&store, &doubt).unwrap();
+    let opened = crate::ledger::Ledger::open(config, &crashed.world()).unwrap();
+    let carried = opened.restores(&own);
+    drop(opened);
+    assert!(!carried, "another store's crash state was carried");
+}
+
 /// The control: the crash state of the save the store is at is kept across a clean start.
 #[test]
 fn a_crash_state_of_this_save_is_kept() {
