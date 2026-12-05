@@ -586,6 +586,19 @@ impl Shared {
         uuid: u128,
         name: &str,
     ) -> Option<horizon_core::nbt::Tag> {
+        self.try_admit_counted(address, uuid, name, None)
+    }
+
+    /// [`Self::try_admit`] for a network connection counted as `counted`: it takes the place and
+    /// leaves the waiting list in one step under the lock [`Self::make_room`] closes connections
+    /// under, so a full server can't close it in between. One make_room closed first gets no place.
+    fn try_admit_counted(
+        &self,
+        address: SocketAddr,
+        uuid: u128,
+        name: &str,
+        counted: Option<&Counted>,
+    ) -> Option<horizon_core::nbt::Tag> {
         if self.shutting_down.load(Ordering::Relaxed) {
             return Some(translatable("multiplayer.disconnect.server_shutdown", &[]));
         }
@@ -619,6 +632,9 @@ impl Shared {
                     return Some(translatable("multiplayer.disconnect.server_full", &[]));
                 }
                 if !online.iter().any(|(u, _, _)| *u == uuid) {
+                    if counted.is_some_and(|counted| !self.leave_waiting(counted)) {
+                        return Some(translatable("multiplayer.disconnect.server_full", &[]));
+                    }
                     online.push((uuid, name.to_owned(), true));
                     return None;
                 }
@@ -1220,17 +1236,18 @@ impl Shared {
         self.give_back(&counted.3);
     }
 
-    /// `counted`'s login was admitted ([`Shared::try_admit`]): it holds a player's place now,
-    /// through configuration and play, and a full server no longer closes it. Its time before
-    /// play still ends only at play ([`Self::reached_play`]).
-    fn admitted(&self, counted: Option<&Counted>) {
-        let Some(counted) = counted else {
-            return;
-        };
-        self.waiting
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|w| w.pending.id != counted.2);
+    /// `counted`'s login is being admitted ([`Shared::try_admit_counted`], which holds the player
+    /// list): it leaves the waiting list, so it holds a player's place through configuration and
+    /// play and a full server no longer closes it. False when [`Self::make_room`] closed it
+    /// already: that claims it under the same lock. Its time before play still ends only at play
+    /// ([`Self::reached_play`]).
+    fn leave_waiting(&self, counted: &Counted) -> bool {
+        let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+        if !counted.3.open.load(Ordering::Acquire) {
+            return false;
+        }
+        waiting.retain(|w| w.pending.id != counted.2);
+        true
     }
 
     /// `pending`'s player was handed to the game: its time before play ends. A minute's report
@@ -2011,7 +2028,7 @@ mod tests {
 
     /// As `conn::play` does: out of the waiting list, then handed to the game.
     fn played(shared: &Shared, counted: &Counted) {
-        shared.admitted(Some(counted));
+        assert!(shared.leave_waiting(counted));
         if let Some(report) = shared.reached_play(&counted.3) {
             shared.write_report(report);
         }
@@ -2323,7 +2340,7 @@ mod tests {
         let (lan, _) = flood_lan(true);
         let shared = &lan.shared;
         let counted = shared.count(ip("203.0.113.28")).unwrap();
-        shared.admitted(Some(&counted));
+        assert!(shared.leave_waiting(&counted));
         shared.close_before_play(&counted.3, flood::Outcome::Other);
         assert_eq!(counted_outcome(shared, flood::Outcome::ReachedPlay), 0);
         assert_eq!(counted_outcome(shared, flood::Outcome::Other), 1);
@@ -2339,7 +2356,7 @@ mod tests {
         shared.close_before_play(&first.3, flood::Outcome::Other);
         shared.clock.advance(flood::REPORT_EVERY);
         let player = shared.count(ip("198.51.100.31")).unwrap();
-        shared.admitted(Some(&player));
+        assert!(shared.leave_waiting(&player));
         let report = shared.reached_play(&player.3).expect("a report came due");
         assert!(
             lines.lock().unwrap().is_empty(),
@@ -2760,6 +2777,45 @@ mod tests {
         trickle.join().unwrap();
     }
 
+    /// Admission and making room never interleave: a connection a full server closed first gets
+    /// no place, and one admitted first has left the waiting list with its place, so there is
+    /// nothing to close.
+    #[test]
+    fn admission_and_making_room_never_interleave() {
+        let config = NetConfig {
+            announce: false,
+            listen: false,
+            ..NetConfig::loopback(0, "Race".into(), 1)
+        };
+        let lan = Lan::start_with(Arc::new(data::SyncData::empty()), config).unwrap();
+        let shared = &lan.shared;
+        let (_client, server) = socket_pair();
+        let local: IpAddr = "127.0.0.1".parse().unwrap();
+        let most = shared.max_players() + SPARE_CONNECTIONS;
+        let held: Vec<Counted> = (0..most).map(|_| shared.count(local).unwrap()).collect();
+        let address = SocketAddr::new(local, 40000);
+        shared.wait(&held[0], &server);
+        shared.waiting.lock().unwrap()[0].since -= MAKE_ROOM_AFTER * 2;
+        assert!(shared.make_room(), "the oldest waiting connection is closed");
+        assert!(
+            shared
+                .try_admit_counted(address, 7, "Closed", Some(&held[0]))
+                .is_some(),
+            "a connection closed to make room took a player's place"
+        );
+        assert_eq!(shared.online(), 0);
+        shared.wait(&held[1], &server);
+        shared.waiting.lock().unwrap()[0].since -= MAKE_ROOM_AFTER * 2;
+        assert!(
+            shared
+                .try_admit_counted(address, 8, "First", Some(&held[1]))
+                .is_none()
+        );
+        assert!(!shared.make_room(), "an admitted login is never closed");
+        assert_eq!(shared.online(), 1);
+        drop(held);
+    }
+
     #[test]
     #[ignore = "daily"]
     fn a_full_server_closes_the_connection_that_waited_longest() {
@@ -2809,7 +2865,7 @@ mod tests {
         // Its thread ends and uncounts it; an admitted connection is never closed.
         held.remove(1);
         shared.wait(&newcomer, &server_side);
-        shared.admitted(Some(&newcomer));
+        assert!(shared.leave_waiting(&newcomer));
         assert!(shared.waiting.lock().unwrap().is_empty());
         drop((held, newcomer));
         assert_eq!(shared.connections.load(Ordering::Acquire), 0);

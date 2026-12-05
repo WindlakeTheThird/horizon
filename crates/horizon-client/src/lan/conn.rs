@@ -1426,7 +1426,10 @@ fn serve_login(
     };
     // verifyLoginAndFinishConnectionSetup: PlayerList.canPlayerLogin, then
     // duplicates and a full server.
-    if let Some(reason) = shared.try_admit(address, uuid, &name) {
+    // The place, taken as the connection leaves the waiting list, in one step: a full server no
+    // longer closes it to make room while it configures. Configuration's own limits end one
+    // that stalls there.
+    if let Some(reason) = shared.try_admit_counted(address, uuid, &name, counted.as_ref()) {
         let text = refuse(&mut c, shared, "Server thread", &user, &reason);
         lost(shared, &user, &text);
         return Ok(());
@@ -1434,9 +1437,6 @@ fn serve_login(
     // Holds the admitted uuid until the login reaches play. A panic in a mod listener or in a
     // later login step drops it, which releases the uuid.
     let mut admitted = Admission::new(shared.as_ref(), uuid);
-    // A player's place now: a full server no longer closes this connection to make room while
-    // it configures. Configuration's own limits end one that stalls there.
-    shared.admitted(counted.as_ref());
     // The mods may change the profile the login success carries, before it is sent: a skin mod
     // replaces the `textures` property here. A list past the profile limits keeps the login's own.
     if mod_api::__private::listened(mod_api::HookId::PlayerLoginProfile) {
