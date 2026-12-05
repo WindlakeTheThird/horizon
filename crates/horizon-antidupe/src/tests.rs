@@ -2780,3 +2780,65 @@ fn carried_crash_doubt_stays_with_its_places() {
     );
     clean.flush(Flush::Shutdown);
 }
+
+/// A crash leaves a ground stack in its chunk's last save. The chunk's first load after the
+/// restart gives it back, and a player picks it up, with a copy in the pickup's view: that copy
+/// is the crash's, in the same process and across a clean restart between. Once a save has
+/// sealed the chunk again, a copy is untagged.
+#[test]
+fn a_copy_picked_up_after_a_crash_is_the_crash_until_its_place_saves() {
+    let ground = Location::Entity { uuid: 10, slot: 0 };
+    let chunk = Place::EntityChunk {
+        dim: 0,
+        cx: 1,
+        cz: 1,
+    };
+    let census = |sink: &dyn Sink, tick, pass, held: &[Held]| {
+        sink.census(&Census {
+            tick,
+            pass,
+            place: chunk,
+            held,
+        })
+    };
+    for (restart_between, saved_first) in [(false, false), (true, false), (false, true)] {
+        let scratch = Scratch::new();
+        let ledger = scratch.ledger();
+        let id = ledger.reserve(1).start;
+        let dropped = [totem(id, ground)];
+        census(&*ledger, 1, Pass::Load, &dropped);
+        census(&*ledger, 2, Pass::Save, &dropped);
+        ledger.flush(Flush::Save);
+        let crashed = Scratch::new();
+        copy_store(&scratch.storage(), &crashed.storage());
+        drop(ledger);
+
+        let mut after = crashed.ledger();
+        if restart_between {
+            // The first start after the crash never loads the chunk, and stops cleanly.
+            after.flush(Flush::Shutdown);
+            drop(after);
+            after = crashed.ledger();
+        }
+        census(&*after, 3, Pass::Load, &dropped);
+        if saved_first {
+            census(&*after, 4, Pass::Save, &dropped);
+        }
+        assert!(drain(&*after).is_empty());
+        let child = after.reserve(1).start;
+        let picked = [Held {
+            origin: Origin::CopyOf(StackId::from_raw(id)),
+            ..totem(child, slot(1, 18))
+        }];
+        let pickup = Transaction::new(5, SURVIVAL, Cause::Pickup)
+            .before(&dropped)
+            .after(&picked);
+        let _ = after.transaction(&pickup);
+        let alert = assert_alert(&*after, id, AlertKind::LocationCollision);
+        assert_eq!(
+            alert.post_crash, !saved_first,
+            "restart between: {restart_between}, saved first: {saved_first}: {alert:?}"
+        );
+        after.flush(Flush::Shutdown);
+    }
+}

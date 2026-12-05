@@ -408,6 +408,9 @@ struct Inner {
     /// After a crash: the places the log knows to hold or to have held IDs, until their first
     /// load in this process, which brings back what the crash left on the disk.
     to_restore: HashSet<PlaceKey>,
+    /// After a crash: the places whose first load ran in this process, until a save seals them.
+    /// What they hold came from the crash's disk, and no save has confirmed it since.
+    restored_unsaved: HashSet<PlaceKey>,
     /// Whether the census being observed is such a first load.
     restoring: bool,
     /// After a crash: the IDs it left in doubt, until the ledger next places them: a sighting
@@ -542,6 +545,7 @@ impl Ledger {
                 dir,
                 recovered: HashSet::new(),
                 to_restore: HashSet::new(),
+                restored_unsaved: HashSet::new(),
                 restoring: false,
                 unsure: HashSet::new(),
                 unsent: Vec::new(),
@@ -629,14 +633,18 @@ impl Inner {
     }
 
     /// Whether the crash can explain a sighting of `id`, an ID from before it: seen by a place's
-    /// first load since, one the log has no record of, one whose home no save confirmed and
-    /// that has not turned up since, or one with a sighting elsewhere that only the log or a
-    /// first load showed. Later in the process a copy of a known ID is no crash's doing, and so
-    /// is one the log ended before its last checkpoint.
+    /// first load since, last placed in a place that load gave back and no save has sealed since
+    /// (a copy taken from there, a pickup's included, can be the crash's), one the log has no
+    /// record of, one whose home no save confirmed and that has not turned up since, or one with
+    /// a sighting elsewhere that only the log or a first load showed. Later in the process, once
+    /// its place is saved again, a copy of a known ID is no crash's doing, and so is one the log
+    /// ended before its last checkpoint.
     fn recovery_ambiguous(&self, id: u64) -> bool {
         self.before_crash(id)
             && !self.compacted(id)
             && (self.restoring
+                || (self.state.active.get(&id))
+                    .is_some_and(|entry| self.restored_unsaved.contains(&entry.place))
                 || (!self.carried_only
                     && (self.unrecorded(id)
                         || self.recovered.contains(&id)
@@ -1962,6 +1970,9 @@ impl Ledger {
             && !inner.state.homes.contains_key(&place);
         let restored = loading && (first || unknown);
         inner.restoring = restored;
+        if restored {
+            inner.restored_unsaved.insert(place.clone());
+        }
         let (watched, vehicles) = if self.watched.is_empty() {
             (None, VehicleCounts::new())
         } else {
@@ -2064,6 +2075,10 @@ impl Ledger {
         };
         for &(stack, loc) in view.values() {
             inner.sight(&context, stack, loc, place.clone(), &mut records);
+        }
+        if matches!(c.pass, Pass::Save) {
+            // The save confirms what the place holds now: see `Inner::recovery_ambiguous`.
+            inner.restored_unsaved.remove(&place);
         }
         let current = inner.state.sealed_places.get(&place);
         let missing = inner.state.homes.get(&place).is_some_and(|home| {
