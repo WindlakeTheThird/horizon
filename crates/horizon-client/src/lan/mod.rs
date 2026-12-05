@@ -2777,6 +2777,212 @@ mod tests {
         trickle.join().unwrap();
     }
 
+    /// A login whose client stops reading in configuration (a small receive window it never
+    /// drains) leaves the server's writes blocked, each renewing its write timeout with any
+    /// progress: the configuration's deadline still closes it and gives its place back.
+    #[test]
+    fn a_login_that_stops_reading_in_configuration_loses_its_place_at_the_deadline() {
+        use horizon_protocol::{
+            connection::Connection,
+            crypto::offline_uuid,
+            packets::{
+                Empty,
+                configuration::{self, ServerLink, ServerLinkKind},
+                handshake, login,
+            },
+        };
+        // Half a megabyte of links, sent uncompressed before the client's first answer.
+        let links = (0..32)
+            .map(|n| ServerLink {
+                kind: ServerLinkKind::Known(n % 9),
+                link: format!("https://example.invalid/{n}/{}", "x".repeat(16_000)),
+            })
+            .collect();
+        let config = NetConfig {
+            announce: false,
+            listen: false,
+            compression_threshold: -1,
+            server_links: links,
+            ..NetConfig::loopback(0, "Stall".into(), 1)
+        };
+        let lan = Lan::start_with(Arc::new(data::SyncData::empty()), config).unwrap();
+        let shared = &lan.shared;
+        shared.configuration_limits.lock().unwrap().automatic = Duration::from_secs(1);
+        // A small window on each side: the server's writes block once a few kilobytes wait.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let socket =
+            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        socket.set_recv_buffer_size(4096).unwrap();
+        socket
+            .connect(&listener.local_addr().unwrap().into())
+            .unwrap();
+        let client: TcpStream = socket.into();
+        let server = listener.accept().unwrap().0;
+        socket2::SockRef::from(&server)
+            .set_send_buffer_size(4096)
+            .unwrap();
+        let thread = admit(shared, server, SocketAddr::new(ip("198.51.100.45"), 40000))
+            .expect("served");
+        let mut c = Connection::from_stream(client).unwrap();
+        c.reader
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        for packet in [
+            handshake::Serverbound::Intention(handshake::Intention {
+                protocol: horizon_protocol::PROTOCOL_VERSION,
+                host: "127.0.0.1".into(),
+                port: 0,
+                intent: handshake::LOGIN,
+            })
+            .encode(),
+            login::Serverbound::Hello(login::ServerHello {
+                name: "Stall".into(),
+                uuid: offline_uuid("Stall"),
+            })
+            .encode(),
+        ] {
+            c.send(&packet).unwrap();
+        }
+        loop {
+            let (id, body) = c.recv().unwrap();
+            match login::Clientbound::decode(id, &body).unwrap() {
+                login::Clientbound::Compression(p) => c.set_compression(p.threshold),
+                login::Clientbound::LoginFinished(_) => break,
+                other => panic!("unexpected login packet {other:?}"),
+            }
+        }
+        assert_eq!(shared.online(), 1, "admitted: the place is taken");
+        // It answers blind and reads nothing more: the server sends all it has, then hands its
+        // writer over to play, which drains what the client never reads.
+        for packet in [
+            login::Serverbound::LoginAcknowledged(Empty).encode(),
+            configuration::Serverbound::SelectKnownPacks(configuration::SelectKnownPacks {
+                packs: Vec::new(),
+            })
+            .encode(),
+            configuration::Serverbound::FinishConfiguration(Empty).encode(),
+        ] {
+            c.send(&packet).unwrap();
+        }
+        let start = Instant::now();
+        while shared.online() > 0 && start.elapsed() < Duration::from_secs(8) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let held = start.elapsed();
+        drop(c);
+        let _ = thread.join();
+        assert!(
+            held < Duration::from_secs(4),
+            "a client that reads nothing held the place for {held:?} past a 1 s limit"
+        );
+    }
+
+    /// What a client of this release downloads in configuration from a server of the real data,
+    /// in bytes on the wire and before compression, with the core pack known (vanilla) and with
+    /// none: a slow line moves it far within the 120 s configuration limit. Needs the prepared
+    /// resources (`HORIZON_TEST_RESOURCES`, or the checkout's `.local`); prints its numbers.
+    #[test]
+    fn the_configuration_payload_of_the_real_data() {
+        use horizon_protocol::{
+            connection::Connection,
+            crypto::offline_uuid,
+            packets::{Empty, configuration as cfg, handshake, login},
+        };
+        use std::path::{Path, PathBuf};
+        let root = std::env::var_os("HORIZON_TEST_RESOURCES")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../.local/horizon-client")
+                    .join(horizon_core::VANILLA_VERSION)
+            });
+        if !root.join("registries.json").exists() {
+            return;
+        }
+        let none = &horizon_world::loot::PackOverlay::NONE;
+        let sync = Arc::new(
+            data::SyncData::load(
+                &root,
+                none,
+                &horizon_world::item_defaults::read(&root).unwrap(),
+                &crate::test_resources::server_sources(&root, none),
+            )
+            .unwrap(),
+        );
+        for known in [true, false] {
+            let config = NetConfig {
+                announce: false,
+                listen: false,
+                ..NetConfig::loopback(0, "Measure".into(), 1)
+            };
+            let lan = Lan::start_with(sync.clone(), config).unwrap();
+            let (client, server) = socket_pair();
+            let thread = admit(&lan.shared, server, SocketAddr::new(ip("198.51.100.46"), 40000))
+                .expect("served");
+            let mut c = Connection::from_stream(client).unwrap();
+            c.reader
+                .set_read_timeout(Some(Duration::from_secs(30)))
+                .unwrap();
+            c.send(
+                &handshake::Serverbound::Intention(handshake::Intention {
+                    protocol: horizon_protocol::PROTOCOL_VERSION,
+                    host: "127.0.0.1".into(),
+                    port: 0,
+                    intent: handshake::LOGIN,
+                })
+                .encode(),
+            )
+            .unwrap();
+            c.send(
+                &login::Serverbound::Hello(login::ServerHello {
+                    name: "Measure".into(),
+                    uuid: offline_uuid("Measure"),
+                })
+                .encode(),
+            )
+            .unwrap();
+            loop {
+                let (id, body) = c.recv().unwrap();
+                match login::Clientbound::decode(id, &body).unwrap() {
+                    login::Clientbound::Compression(p) => c.set_compression(p.threshold),
+                    login::Clientbound::LoginFinished(_) => break,
+                    other => panic!("unexpected login packet {other:?}"),
+                }
+            }
+            c.send(&login::Serverbound::LoginAcknowledged(Empty).encode())
+                .unwrap();
+            let wire = c.reader.counters.bytes_in.load(std::sync::atomic::Ordering::Relaxed);
+            let (mut plain, mut packets, started) = (0usize, 0usize, Instant::now());
+            loop {
+                let (id, body) = c.recv().unwrap();
+                plain += body.len();
+                packets += 1;
+                match cfg::Clientbound::decode(id, &body) {
+                    Ok(cfg::Clientbound::SelectKnownPacks(p)) => {
+                        let packs = if known { p.packs } else { Vec::new() };
+                        c.send(
+                            &cfg::Serverbound::SelectKnownPacks(cfg::SelectKnownPacks { packs })
+                                .encode(),
+                        )
+                        .unwrap();
+                    }
+                    Ok(cfg::Clientbound::FinishConfiguration(_)) => break,
+                    _ => {}
+                }
+            }
+            let wire = c.reader.counters.bytes_in.load(std::sync::atomic::Ordering::Relaxed) - wire;
+            println!(
+                "configuration payload ({}): {wire} bytes on the wire, {plain} before compression, \
+                 {packets} packets, {:?} on loopback",
+                if known { "core pack known" } else { "no pack known" },
+                started.elapsed()
+            );
+            assert!(wire < 16 << 20);
+            drop(c);
+            let _ = thread.join();
+        }
+    }
+
     /// An admitted login whose client sends its login acknowledgment a byte at a time is closed at
     /// the configuration limit, and its player's place is given back: the acknowledgment is the
     /// first of the steps the client completes by itself, under the same limit.

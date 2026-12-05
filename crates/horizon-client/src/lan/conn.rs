@@ -89,6 +89,125 @@ impl Default for ConfigurationLimits {
         }
     }
 }
+/// Closes a configuring connection when its deadline passes, from a thread of its own: a write
+/// to a client that doesn't read (a registry burst into a full window, the queued writer's drain
+/// at the hand-off) blocks where no read deadline reaches, and each bit of progress renews
+/// [`WRITE_TIMEOUT`]. The steps the client completes by itself share [`CONFIGURATION_LIMIT`] in
+/// wall time; a prompt holds its own deadline instead ([`Self::pause`]), the server's own work
+/// none. A memory connection (the integrated server's own player) has no watch.
+struct ConfigurationWatch {
+    shared: Option<Arc<(std::sync::Mutex<WatchState>, std::sync::Condvar)>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    /// What is left of the automatic steps' allowance, and since when it runs.
+    left: Duration,
+    since: Option<Instant>,
+}
+
+#[derive(Default)]
+struct WatchState {
+    deadline: Option<Instant>,
+    done: bool,
+    fired: bool,
+}
+
+impl ConfigurationWatch {
+    /// Starts the watch with the automatic steps' allowance running.
+    fn start(c: &Connection, automatic: Duration) -> Result<Self, String> {
+        let mut watch = Self {
+            shared: None,
+            thread: None,
+            left: automatic,
+            since: None,
+        };
+        if c.is_memory() {
+            return Ok(watch);
+        }
+        let closer = c.reader.closer().map_err(|e| e.to_string())?;
+        let shared = Arc::new((
+            std::sync::Mutex::new(WatchState::default()),
+            std::sync::Condvar::new(),
+        ));
+        let watched = shared.clone();
+        let thread = std::thread::Builder::new()
+            .name("horizon-configuration-watch".into())
+            .spawn(move || {
+                let (state, wake) = &*watched;
+                let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+                while !s.done {
+                    s = match s.deadline {
+                        Some(at) if Instant::now() >= at => {
+                            s.fired = true;
+                            closer.close();
+                            return;
+                        }
+                        Some(at) => {
+                            let left = at.saturating_duration_since(Instant::now());
+                            wake.wait_timeout(s, left).unwrap_or_else(|e| e.into_inner()).0
+                        }
+                        None => wake.wait(s).unwrap_or_else(|e| e.into_inner()),
+                    };
+                }
+            })
+            .map_err(|e| format!("cannot watch configuration: {e}"))?;
+        watch.shared = Some(shared);
+        watch.thread = Some(thread);
+        watch.resume();
+        Ok(watch)
+    }
+
+    fn set(&self, deadline: Option<Instant>) {
+        if let Some(shared) = &self.shared {
+            let (state, wake) = &**shared;
+            state.lock().unwrap_or_else(|e| e.into_inner()).deadline = deadline;
+            wake.notify_one();
+        }
+    }
+
+    /// The automatic steps' allowance stops running; `limit` from now holds instead, or no
+    /// deadline at all.
+    fn pause(&mut self, limit: Option<Duration>) {
+        if let Some(since) = self.since.take() {
+            self.left = self.left.saturating_sub(since.elapsed());
+        }
+        self.set(limit.map(|limit| Instant::now() + limit));
+    }
+
+    /// The automatic steps' allowance runs again, from what is left of it.
+    fn resume(&mut self) {
+        let now = Instant::now();
+        self.since = Some(now);
+        self.set(Some(now + self.left));
+    }
+
+    /// Stops the watch: whether a deadline passed first, and it closed the connection.
+    fn finish(mut self) -> bool {
+        self.stop()
+    }
+
+    fn stop(&mut self) -> bool {
+        let Some(shared) = self.shared.take() else {
+            return false;
+        };
+        let fired = {
+            let (state, wake) = &*shared;
+            let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+            s.done = true;
+            wake.notify_one();
+            s.fired
+        };
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        fired
+    }
+}
+
+impl Drop for ConfigurationWatch {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 /// Vanilla's server-side disconnect during login is a JSON component.
 fn login_disconnect(c: &mut Connection, reason: &horizon_core::nbt::Tag) {
     let json = component_json(reason);
@@ -1557,13 +1676,31 @@ fn login_and_configure(
     user: &str,
     properties: Vec<login::Property>,
 ) -> Result<Option<Parts>, String> {
-    let e = |e: horizon_protocol::Error| e.to_string();
     let limits = *shared
         .configuration_limits
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    // The steps the client completes by itself, its login acknowledgment first: the place is
-    // taken already (`try_admit`), so they share one allowance.
+    // The place is taken already (`try_admit`): from here each step runs to a deadline, its
+    // writes included, and the watch closes the connection when one passes.
+    let mut watch = ConfigurationWatch::start(c, limits.automatic)?;
+    let result = configure(c, shared, (uuid, name, user), properties, limits, &mut watch);
+    if watch.finish() {
+        return Err(horizon_protocol::Error::timed_out().to_string());
+    }
+    result
+}
+
+fn configure(
+    c: &mut Connection,
+    shared: &Arc<Shared>,
+    (uuid, name, user): (u128, &str, &str),
+    properties: Vec<login::Property>,
+    limits: ConfigurationLimits,
+    watch: &mut ConfigurationWatch,
+) -> Result<Option<Parts>, String> {
+    let e = |e: horizon_protocol::Error| e.to_string();
+    // The steps the client completes by itself, its login acknowledgment first, share one
+    // allowance: the watch holds them to it in wall time, and each read to what is left of it.
     let mut automatic = limits.automatic;
     // ServerLoginPacketListenerImpl: memory connections are not compressed.
     let threshold = shared.config.compression_threshold;
@@ -1911,6 +2048,8 @@ fn login_and_configure(
     if let Some(text) =
         super::code_of_conduct::pick(&shared.config.code_of_conducts, &info.language)
     {
+        // The player's own time: the prompt's limit holds, not the automatic steps'.
+        watch.pause(Some(limits.prompt));
         accept_code_of_conduct(
             c,
             text,
@@ -1919,25 +2058,37 @@ fn login_and_configure(
             &mut payload_negotiation,
             limits.prompt,
         )?;
+        watch.resume();
     }
-    if let Some(pack) = &shared.config.resource_pack
-        && let Some(rejected) = offer_pack(
-            c,
-            pack,
-            &mut info,
-            &payload_transport,
-            &mut payload_negotiation,
-            limits,
-        )?
-    {
+    let rejected = match &shared.config.resource_pack {
+        Some(pack) => {
+            // The answer, then the download and load: the reads hold each stage to its own
+            // limit, the watch the offer to both.
+            watch.pause(Some(limits.prompt + limits.pack_load));
+            let rejected = offer_pack(
+                c,
+                pack,
+                &mut info,
+                &payload_transport,
+                &mut payload_negotiation,
+                limits,
+            )?;
+            watch.resume();
+            rejected
+        }
+        None => None,
+    };
+    if let Some(rejected) = rejected {
         let (reason, text) = pack_rejected(shared, name, rejected);
         let _ = send(c, cfg::Clientbound::Disconnect(cfg::Disconnect { reason }));
         lost(shared, &format!("{name} ({})", uuid_string(uuid)), &text);
         return Ok(None);
     }
-    if let Some(epoch) = payload_transport.epoch()
-        && !epoch.wait_main()
-    {
+    // The server's own work holds no deadline.
+    watch.pause(None);
+    let ended = (payload_transport.epoch()).is_some_and(|epoch| !epoch.wait_main());
+    watch.resume();
+    if ended {
         return Err("configuration payload epoch ended".into());
     }
     send(c, cfg::Clientbound::FinishConfiguration(Empty))?;
