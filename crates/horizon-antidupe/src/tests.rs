@@ -3250,9 +3250,10 @@ fn a_checkpoint_that_cannot_keep_its_crash_state_waits() {
     drop(after);
 }
 
-/// A crash that tears the log's marker after a clean start, then two opens in a row that end
-/// before they bind the crash state again: both keep its place. The first open truncates the log
-/// and writes the snapshot's marker anew; the second finds that marker.
+/// A crash that tears the log's marker, then two opens in a row that end before they bind the
+/// crash state again: both keep its place. A dirty open bound the crash state to a log with play
+/// in it; the first open after the tear truncates the log and writes the snapshot's marker anew,
+/// and the second finds that marker, shorter than the log the crash state names.
 #[test]
 fn a_torn_log_marker_keeps_the_crash_state_across_two_interrupted_opens() {
     let (config, _) = crash_chunk();
@@ -3260,10 +3261,21 @@ fn a_torn_log_marker_keeps_the_crash_state_across_two_interrupted_opens() {
     let open = |world: &std::path::Path| crate::ledger::Ledger::open(config.clone(), world).unwrap();
     let clean = open(&ours.world());
     assert!(clean.restores(&own));
-    let crashed = Scratch::new();
-    copy_store(&ours.storage(), &crashed.storage());
+    census_chunk(&clean, 4, Pass::Load, 33);
+    census_chunk(&clean, 5, Pass::Save, 33);
+    clean.flush(Flush::Save);
+    let played = Scratch::new();
+    copy_store(&ours.storage(), &played.storage());
     clean.flush(Flush::Shutdown);
     drop(clean);
+    let dirty = open(&played.world());
+    assert!(dirty.restores(&own));
+    let crashed = Scratch::new();
+    copy_store(&played.storage(), &crashed.storage());
+    drop(dirty);
+    let named = crate::wal::read_crash_doubt(&crashed.storage()).unwrap().unwrap();
+    let named = named.bindings[0].0[1].unwrap().0;
+    assert!(named > 64, "the crash state names a log of {named} bytes, no play in it");
     let log = crashed.storage().join("wal.log");
     fs::OpenOptions::new().write(true).open(&log).unwrap().set_len(3).unwrap();
     fs::write(crashed.storage().join("test-kill-points"), b"").unwrap();
