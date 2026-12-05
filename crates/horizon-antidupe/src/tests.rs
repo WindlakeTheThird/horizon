@@ -2453,3 +2453,38 @@ fn a_crash_rollback_takes_an_ended_id_back_in() {
     let lines = clean.query_as(0, &hold, 10, Actor::Server).lines;
     assert!(lines[0].ends_with(" already held."), "{lines:?}");
 }
+
+/// After a crash, the IDs no save confirmed are marked missing until next seen: by design, and
+/// thousands of them on a busy server. Status counts them on their own line, so `missing` and its
+/// per-item lines keep meaning stacks a census of their home missed.
+#[test]
+fn status_counts_ids_unconfirmed_at_a_crash_apart_from_missing() {
+    use horizon_core::provenance::Query;
+    let scratch = Scratch::new();
+    let ledger = scratch.configured(HOLDING);
+    let ids = ledger.reserve(3).start;
+    let (kept, missed, unsaved) = (ids, ids + 1, ids + 2);
+    // Player 1 is saved with two stacks, then with one: the other is missing.
+    let both = [totem(kept, slot(1, 0)), totem(missed, slot(1, 1))];
+    view(&*ledger, 1, Pass::Load, 1, &both);
+    view(&*ledger, 2, Pass::Save, 1, &both);
+    view(&*ledger, 3, Pass::Save, 1, &both[..1]);
+    // Player 2 is loaded and never saved before the crash: its stack is unconfirmed.
+    view(&*ledger, 4, Pass::Load, 2, &[totem(unsaved, slot(2, 0))]);
+    ledger.flush(Flush::Save);
+    let crashed = Scratch::new();
+    copy_store(&scratch.storage(), &crashed.storage());
+    drop(ledger);
+
+    let after = crashed.configured(HOLDING);
+    let status = after.query(0, &Query::Status).lines;
+    assert!(status[0].starts_with("active=1 missing=1 "), "{status:?}");
+    assert!(
+        status.iter().any(|line| line.starts_with("unconfirmed at crash: 1 ")),
+        "{status:?}"
+    );
+    let per_item: Vec<_> = (status.iter())
+        .filter(|line| line.starts_with("missing minecraft:"))
+        .collect();
+    assert_eq!(per_item, ["missing minecraft:totem_of_undying: 1"], "{status:?}");
+}

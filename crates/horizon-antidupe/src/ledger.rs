@@ -1583,20 +1583,23 @@ impl Sink for Ledger {
         match *query {
             Query::Status => {
                 inner.storage_alerts();
+                // Missing: a census of the stack's home missed it. Apart from those, the IDs an
+                // unclean open found no save confirming (UNCONFIRMED), which by design stay
+                // marked until next seen; counted as missing they read like mass loss.
                 let mut missing = BTreeMap::<Arc<str>, usize>::new();
-                for entry in inner
-                    .state
-                    .active
-                    .values()
-                    .filter(|entry| entry.missing_since_tick.is_some())
-                {
-                    *missing.entry(entry.item.clone()).or_default() += 1;
+                let mut unconfirmed = 0usize;
+                for entry in inner.state.active.values() {
+                    match entry.missing_since_tick {
+                        Some(UNCONFIRMED) => unconfirmed += 1,
+                        Some(_) => *missing.entry(entry.item.clone()).or_default() += 1,
+                        None => {}
+                    }
                 }
                 let missing_count: usize = missing.values().sum();
                 let (segments, history_bytes) = self.history.stats();
                 let mut lines = vec![format!(
                     "active={} missing={} terminal={} unsighted minted={} WAL={} bytes history={} bytes ({} segments) degraded={}",
-                    inner.state.active.len() - missing_count,
+                    inner.state.active.len() - missing_count - unconfirmed,
                     missing_count,
                     inner.state.terminal.len(),
                     inner.state.minted.len(),
@@ -1616,6 +1619,12 @@ impl Sink for Ledger {
                     inner.dry_run.len()
                 };
                 lines.push(format!("{label} {count}"));
+                if unconfirmed > 0 {
+                    lines.push(format!(
+                        "unconfirmed at crash: {unconfirmed} (no save confirmed where they were \
+                         before the crash; each is placed again when next seen, not lost)"
+                    ));
+                }
                 if inner.hold_limit_reached {
                     lines.push(format!("Quarantine capacity reached ({MAX_HELD} IDs)."));
                 }
