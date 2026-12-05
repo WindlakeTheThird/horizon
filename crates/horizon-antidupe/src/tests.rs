@@ -2878,6 +2878,108 @@ fn a_copy_picked_up_after_a_crash_is_the_crash_until_its_place_saves() {
     }
 }
 
+/// A crash-tagged copy from a restored place, then a save of that place: a copy made after it
+/// is no crash's, however unchanged the stack's ledger entry is.
+#[test]
+fn a_copy_after_a_crash_tag_and_its_places_save_is_not_the_crash() {
+    let ground = Location::Entity { uuid: 10, slot: 0 };
+    let chunk = Place::EntityChunk {
+        dim: 0,
+        cx: 1,
+        cz: 1,
+    };
+    let census = |sink: &dyn Sink, tick, pass, held: &[Held]| {
+        sink.census(&Census {
+            tick,
+            pass,
+            place: chunk,
+            held,
+        })
+    };
+    let scratch = Scratch::new();
+    let ledger = scratch.ledger();
+    let id = ledger.reserve(1).start;
+    let dropped = [totem(id, ground)];
+    census(&*ledger, 1, Pass::Load, &dropped);
+    census(&*ledger, 2, Pass::Save, &dropped);
+    ledger.flush(Flush::Save);
+    let crashed = Scratch::new();
+    copy_store(&scratch.storage(), &crashed.storage());
+    drop(ledger);
+
+    let after = crashed.ledger();
+    census(&*after, 3, Pass::Load, &dropped);
+    assert!(drain(&*after).is_empty());
+    let copy = |after: &dyn Sink, tick, slot_index| {
+        let child = after.reserve(1).start;
+        let picked = [Held {
+            origin: Origin::CopyOf(StackId::from_raw(id)),
+            ..totem(child, slot(1, slot_index))
+        }];
+        let _ = after.transaction(
+            &Transaction::new(tick, SURVIVAL, Cause::Pickup)
+                .before(&dropped)
+                .after(&picked),
+        );
+        assert_alert(after, id, AlertKind::LocationCollision)
+    };
+    assert!(copy(&*after, 4, 18).post_crash, "the crash's own copy");
+    census(&*after, 5, Pass::Save, &dropped);
+    let later = copy(&*after, 6, 19);
+    assert!(!later.post_crash, "a copy after the save: {later:?}");
+    after.flush(Flush::Shutdown);
+}
+
+/// The crash's own overlap: two restored places show the same stack. One's save leaves the doubt
+/// the other gives, whichever loaded last.
+#[test]
+fn a_crash_doubt_two_restored_places_share_lasts_until_both_save() {
+    let ground = |uuid| Location::Entity { uuid, slot: 0 };
+    let chunk = |cx| Place::EntityChunk { dim: 0, cx, cz: 1 };
+    let census = |sink: &dyn Sink, tick, pass, cx, held: &[Held]| {
+        sink.census(&Census {
+            tick,
+            pass,
+            place: chunk(cx),
+            held,
+        })
+    };
+    let scratch = Scratch::new();
+    let ledger = scratch.ledger();
+    let id = ledger.reserve(1).start;
+    let first = [totem(id, ground(10))];
+    let second = [totem(id, ground(11))];
+    census(&*ledger, 1, Pass::Load, 1, &first);
+    census(&*ledger, 2, Pass::Save, 1, &first);
+    ledger.flush(Flush::Save);
+    let crashed = Scratch::new();
+    copy_store(&scratch.storage(), &crashed.storage());
+    drop(ledger);
+
+    let after = crashed.ledger();
+    // The other place loads first, then the one the log names.
+    census(&*after, 3, Pass::Load, 2, &second);
+    census(&*after, 3, Pass::Load, 1, &first);
+    let _ = drain(&*after);
+    let copy = |after: &dyn Sink, tick, slot_index| {
+        let child = after.reserve(1).start;
+        let picked = [Held {
+            origin: Origin::CopyOf(StackId::from_raw(id)),
+            ..totem(child, slot(1, slot_index))
+        }];
+        let _ = after.transaction(
+            &Transaction::new(tick, SURVIVAL, Cause::Pickup)
+                .before(&first)
+                .after(&picked),
+        );
+        assert_alert(after, id, AlertKind::LocationCollision)
+    };
+    census(&*after, 4, Pass::Save, 1, &first);
+    let while_one = copy(&*after, 5, 18);
+    assert!(while_one.post_crash, "chunk 2 is unsaved: {while_one:?}");
+    after.flush(Flush::Shutdown);
+}
+
 /// After a crash, a player's file gives back a stack that also turns up live elsewhere (a ground
 /// item the crash's disk kept too). When the player's next save finds both, the alert is the
 /// crash's, unless a save has sealed the player since the restart. Live copies are held either
