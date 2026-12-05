@@ -3313,6 +3313,37 @@ fn an_rc8_crash_state_is_kept_and_written_anew() {
     assert!(inflation_after_start(&scratch, 10));
 }
 
+/// A checkpoint put off while the ledger's enqueue had degraded the writer (records refused,
+/// in no log) keeps it degraded until a checkpoint lands.
+#[test]
+fn a_checkpoint_put_off_keeps_a_degraded_writer_degraded() {
+    let config = Config {
+        enabled: true,
+        track: Track::Valuables,
+        log: String::new(),
+        checkpoint_mb: 0,
+        ..Config::default()
+    };
+    let (ours, _) = crash_state_with_a_place_of_its_own(&config);
+    let store = ours.storage();
+    let clean = crate::ledger::Ledger::open(config, &ours.world()).unwrap();
+    census_chunk(&clean, 4, Pass::Load, 33);
+    clean.degrade_writer();
+    fs::create_dir_all(store.join("post_crash.bin.tmp").join("x")).unwrap();
+    clean.flush(Flush::Save);
+    // Queued behind the checkpoint: answered once it was put off.
+    let _ = clean.ask_rebind();
+    let kept = clean.writer_degraded();
+    fs::remove_dir_all(store.join("post_crash.bin.tmp")).unwrap();
+    clean.flush(Flush::Save);
+    let _ = clean.ask_rebind();
+    let recovered = !clean.writer_degraded();
+    clean.flush(Flush::Shutdown);
+    drop(clean);
+    assert!(kept, "a put-off checkpoint cleared the degraded writer");
+    assert!(recovered, "the next checkpoint didn't recover the writer");
+}
+
 /// The control: the crash state of the save the store is at is kept across a clean start.
 #[test]
 fn a_crash_state_of_this_save_is_kept() {

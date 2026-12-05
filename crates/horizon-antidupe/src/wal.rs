@@ -759,6 +759,10 @@ enum Work {
         /// The crash's doubt to make durable before the checkpoint is published, or none to leave
         /// the crash state as it is.
         doubt: Option<Doubt>,
+        /// Its number, and whether the writer was degraded when it was queued: the records
+        /// refused since need this snapshot.
+        seq: u64,
+        needed: bool,
         ack: mpsc::Sender<io::Result<(Vec<u64>, u64)>>,
     },
     /// [`Writer::bind`].
@@ -778,6 +782,10 @@ struct WriterHealth {
     queue_peak: usize,
     /// [`Queued::bytes`] of the queued appends.
     queued_bytes: usize,
+    /// Checkpoints queued since the start, and the last of them the worker failed or put off:
+    /// the queue clears the degraded flag after it sends one, but not for that one.
+    checkpoints: u64,
+    kept_degraded: u64,
 }
 
 impl WriterHealth {
@@ -1097,16 +1105,27 @@ impl Writer {
         doubt: Option<Doubt>,
     ) -> io::Result<Receiver<io::Result<(Vec<u64>, u64)>>> {
         let (ack, reply) = mpsc::channel();
+        let (seq, needed) = {
+            let mut health = self.health.lock().unwrap();
+            health.checkpoints += 1;
+            (health.checkpoints, health.degraded)
+        };
         self.send(Work::Checkpoint {
             state: Box::new(state.for_checkpoint()),
             shutdown,
             doubt,
+            seq,
+            needed,
             ack,
         })?;
         // The snapshot holds every record made so far, so new ones are taken again from here:
         // they queue behind it. Cleared only once the worker had written it, the records made
-        // meanwhile were refused and in no snapshot. A failed checkpoint degrades it anew.
-        self.health.lock().unwrap().degraded = false;
+        // meanwhile were refused and in no snapshot. A failed or put-off checkpoint degrades it
+        // anew, also when the worker got to it before this line.
+        let mut health = self.health.lock().unwrap();
+        if health.kept_degraded != seq {
+            health.degraded = false;
+        }
         Ok(reply)
     }
 
@@ -1280,8 +1299,17 @@ fn run_writer(
                 state,
                 shutdown,
                 doubt,
+                seq,
+                needed,
                 ack,
             }) => {
+                // The snapshot didn't land: the writer stays degraded, the queue's clear after
+                // sending it notwithstanding.
+                let keep_degraded = |err: &io::Error| {
+                    let mut health = health.lock().unwrap();
+                    health.kept_degraded = seq;
+                    health.fail(&dir, "checkpoint", err);
+                };
                 if dirty
                     && !degraded
                     && let Err(err) = sync_wal(&mut wal)
@@ -1336,15 +1364,15 @@ fn run_writer(
                         log::error!(
                             "anti-dupe checkpoint put off: can't keep the crash state with it: {err}"
                         );
-                        // A writer degraded before needed this snapshot for the records it
-                        // refused meanwhile: it stays degraded.
-                        if degraded {
-                            report("checkpoint", &err);
+                        // A writer degraded before (here, or by the ledger's enqueue) needed
+                        // this snapshot for the records it refused meanwhile: it stays degraded.
+                        if degraded || needed {
+                            keep_degraded(&err);
                         }
                         let _ = ack.send(Err(err));
                     }
                     Err(err) => {
-                        report("checkpoint", &err);
+                        keep_degraded(&err);
                         degraded = true;
                         let _ = ack.send(Err(err));
                     }

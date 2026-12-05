@@ -483,6 +483,15 @@ impl Ledger {
         inner.writer.bind(inner.crash_doubt())
     }
 
+    /// The writer degrades as the ledger's enqueue degrades it when it falls behind.
+    pub(crate) fn degrade_writer(&self) {
+        self.inner.lock().unwrap().writer.overflow(1, 1);
+    }
+
+    pub(crate) fn writer_degraded(&self) -> bool {
+        self.inner.lock().unwrap().writer.is_degraded()
+    }
+
     /// Whether `place`'s first load after a crash is still to come.
     pub(crate) fn restores(&self, place: &PlaceKey) -> bool {
         self.inner.lock().unwrap().to_restore.contains(place)
