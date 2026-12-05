@@ -875,27 +875,30 @@ pub(super) fn read_snapshot(bytes: &[u8], instance: u16) -> io::Result<(State, u
 }
 
 /// What a crash still leaves in doubt at a clean shutdown: see `wal::write_crash_doubt`.
-/// The crash state's own version: 1 had no [`super::Binding`], 2 bound it by CRC; both are read
-/// as unreadable.
-const CRASH_VERSION: u8 = 3;
+/// The crash state's own version: 1 had no [`super::Binding`], 2 bound it by CRC, 3 had one
+/// binding; all are read as unreadable.
+const CRASH_VERSION: u8 = 4;
 
 pub(super) fn crash_doubt(
     bound: u64,
-    binding: &super::Binding,
+    bindings: &[super::Binding],
     places: &HashSet<PlaceKey>,
 ) -> io::Result<Vec<u8>> {
     let mut out = Encode(vec![CRASH_VERSION]);
     out.u64(bound);
-    for part in binding.0 {
-        match part {
-            Some((len, digest)) => {
-                out.u8(1);
-                out.u64(len);
-                for byte in digest {
-                    out.u8(byte);
+    out.u8(u8::try_from(bindings.len()).map_err(|_| invalid("too many crash doubt bindings"))?);
+    for binding in bindings {
+        for part in binding.0 {
+            match part {
+                Some((len, digest)) => {
+                    out.u8(1);
+                    out.u64(len);
+                    for byte in digest {
+                        out.u8(byte);
+                    }
                 }
+                None => out.u8(0),
             }
-            None => out.u8(0),
         }
     }
     out.len(places.len())?;
@@ -911,21 +914,26 @@ pub(super) fn read_crash_doubt(bytes: &[u8]) -> io::Result<super::CrashDoubt> {
         return Err(invalid("unsupported anti-dupe crash doubt version"));
     }
     let bound = reader.u64()?;
-    let mut binding = super::Binding([None; 3]);
-    for part in &mut binding.0 {
-        *part = match reader.u8()? {
-            0 => None,
-            1 => {
-                let len = reader.u64()?;
-                let mut digest = [0; 32];
-                for byte in &mut digest {
-                    *byte = reader.u8()?;
-                }
-                Some((len, digest))
+    let bindings = (0..reader.u8()?)
+        .map(|_| {
+            let mut binding = super::Binding([None; 3]);
+            for part in &mut binding.0 {
+                *part = match reader.u8()? {
+                    0 => None,
+                    1 => {
+                        let len = reader.u64()?;
+                        let mut digest = [0; 32];
+                        for byte in &mut digest {
+                            *byte = reader.u8()?;
+                        }
+                        Some((len, digest))
+                    }
+                    _ => return Err(invalid("invalid anti-dupe crash doubt binding")),
+                };
             }
-            _ => return Err(invalid("invalid anti-dupe crash doubt binding")),
-        };
-    }
+            Ok(binding)
+        })
+        .collect::<io::Result<Vec<_>>>()?;
     let count = reader.count(1)?;
     let places = (0..count)
         .map(|_| reader.place())
@@ -933,7 +941,7 @@ pub(super) fn read_crash_doubt(bytes: &[u8]) -> io::Result<super::CrashDoubt> {
     reader.done()?;
     Ok(super::CrashDoubt {
         bound,
-        binding,
+        bindings,
         places,
     })
 }

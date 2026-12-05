@@ -3027,6 +3027,72 @@ fn a_dirty_open_keeps_its_own_crash_state() {
     }
 }
 
+/// A kill at any point of a checkpoint's publication (copies of the store as each step leaves
+/// it, not a drop, which waits and binds again) leaves a crash state the store continues: a dirty
+/// open of each keeps it.
+#[test]
+fn a_kill_anywhere_in_a_checkpoint_keeps_the_crash_state() {
+    let config = Config {
+        enabled: true,
+        track: Track::Valuables,
+        log: String::new(),
+        checkpoint_mb: 0,
+        ..Config::default()
+    };
+    let census = |sink: &dyn Sink, tick, pass, cx: i32| {
+        sink.census(&Census {
+            tick,
+            pass,
+            place: Place::Chunk { dim: 0, cx, cz: 9 },
+            held: &[diamond(
+                3,
+                Location::Block {
+                    dim: 0,
+                    pos: [cx * 16, 64, 150],
+                    slot: 0,
+                },
+            )],
+        })
+    };
+    let ours = Scratch::new();
+    let open = |world: &std::path::Path| crate::ledger::Ledger::open(config.clone(), world).unwrap();
+    // A crash, then a clean stop that keeps chunk 31 in doubt.
+    let ledger = open(&ours.world());
+    census(&ledger, 1, Pass::Load, 31);
+    census(&ledger, 2, Pass::Save, 31);
+    census(&ledger, 3, Pass::Unload, 31);
+    drop(ledger);
+    let after = open(&ours.world());
+    after.flush(Flush::Shutdown);
+    drop(after);
+    // A clean start plays on and checkpoints, copied at each step of its publication.
+    let clean = open(&ours.world());
+    census(&clean, 4, Pass::Load, 33);
+    census(&clean, 5, Pass::Save, 33);
+    assert!(drain(&clean).is_empty());
+    fs::write(ours.storage().join("test-kill-points"), b"").unwrap();
+    clean.flush(Flush::Save);
+    clean.flush(Flush::Save);
+    assert!(drain(&clean).is_empty());
+    fs::remove_file(ours.storage().join("test-kill-points")).unwrap();
+    clean.flush(Flush::Shutdown);
+    drop(clean);
+    for step in ["start", "sidecar", "snapshot", "archive", "log"] {
+        let world = ours.world().join(format!("kill-{step}"));
+        if step == "sidecar" && !world.exists() {
+            continue; // the old code has no such step
+        }
+        assert!(world.exists(), "{step}: no copy");
+        let recovered = open(&world);
+        assert!(
+            world.join("horizon-antidupe/post_crash.bin").exists(),
+            "{step}: a kill here drops the crash state"
+        );
+        assert!(recovered.places_to_restore() >= 1, "{step}");
+        drop(recovered);
+    }
+}
+
 /// The control: the crash state of the save the store is at is kept across a clean start.
 #[test]
 fn a_crash_state_of_this_save_is_kept() {

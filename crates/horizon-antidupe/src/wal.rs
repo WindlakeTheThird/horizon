@@ -510,7 +510,9 @@ const CRASH_FILE: &str = "post_crash.bin";
 
 pub(crate) struct CrashDoubt {
     pub(crate) bound: u64,
-    pub(crate) binding: Binding,
+    /// The saves it belongs to: one, or while a checkpoint publishes, each state the disk can
+    /// be left in ([`commit_snapshot`]).
+    pub(crate) bindings: Vec<Binding>,
     pub(crate) places: HashSet<PlaceKey>,
 }
 
@@ -563,22 +565,32 @@ fn digest_of(file: File, limit: u64) -> io::Result<(u64, Digest)> {
     }
 }
 
-/// Whether the store in `dir` still continues the save `binding` names after a run that ended in
-/// a crash: the run appended to the log and rewrote `level.dat`, but the snapshot is the same and
-/// the log starts with the one the binding names. A checkpoint since (a new snapshot, a new log)
-/// or another store reads as not.
-pub(crate) fn continues(dir: &Path, binding: &Binding) -> io::Result<bool> {
-    if digest(&dir.join(SNAPSHOT_FILE))? != binding.0[0] {
-        return Ok(false);
+/// The length and SHA-256 of `bytes`.
+fn digest_bytes(bytes: &[u8]) -> (u64, Digest) {
+    use sha2::{Digest as _, Sha256};
+    (bytes.len() as u64, Sha256::digest(bytes).into())
+}
+
+/// Whether the store in `dir` still continues a save one of `bindings` names after a run that
+/// ended in a crash: the run appended to the log and rewrote `level.dat`, but the snapshot is the
+/// same and the log starts with the one the binding names. A checkpoint since (a new snapshot, a
+/// new log) or another store reads as not.
+pub(crate) fn continues(dir: &Path, bindings: &[Binding]) -> io::Result<bool> {
+    let snapshot = digest(&dir.join(SNAPSHOT_FILE))?;
+    for binding in bindings.iter().filter(|binding| binding.0[0] == snapshot) {
+        let continued = match binding.0[1] {
+            None => !dir.join(WAL_FILE).exists(),
+            Some((len, log)) => match File::open(dir.join(WAL_FILE)) {
+                Ok(file) => digest_of(file, len)? == (len, log),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+                Err(err) => return Err(err),
+            },
+        };
+        if continued {
+            return Ok(true);
+        }
     }
-    let Some((len, log)) = binding.0[1] else {
-        return Ok(!dir.join(WAL_FILE).exists());
-    };
-    match File::open(dir.join(WAL_FILE)) {
-        Ok(file) => Ok(digest_of(file, len)? == (len, log)),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(err),
-    }
+    Ok(false)
 }
 
 pub(crate) fn read_crash_doubt(dir: &Path) -> io::Result<Option<CrashDoubt>> {
@@ -595,17 +607,24 @@ pub(crate) fn write_crash_doubt(
     doubt: Option<(u64, &HashSet<PlaceKey>)>,
 ) -> io::Result<()> {
     match doubt {
-        Some((bound, places)) => {
-            let mut bytes = codec::crash_doubt(bound, &binding(dir)?, places)?;
-            append_crc(&mut bytes);
-            atomic_write(dir, CRASH_FILE, &bytes)
-        }
+        Some((bound, places)) => write_crash_doubt_bound(dir, bound, &[binding(dir)?], places),
         None => match fs::remove_file(dir.join(CRASH_FILE)) {
             Ok(()) => sync_dir(dir),
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(err) => Err(err),
         },
     }
+}
+
+fn write_crash_doubt_bound(
+    dir: &Path,
+    bound: u64,
+    bindings: &[Binding],
+    places: &HashSet<PlaceKey>,
+) -> io::Result<()> {
+    let mut bytes = codec::crash_doubt(bound, bindings, places)?;
+    append_crc(&mut bytes);
+    atomic_write(dir, CRASH_FILE, &bytes)
 }
 
 fn atomic_write(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
@@ -696,6 +715,8 @@ enum Work {
     Checkpoint {
         state: Box<State>,
         shutdown: bool,
+        /// The crash's doubt to bind to the checkpoint before it is published.
+        doubt: Option<(u64, HashSet<PlaceKey>)>,
         ack: mpsc::Sender<io::Result<(Vec<u64>, u64)>>,
     },
 }
@@ -986,6 +1007,17 @@ impl Writer {
     }
 
     pub(crate) fn save(&mut self, state: &mut State, shutdown: bool) -> io::Result<()> {
+        self.save_with(state, shutdown, None)
+    }
+
+    /// [`Self::save`]; a checkpoint it writes first binds `doubt`, the crash's doubt, to every
+    /// state its publication can leave on the disk.
+    pub(crate) fn save_with(
+        &mut self,
+        state: &mut State,
+        shutdown: bool,
+        doubt: Option<(u64, HashSet<PlaceKey>)>,
+    ) -> io::Result<()> {
         if !shutdown {
             let (ack, reply) = mpsc::channel();
             self.send(Work::Barrier(ack))?;
@@ -995,7 +1027,7 @@ impl Writer {
                 return Ok(());
             }
         }
-        let reply = self.queue_checkpoint(state, shutdown)?;
+        let reply = self.queue_checkpoint(state, shutdown, doubt)?;
         if shutdown {
             let result = reply.recv().map_err(|_| writer_stopped())?.map(|_| ());
             self.join();
@@ -1008,7 +1040,7 @@ impl Writer {
 
     #[cfg(test)]
     pub(crate) fn checkpoint(&mut self, state: &State, shutdown: bool) -> io::Result<()> {
-        self.queue_checkpoint(state, shutdown)?
+        self.queue_checkpoint(state, shutdown, None)?
             .recv()
             .map_err(|_| writer_stopped())?
             .map(|_| ())
@@ -1023,11 +1055,13 @@ impl Writer {
         &self,
         state: &State,
         shutdown: bool,
+        doubt: Option<(u64, HashSet<PlaceKey>)>,
     ) -> io::Result<Receiver<io::Result<(Vec<u64>, u64)>>> {
         let (ack, reply) = mpsc::channel();
         self.send(Work::Checkpoint {
             state: Box::new(state.for_checkpoint()),
             shutdown,
+            doubt,
             ack,
         })?;
         // The snapshot holds every record made so far, so new ones are taken again from here:
@@ -1206,6 +1240,7 @@ fn run_writer(
             Ok(Work::Checkpoint {
                 state,
                 shutdown,
+                doubt,
                 ack,
             }) => {
                 if dirty
@@ -1215,8 +1250,9 @@ fn run_writer(
                     report("WAL sync", &err);
                     degraded = true;
                 }
-                let result = codec::snapshot(&state)
-                    .and_then(|data| commit_snapshot(&dir, &mut generation, wal_generation, &data));
+                let result = codec::snapshot(&state).and_then(|data| {
+                    commit_snapshot(&dir, (&mut generation, wal_generation), &data, doubt.as_ref())
+                });
                 match result {
                     Ok(file) => {
                         let bytes = file.metadata().map_or(18, |meta| meta.len());
@@ -1265,9 +1301,9 @@ fn run_writer(
 
 fn commit_snapshot(
     dir: &Path,
-    generation: &mut u64,
-    wal_generation: u64,
+    (generation, wal_generation): (&mut u64, u64),
     data: &[u8],
+    doubt: Option<&(u64, HashSet<PlaceKey>)>,
 ) -> io::Result<File> {
     let next = generation
         .checked_add(1)
@@ -1277,20 +1313,79 @@ fn commit_snapshot(
     bytes.extend_from_slice(&next.to_le_bytes());
     bytes.extend_from_slice(data);
     append_crc(&mut bytes);
+    kill_point(dir, "start");
+    if let Some((bound, places)) = doubt {
+        // The crash's doubt first, bound to each state a kill can leave from here on: the old
+        // snapshot and log, the new snapshot with the old log, and with the new log (which an
+        // open after a kill between the two also starts). A dirty open keeps it only while the
+        // store continues one ([`continues`]); the ledger binds it to one again once this lands.
+        let old = binding(dir)?;
+        let snapshot = Some(digest_bytes(&bytes));
+        let fresh = Some(digest_bytes(&marker(next)?));
+        let bindings = [
+            old,
+            Binding([snapshot, old.0[1], old.0[2]]),
+            Binding([snapshot, fresh, old.0[2]]),
+        ];
+        if let Err(err) = write_crash_doubt_bound(dir, *bound, &bindings, places) {
+            log::error!("keep the anti-dupe crash state: {err}");
+        }
+        kill_point(dir, "sidecar");
+    }
     atomic_write(dir, SNAPSHOT_FILE, &bytes)?;
     *generation = next;
+    kill_point(dir, "snapshot");
     // If interrupted here, open() sees the old marker and archives it before
     // resetting. Never truncate the old inode after publishing its history link.
     history::archive(dir, wal_generation)?;
+    kill_point(dir, "archive");
     replace_wal(dir, next)?;
+    kill_point(dir, "log");
     OpenOptions::new().append(true).open(dir.join(WAL_FILE))
 }
 
-fn replace_wal(dir: &Path, generation: u64) -> io::Result<()> {
+/// A log that holds only its generation's marker, as a checkpoint or a reset starts it.
+fn marker(generation: u64) -> io::Result<Vec<u8>> {
     let mut marker = Vec::new();
     write_frame(&mut marker, &codec::marker(generation))?;
-    atomic_write(dir, WAL_FILE, &marker)
+    Ok(marker)
 }
+
+fn replace_wal(dir: &Path, generation: u64) -> io::Result<()> {
+    atomic_write(dir, WAL_FILE, &marker(generation)?)
+}
+
+/// In a test that asks for it (a `test-kill-points` file in the store), copies the store as a
+/// kill at `step` of a checkpoint's publication leaves it, to `<world>/kill-<step>/`.
+#[cfg(test)]
+fn kill_point(dir: &Path, step: &str) {
+    fn copy(from: &Path, to: &Path) -> io::Result<()> {
+        fs::create_dir_all(to)?;
+        for entry in fs::read_dir(from)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name == "test-kill-points" || name == "ledger.lock" {
+                continue;
+            }
+            if entry.file_type()?.is_dir() {
+                copy(&entry.path(), &to.join(&name))?;
+            } else {
+                fs::copy(entry.path(), to.join(&name))?;
+            }
+        }
+        Ok(())
+    }
+    if let Some(world) = dir.parent()
+        && dir.join("test-kill-points").exists()
+    {
+        let to = world.join(format!("kill-{step}")).join("horizon-antidupe");
+        let _ = fs::remove_dir_all(&to);
+        copy(dir, &to).unwrap();
+    }
+}
+
+#[cfg(not(test))]
+fn kill_point(_: &Path, _: &str) {}
 
 #[cfg(test)]
 mod tests {

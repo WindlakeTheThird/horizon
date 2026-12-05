@@ -508,7 +508,7 @@ impl Ledger {
         let found = wal::binding(&dir);
         let sidecar = wal::read_crash_doubt(&dir).map(|doubt| {
             doubt.map(|doubt| {
-                let continued = wal::continues(&dir, &doubt.binding);
+                let continued = wal::continues(&dir, &doubt.bindings);
                 (doubt, continued)
             })
         });
@@ -663,7 +663,7 @@ fn carried_doubt(
             Err(err) => drop_it(format!("can't tell which save it belongs to: {err}")),
         },
         Ok(Some((doubt, _))) => match found {
-            Ok(found) if found == doubt.binding => Some(doubt),
+            Ok(found) if doubt.bindings.contains(&found) => Some(doubt),
             Ok(_) => drop_it(
                 "it was written with another save of this world (restored apart from it, or the \
                  world ran without anti-dupe since)"
@@ -1383,7 +1383,11 @@ impl Inner {
         }
         self.ship_with(true);
         self.writer.collect_checkpoint(&mut self.state);
-        match self.writer.save(&mut self.state, shutdown) {
+        // A checkpoint binds the crash's doubt before it replaces the store: see `commit_snapshot`.
+        let doubt = (self.recovery_bound)
+            .filter(|_| !self.to_restore.is_empty())
+            .map(|bound| (bound, self.to_restore.clone()));
+        match self.writer.save_with(&mut self.state, shutdown, doubt) {
             Ok(()) if shutdown => {
                 // The crash's doubt first: a shutdown marked clean without it would forget it,
                 // while one left unclean recomputes it on the next start.
