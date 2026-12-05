@@ -2488,3 +2488,84 @@ fn status_counts_ids_unconfirmed_at_a_crash_apart_from_missing() {
         .collect();
     assert_eq!(per_item, ["missing minecraft:totem_of_undying: 1"], "{status:?}");
 }
+
+/// A crash leaves the places it may have rolled back in doubt until each loads once. A clean
+/// restart before then keeps that doubt. The world-copy test's case: a chunk is sealed with 3
+/// diamonds, saved again with 19 whose seal record the crash loses, and loads with 19 after it.
+/// That is the crash's doing, tagged post_crash, whether the chunk loads in the first process
+/// after the crash or after a clean restart that never loaded it.
+#[test]
+fn a_crash_stays_in_doubt_across_a_clean_restart() {
+    let config = Config {
+        enabled: true,
+        track: Track::Valuables,
+        log: String::new(),
+        ..Config::default()
+    };
+    let place = Place::Chunk {
+        dim: 0,
+        cx: -94,
+        cz: 19,
+    };
+    let chest = Location::Block {
+        dim: 0,
+        pos: [-1500, 64, 310],
+        slot: 0,
+    };
+    let census = |sink: &dyn Sink, tick, pass, count| {
+        sink.census(&Census {
+            tick,
+            pass,
+            place,
+            held: &[diamond(count, chest)],
+        })
+    };
+    for restart_between in [false, true] {
+        let scratch = Scratch::new();
+        let ledger = crate::ledger::Ledger::open(config.clone(), &scratch.world()).unwrap();
+        census(&ledger, 1, Pass::Load, 3);
+        census(&ledger, 2, Pass::Save, 3);
+        ledger.flush(Flush::Save);
+        let crashed = Scratch::new();
+        copy_store(&scratch.storage(), &crashed.storage());
+        drop(ledger);
+
+        let open = || crate::ledger::Ledger::open(config.clone(), &crashed.world()).unwrap();
+        let mut after = open();
+        if restart_between {
+            // The first start after the crash never loads the chunk, and stops cleanly.
+            after.flush(Flush::Shutdown);
+            drop(after);
+            after = open();
+        }
+        census(&after, 3, Pass::Load, 19);
+        let alert = assert_alert(&after, 0, AlertKind::CountInflation);
+        assert!(alert.post_crash, "restart between: {restart_between}: {alert:?}");
+        // Once loaded, the chunk is past the crash: a later inflation there is no crash's.
+        census(&after, 4, Pass::Unload, 19);
+        census(&after, 5, Pass::Load, 20);
+        let alert = assert_alert(&after, 0, AlertKind::CountInflation);
+        assert!(!alert.post_crash, "restart between: {restart_between}: {alert:?}");
+    }
+}
+
+/// Once every place in doubt has loaded, the doubt ends: the next clean start keeps nothing.
+#[test]
+fn a_crash_doubt_ends_once_its_places_have_loaded() {
+    let scratch = Scratch::new();
+    let ledger = scratch.configured(HOLDING);
+    let id = ledger.reserve(1).start;
+    let at_one = [totem(id, slot(1, 0))];
+    view(&*ledger, 1, Pass::Load, 1, &at_one);
+    view(&*ledger, 2, Pass::Save, 1, &at_one);
+    ledger.flush(Flush::Save);
+    let crashed = Scratch::new();
+    copy_store(&scratch.storage(), &crashed.storage());
+    drop(ledger);
+
+    let after = crashed.configured(HOLDING);
+    view(&*after, 3, Pass::Load, 1, &at_one);
+    after.flush(Flush::Shutdown);
+    drop(after);
+    assert!(!crashed.storage().join("post_crash.bin").exists());
+}

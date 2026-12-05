@@ -398,6 +398,8 @@ struct Inner {
     allocator: Allocator,
     writer: Writer,
     recovery_bound: Option<u64>,
+    /// The store's folder, which keeps the crash's doubt across a clean shutdown.
+    dir: std::path::PathBuf,
     /// After a crash: the IDs whose home no save confirmed, which the open marked missing.
     recovered: HashSet<u64>,
     /// After a crash: the places the log knows to hold or to have held IDs, until their first
@@ -464,14 +466,26 @@ impl Ledger {
 
 impl Ledger {
     pub(crate) fn open(config: Config, world: &Path) -> io::Result<Self> {
-        let (state, allocator, writer, post_crash) =
-            wal::open_with_config(&world.join("horizon-antidupe"), config.instance, &config)?;
+        let dir = world.join("horizon-antidupe");
+        let (state, allocator, writer, mut post_crash) =
+            wal::open_with_config(&dir, config.instance, &config)?;
+        // A crash an earlier process opened after and left in doubt at its clean shutdown. One
+        // that can't be read is taken as a crash now: that recomputes the doubt in full.
+        let carried = wal::read_crash_doubt(&dir).unwrap_or_else(|err| {
+            log::warn!("read the anti-dupe crash state: {err}; treating this start as after a crash");
+            post_crash = true;
+            None
+        });
         if state.held.len() > MAX_HELD {
             return Err(io::Error::other(
                 "saved anti-dupe holds exceed the quarantine limit",
             ));
         }
-        let recovery_bound = post_crash.then(|| allocator.recovery_bound());
+        let recovery_bound = if post_crash {
+            Some(allocator.recovery_bound())
+        } else {
+            carried.as_ref().map(|doubt| doubt.bound)
+        };
         let alert_log = if config.log.is_empty() {
             None
         } else {
@@ -523,6 +537,7 @@ impl Ledger {
                 allocator,
                 writer,
                 recovery_bound,
+                dir,
                 recovered: HashSet::new(),
                 to_restore: HashSet::new(),
                 restoring: false,
@@ -553,6 +568,12 @@ impl Ledger {
                 .collect();
             inner.unsure = state.pending_collisions.keys().copied().collect();
             inner.mark_unconfirmed();
+            if let Some(doubt) = carried {
+                inner.to_restore.extend(doubt.places);
+            }
+        } else if let Some(doubt) = carried {
+            // An earlier crash's places, as its own process left them at its shutdown.
+            ledger.inner.get_mut().unwrap().to_restore = doubt.places;
         }
         Ok(ledger)
     }
@@ -1210,11 +1231,19 @@ impl Inner {
         self.ship();
         self.writer.collect_checkpoint(&mut self.state);
         match self.writer.save(&mut self.state, shutdown) {
-            Ok(()) => {
-                if shutdown && let Err(err) = self.allocator.clean_shutdown() {
+            Ok(()) if shutdown => {
+                // The crash's doubt first: a shutdown marked clean without it would forget it,
+                // while one left unclean recomputes it on the next start.
+                let doubt = (self.recovery_bound)
+                    .filter(|_| !self.to_restore.is_empty())
+                    .map(|bound| (bound, &self.to_restore));
+                if let Err(err) = wal::write_crash_doubt(&self.dir, doubt) {
+                    log::error!("keep the anti-dupe crash state: {err}");
+                } else if let Err(err) = self.allocator.clean_shutdown() {
                     log::error!("mark anti-dupe shutdown clean: {err}");
                 }
             }
+            Ok(()) => {}
             Err(err) if !self.writer.is_degraded() => log::error!("flush anti-dupe ledger: {err}"),
             Err(_) => {}
         }

@@ -499,6 +499,46 @@ fn verify_crc(bytes: &[u8]) -> io::Result<&[u8]> {
     Ok(data)
 }
 
+/// What a crash still leaves in doubt at a clean shutdown: its ID bound and the places not loaded
+/// once since, whose first load can still bring back what the crash's save held. Kept until every
+/// such place has loaded: without it a clean restart forgets the crash, and what such a load
+/// brings back reads as a live dupe. Doubt about single IDs stays with the process that saw them:
+/// copies both seen live before a clean restart are no crash's after it. A file of its own, which
+/// older binaries ignore, so a store stays readable by them; the WAL's records are not.
+const CRASH_FILE: &str = "post_crash.bin";
+
+pub(crate) struct CrashDoubt {
+    pub(crate) bound: u64,
+    pub(crate) places: HashSet<PlaceKey>,
+}
+
+pub(crate) fn read_crash_doubt(dir: &Path) -> io::Result<Option<CrashDoubt>> {
+    match fs::read(dir.join(CRASH_FILE)) {
+        Ok(bytes) => codec::read_crash_doubt(verify_crc(&bytes)?).map(Some),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// Writes the doubt, or removes the file when there is none.
+pub(crate) fn write_crash_doubt(
+    dir: &Path,
+    doubt: Option<(u64, &HashSet<PlaceKey>)>,
+) -> io::Result<()> {
+    match doubt {
+        Some((bound, places)) => {
+            let mut bytes = codec::crash_doubt(bound, places)?;
+            append_crc(&mut bytes);
+            atomic_write(dir, CRASH_FILE, &bytes)
+        }
+        None => match fs::remove_file(dir.join(CRASH_FILE)) {
+            Ok(()) => sync_dir(dir),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        },
+    }
+}
+
 fn atomic_write(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     let tmp = dir.join(format!("{name}.tmp"));
     let mut file = File::create(&tmp)?;

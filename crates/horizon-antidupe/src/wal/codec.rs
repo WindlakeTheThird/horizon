@@ -873,3 +873,31 @@ pub(super) fn read_snapshot(bytes: &[u8], instance: u16) -> io::Result<(State, u
     reader.done()?;
     Ok((state, generation))
 }
+
+/// What a crash still leaves in doubt at a clean shutdown: see `wal::write_crash_doubt`.
+pub(super) fn crash_doubt(
+    bound: u64,
+    places: &HashSet<PlaceKey>,
+) -> io::Result<Vec<u8>> {
+    let mut out = Encode(vec![VERSION]);
+    out.u64(bound);
+    out.len(places.len())?;
+    for place in places {
+        out.place(place)?;
+    }
+    Ok(out.0)
+}
+
+pub(super) fn read_crash_doubt(bytes: &[u8]) -> io::Result<super::CrashDoubt> {
+    let mut reader = Decode(bytes);
+    if reader.u8()? != VERSION {
+        return Err(invalid("unsupported anti-dupe crash doubt version"));
+    }
+    let bound = reader.u64()?;
+    let count = reader.count(1)?;
+    let places = (0..count)
+        .map(|_| reader.place())
+        .collect::<io::Result<HashSet<_>>>()?;
+    reader.done()?;
+    Ok(super::CrashDoubt { bound, places })
+}
