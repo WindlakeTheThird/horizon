@@ -655,12 +655,21 @@ impl Inner {
         self.before_crash(id)
             && !self.compacted(id)
             && (self.restoring
-                || (self.state.active.get(&id))
-                    .is_some_and(|entry| self.restored_unsaved.contains(&entry.place))
+                || self.in_restored_place(id)
                 || (!self.carried_only
                     && (self.unrecorded(id)
                         || self.recovered.contains(&id)
                         || self.unsure.contains(&id))))
+    }
+
+    /// Whether the log last placed `id` in a place the crash's disk gave back in this process
+    /// and no save has sealed since. Of the crash's doubts, the only one that holds for two live
+    /// copies: those are confirmed once both are seen live, unless they came back from that disk.
+    fn in_restored_place(&self, id: u64) -> bool {
+        self.before_crash(id)
+            && !self.compacted(id)
+            && (self.state.active.get(&id))
+                .is_some_and(|entry| self.restored_unsaved.contains(&entry.place))
     }
 
     /// Whether `id` was issued before the crash this process opened after.
@@ -924,8 +933,13 @@ impl Inner {
                 std::collections::hash_map::Entry::Occupied(mut entry) => {
                     let (_, first) = *entry.get();
                     if first != loc {
-                        let post_crash = !live && self.recovery_ambiguous(id);
-                        self.hold_live(tick, records, id, post_crash);
+                        let post_crash = if live {
+                            self.in_restored_place(id)
+                        } else {
+                            self.recovery_ambiguous(id)
+                        };
+                        // Two live copies are held all the same.
+                        self.hold_live(tick, records, id, !live && post_crash);
                         self.alert_with_recovery(
                             tick,
                             AlertKind::LocationCollision,
@@ -1252,8 +1266,14 @@ impl Inner {
                 let home = self.state.active[&id].home;
                 let unsure = self.recovery_ambiguous(id);
                 for sight in sights {
-                    let post_crash = !(live && sight.live) && unsure;
-                    self.hold_live(tick, records, id, post_crash);
+                    let both_live = live && sight.live;
+                    let post_crash = if both_live {
+                        self.in_restored_place(id)
+                    } else {
+                        unsure
+                    };
+                    // Two live copies are held all the same.
+                    self.hold_live(tick, records, id, !both_live && post_crash);
                     self.alert_with_recovery(
                         tick,
                         AlertKind::LocationCollision,

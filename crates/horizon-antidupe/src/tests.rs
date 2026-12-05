@@ -2877,3 +2877,43 @@ fn a_copy_picked_up_after_a_crash_is_the_crash_until_its_place_saves() {
         after.flush(Flush::Shutdown);
     }
 }
+
+/// After a crash, a player's file gives back a stack that also turns up live elsewhere (a ground
+/// item the crash's disk kept too). When the player's next save finds both, the alert is the
+/// crash's, unless a save has sealed the player since the restart. Live copies are held either
+/// way.
+#[test]
+fn two_live_copies_of_a_stack_the_crash_gave_back_are_the_crash() {
+    for saved_first in [false, true] {
+        let scratch = Scratch::new();
+        let ledger = scratch.configured(QUARANTINE);
+        let id = ledger.reserve(1).start;
+        let carried = [totem(id, slot(1, 3))];
+        view(&*ledger, 1, Pass::Load, 1, &carried);
+        view(&*ledger, 2, Pass::Save, 1, &carried);
+        ledger.flush(Flush::Save);
+        let crashed = Scratch::new();
+        copy_store(&scratch.storage(), &crashed.storage());
+        drop(ledger);
+
+        let after = crashed.configured(QUARANTINE);
+        view(&*after, 3, Pass::Load, 1, &carried);
+        if saved_first {
+            view(&*after, 4, Pass::Save, 1, &carried);
+        }
+        assert!(drain(&*after).is_empty());
+        let ground = [totem(id, Location::Entity { uuid: 20, slot: 0 })];
+        let _ = after.transaction(&Transaction::new(5, Actor::Server, Cause::Tick).after(&ground));
+        view(&*after, 6, Pass::Save, 1, &carried);
+        let alerts: Vec<_> = (drain(&*after).into_iter())
+            .filter(|alert| alert.id.raw() == id)
+            .collect();
+        assert!(!alerts.is_empty(), "saved first: {saved_first}");
+        assert!(
+            alerts.iter().all(|alert| alert.post_crash != saved_first),
+            "saved first: {saved_first}: {alerts:?}"
+        );
+        assert_eq!(standing(&*after), [(id, true)], "saved first: {saved_first}");
+        after.flush(Flush::Shutdown);
+    }
+}
