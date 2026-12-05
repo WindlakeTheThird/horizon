@@ -94,6 +94,9 @@ impl Game<'_> {
             let tick = host.hub.ticks;
             let max_stack = |stack: &ItemStack| stack.max_stack_size(world_items!(self));
             let (guests, mut provenance) = host.hub.provenance_parts();
+            // With provenance the files are written to the disk all at once below, and each seal
+            // observed once its file is there: the same view, in the same tick.
+            let mut sealed = Vec::new();
             guests.update_all(|g| {
                 if g.placed {
                     // Read-only fixture input, correlated with the real save receipt.
@@ -110,16 +113,24 @@ impl Game<'_> {
                     if let Some(provenance) = provenance.as_deref_mut() {
                         let mut view = provenance.census_view(&max_stack);
                         view.player(g, true, false);
-                view.saved_vehicle(g);
-                        let held = view.finish();
-                        if self.player_autosaves.enqueue_disk(g, &self.world_root, true) {
-                            provenance.census(tick, Pass::Save, Place::Player(g.uuid), &held);
-                        }
+                        view.saved_vehicle(g);
+                        sealed.push((g.conn, view.finish()));
                     } else {
                         self.player_autosaves.enqueue(g, &self.world_root);
                     }
                 }
             });
+            if let Some(provenance) = provenance.as_deref_mut() {
+                let players: Vec<_> = (sealed.iter())
+                    .filter_map(|(conn, _)| guests.iter().find(|g| g.conn == *conn))
+                    .collect();
+                let written = self.player_autosaves.save_disk_all(&players, &self.world_root);
+                for ((player, (_, held)), written) in players.iter().zip(&sealed).zip(written) {
+                    if written {
+                        provenance.census(tick, Pass::Save, Place::Player(player.uuid), held);
+                    }
+                }
+            }
         }
         if self.options.execution_role == execution_role::ExecutionRole::DedicatedServer
             && let Some(host) = self.lan.as_ref()

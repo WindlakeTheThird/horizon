@@ -573,6 +573,38 @@ impl Autosaves {
         }
     }
 
+    /// The autosave of many players with their stack IDs: every file written to the disk at once
+    /// ([`crate::save::write_dats_durable`]), after the autosaves queued before. Whether each was
+    /// written, in order: a seal is observed only for a file that was.
+    pub fn save_disk_all(&mut self, guests: &[&Guest], world: &Path) -> Vec<bool> {
+        let ready = self.completed(true);
+        self.ready.extend(ready);
+        let files = (guests.iter())
+            .map(|guest| {
+                let tag = maybe_disk_codec(true, || encode_player_tag(guest));
+                (path(world, guest.uuid), tag)
+            })
+            .collect();
+        let results = crate::save::write_dats_durable(files);
+        (guests.iter().zip(results))
+            .map(|(guest, result)| match result {
+                Ok(()) => {
+                    self.ready.push(SavedPlayer {
+                        uuid: guest.uuid,
+                        name: guest.name.clone(),
+                    });
+                    true
+                }
+                Err(error) => {
+                    let error = format!("{error} (player {} is not saved)", guest.name);
+                    log::warn!("Horizon: {error}");
+                    self.error = Some(error);
+                    false
+                }
+            })
+            .collect()
+    }
+
     /// Serialize a newer logout snapshot after every queued autosave.
     /// Returns the completed autosaves and whether the logout snapshot was written.
     pub fn save_after(&mut self, guest: &Guest, world: &Path) -> (Vec<SavedPlayer>, bool) {
