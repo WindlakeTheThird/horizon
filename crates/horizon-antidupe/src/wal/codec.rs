@@ -875,12 +875,26 @@ pub(super) fn read_snapshot(bytes: &[u8], instance: u16) -> io::Result<(State, u
 }
 
 /// What a crash still leaves in doubt at a clean shutdown: see `wal::write_crash_doubt`.
+/// The crash state's own version: 1 had no [`super::Binding`] and is read as unreadable.
+const CRASH_VERSION: u8 = 2;
+
 pub(super) fn crash_doubt(
     bound: u64,
+    binding: &super::Binding,
     places: &HashSet<PlaceKey>,
 ) -> io::Result<Vec<u8>> {
-    let mut out = Encode(vec![VERSION]);
+    let mut out = Encode(vec![CRASH_VERSION]);
     out.u64(bound);
+    for part in binding.0 {
+        match part {
+            Some((len, crc)) => {
+                out.u8(1);
+                out.u64(len);
+                out.u32(crc);
+            }
+            None => out.u8(0),
+        }
+    }
     out.len(places.len())?;
     for place in places {
         out.place(place)?;
@@ -890,14 +904,26 @@ pub(super) fn crash_doubt(
 
 pub(super) fn read_crash_doubt(bytes: &[u8]) -> io::Result<super::CrashDoubt> {
     let mut reader = Decode(bytes);
-    if reader.u8()? != VERSION {
+    if reader.u8()? != CRASH_VERSION {
         return Err(invalid("unsupported anti-dupe crash doubt version"));
     }
     let bound = reader.u64()?;
+    let mut binding = super::Binding([None; 3]);
+    for part in &mut binding.0 {
+        *part = match reader.u8()? {
+            0 => None,
+            1 => Some((reader.u64()?, reader.u32()?)),
+            _ => return Err(invalid("invalid anti-dupe crash doubt binding")),
+        };
+    }
     let count = reader.count(1)?;
     let places = (0..count)
         .map(|_| reader.place())
         .collect::<io::Result<HashSet<_>>>()?;
     reader.done()?;
-    Ok(super::CrashDoubt { bound, places })
+    Ok(super::CrashDoubt {
+        bound,
+        binding,
+        places,
+    })
 }

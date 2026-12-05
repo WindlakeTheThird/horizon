@@ -398,6 +398,9 @@ struct Inner {
     allocator: Allocator,
     writer: Writer,
     recovery_bound: Option<u64>,
+    /// The bound is an earlier crash's, carried across a clean shutdown: only the first loads of
+    /// the places it left in doubt can bring back what that crash's save held.
+    carried_only: bool,
     /// The store's folder, which keeps the crash's doubt across a clean shutdown.
     dir: std::path::PathBuf,
     /// After a crash: the IDs whose home no save confirmed, which the open marked missing.
@@ -467,15 +470,13 @@ impl Ledger {
 impl Ledger {
     pub(crate) fn open(config: Config, world: &Path) -> io::Result<Self> {
         let dir = world.join("horizon-antidupe");
-        let (state, allocator, writer, mut post_crash) =
+        // Before the open writes anything: the files as the last shutdown left them.
+        let found = wal::binding(&dir);
+        let (state, allocator, writer, post_crash) =
             wal::open_with_config(&dir, config.instance, &config)?;
-        // A crash an earlier process opened after and left in doubt at its clean shutdown. One
-        // that can't be read is taken as a crash now: that recomputes the doubt in full.
-        let carried = wal::read_crash_doubt(&dir).unwrap_or_else(|err| {
-            log::warn!("read the anti-dupe crash state: {err}; treating this start as after a crash");
-            post_crash = true;
-            None
-        });
+        let carried = carried_doubt(&dir, post_crash, found);
+        // A clean start that carries an earlier crash's doubt keeps it to the places it names.
+        let carried_only = carried.is_some() && !post_crash;
         if state.held.len() > MAX_HELD {
             return Err(io::Error::other(
                 "saved anti-dupe holds exceed the quarantine limit",
@@ -537,6 +538,7 @@ impl Ledger {
                 allocator,
                 writer,
                 recovery_bound,
+                carried_only,
                 dir,
                 recovered: HashSet::new(),
                 to_restore: HashSet::new(),
@@ -579,6 +581,39 @@ impl Ledger {
     }
 }
 
+/// The doubt an earlier process kept at its clean shutdown, when it is still this store's
+/// ([`wal::Binding`], `found` before this open wrote anything). After a new crash it adds to the
+/// doubt recomputed in full. One written with another save (restored apart from its store, or the
+/// world ran without anti-dupe since) or one that can't be read is dropped with a warning and
+/// removed: the ledger's own state says whether this start is after a crash.
+fn carried_doubt(
+    dir: &Path,
+    post_crash: bool,
+    found: io::Result<wal::Binding>,
+) -> Option<wal::CrashDoubt> {
+    let drop_it = |why: String| {
+        log::warn!("anti-dupe crash state dropped: {why}");
+        if let Err(err) = wal::write_crash_doubt(dir, None) {
+            log::warn!("remove the anti-dupe crash state: {err}");
+        }
+        None
+    };
+    match wal::read_crash_doubt(dir) {
+        Ok(None) => None,
+        Ok(Some(doubt)) if post_crash => Some(doubt),
+        Ok(Some(doubt)) => match found {
+            Ok(found) if found == doubt.binding => Some(doubt),
+            Ok(_) => drop_it(
+                "it was written with another save of this world (restored apart from it, or the \
+                 world ran without anti-dupe since)"
+                    .into(),
+            ),
+            Err(err) => drop_it(format!("can't tell which save it belongs to: {err}")),
+        },
+        Err(err) => drop_it(format!("can't read it: {err}")),
+    }
+}
+
 const MAX_HELD: usize = 65_536;
 
 impl Inner {
@@ -602,9 +637,10 @@ impl Inner {
         self.before_crash(id)
             && !self.compacted(id)
             && (self.restoring
-                || self.unrecorded(id)
-                || self.recovered.contains(&id)
-                || self.unsure.contains(&id))
+                || (!self.carried_only
+                    && (self.unrecorded(id)
+                        || self.recovered.contains(&id)
+                        || self.unsure.contains(&id))))
     }
 
     /// Whether `id` was issued before the crash this process opened after.
@@ -1921,6 +1957,7 @@ impl Ledger {
         // A place the log has no save or stack of brings back only what the records the crash
         // lost would have shown.
         let unknown = inner.recovery_bound.is_some()
+            && !inner.carried_only
             && !inner.state.sealed_places.contains_key(&place)
             && !inner.state.homes.contains_key(&place);
         let restored = loading && (first || unknown);

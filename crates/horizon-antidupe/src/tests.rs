@@ -2617,3 +2617,166 @@ fn a_crash_doubt_ends_once_its_places_have_loaded() {
     drop(after);
     assert!(!crashed.storage().join("post_crash.bin").exists());
 }
+
+/// The chunk and chest of the crash-state tests: three diamonds sealed, nineteen at a later load.
+fn crash_chunk() -> (Config, impl Fn(&dyn Sink, u64, Pass, u32)) {
+    let config = Config {
+        enabled: true,
+        track: Track::Valuables,
+        log: String::new(),
+        ..Config::default()
+    };
+    let place = Place::Chunk {
+        dim: 0,
+        cx: 31,
+        cz: 9,
+    };
+    let chest = Location::Block {
+        dim: 0,
+        pos: [500, 64, 150],
+        slot: 0,
+    };
+    let census = move |sink: &dyn Sink, tick, pass, count| {
+        sink.census(&Census {
+            tick,
+            pass,
+            place,
+            held: &[diamond(count, chest)],
+        })
+    };
+    (config, census)
+}
+
+/// A crash with the chunk sealed, then a first start after it that never loads the chunk and stops
+/// cleanly: the chunk stays in doubt in `post_crash.bin`. `before_stop` runs before that stop.
+fn crash_then_clean_stop(scratch: &Scratch, before_stop: impl FnOnce()) {
+    let (config, census) = crash_chunk();
+    let open = || crate::ledger::Ledger::open(config.clone(), &scratch.world()).unwrap();
+    let ledger = open();
+    census(&ledger, 1, Pass::Load, 3);
+    census(&ledger, 2, Pass::Save, 3);
+    census(&ledger, 3, Pass::Unload, 3);
+    drop(ledger);
+    let after = open();
+    before_stop();
+    after.flush(Flush::Shutdown);
+    drop(after);
+    assert!(scratch.storage().join("post_crash.bin").exists());
+}
+
+/// The chunk's next load after a start: whether its inflation is tagged as the crash's.
+fn inflation_after_start(scratch: &Scratch, tick: u64) -> bool {
+    let (config, census) = crash_chunk();
+    let ledger = crate::ledger::Ledger::open(config, &scratch.world()).unwrap();
+    census(&ledger, tick, Pass::Load, 19);
+    let alert = assert_alert(&ledger, 0, AlertKind::CountInflation);
+    ledger.flush(Flush::Shutdown);
+    alert.post_crash
+}
+
+/// The control: the crash state of the save the store is at is kept across a clean start.
+#[test]
+fn a_crash_state_of_this_save_is_kept() {
+    let scratch = Scratch::new();
+    crash_then_clean_stop(&scratch, || {});
+    assert!(inflation_after_start(&scratch, 10));
+}
+
+/// The world ran on an engine without anti-dupe since the crash state was written (an S2
+/// rollback): that engine rewrote level.dat and ignored the store. The state is dropped and the
+/// rollback's own changes are not tagged as the old crash's.
+#[test]
+fn a_crash_state_is_dropped_after_the_world_ran_without_anti_dupe() {
+    let scratch = Scratch::new();
+    let level = scratch.world().join("level.dat");
+    crash_then_clean_stop(&scratch, || fs::write(&level, b"saved by S3").unwrap());
+    fs::write(&level, b"saved by S2 since").unwrap();
+    assert!(!inflation_after_start(&scratch, 10));
+    assert!(!scratch.storage().join("post_crash.bin").exists());
+}
+
+/// A crash state restored apart from its store (a backup's, put back over a later save) belongs
+/// to another save: it is dropped.
+#[test]
+fn a_crash_state_restored_apart_from_its_store_is_dropped() {
+    let scratch = Scratch::new();
+    crash_then_clean_stop(&scratch, || {});
+    let file = scratch.storage().join("post_crash.bin");
+    let old = fs::read(&file).unwrap();
+    // A later clean run saves another place and keeps the chunk in doubt in a new crash state.
+    let (config, _) = crash_chunk();
+    let later = crate::ledger::Ledger::open(config, &scratch.world()).unwrap();
+    later.census(&Census {
+        tick: 20,
+        pass: Pass::Save,
+        place: Place::Chunk { dim: 0, cx: -2, cz: 4 },
+        held: &[diamond(
+            5,
+            Location::Block {
+                dim: 0,
+                pos: [-30, 64, 70],
+                slot: 0,
+            },
+        )],
+    });
+    later.flush(Flush::Shutdown);
+    drop(later);
+    assert_ne!(fs::read(&file).unwrap(), old, "the later run wrote its own");
+    fs::write(&file, &old).unwrap();
+    assert!(!inflation_after_start(&scratch, 30));
+    assert!(!file.exists());
+}
+
+/// A crash state that can't be read on a ledger that was shut down clean is dropped with a
+/// warning: the start is not taken as after a crash.
+#[test]
+fn an_unreadable_crash_state_on_a_clean_ledger_is_dropped() {
+    let scratch = Scratch::new();
+    let (config, census) = crash_chunk();
+    let ledger = crate::ledger::Ledger::open(config, &scratch.world()).unwrap();
+    census(&ledger, 1, Pass::Load, 3);
+    census(&ledger, 2, Pass::Save, 3);
+    census(&ledger, 3, Pass::Unload, 3);
+    ledger.flush(Flush::Shutdown);
+    drop(ledger);
+    let file = scratch.storage().join("post_crash.bin");
+    fs::write(&file, b"not a crash state").unwrap();
+    assert!(!inflation_after_start(&scratch, 10));
+    assert!(!file.exists());
+}
+
+/// A clean start that carries an earlier crash's doubt keeps it to the places it names: an ID the
+/// log never recorded, found at a place the crash left in no doubt, is no crash's.
+#[test]
+fn carried_crash_doubt_stays_with_its_places() {
+    use horizon_core::provenance::Query;
+
+    let scratch = Scratch::new();
+    let ledger = scratch.configured(QUARANTINE);
+    let ids = ledger.reserve(2).start;
+    let (lost, kept) = (ids, ids + 1);
+    let other = [totem(kept, slot(2, 0))];
+    view(&*ledger, 1, Pass::Load, 2, &other);
+    view(&*ledger, 2, Pass::Save, 2, &other);
+    ledger.flush(Flush::Save);
+    let crashed = Scratch::new();
+    copy_store(&scratch.storage(), &crashed.storage());
+    drop(ledger);
+    // The first start after the crash never loads place 2, and stops cleanly.
+    let after = crashed.configured(QUARANTINE);
+    after.flush(Flush::Shutdown);
+    drop(after);
+    assert!(crashed.storage().join("post_crash.bin").exists());
+
+    let clean = crashed.configured(QUARANTINE);
+    let found = [totem(lost, slot(1, 0))];
+    view(&*clean, 3, Pass::Load, 1, &found);
+    let alerts = drain(&*clean);
+    assert!(alerts.iter().all(|alert| !alert.post_crash), "{alerts:?}");
+    let trace = clean.query(0, &Query::Trace(StackId::from_raw(lost))).lines;
+    assert!(
+        !trace.iter().any(|line| line.contains("Adopted")),
+        "{trace:#?}"
+    );
+    clean.flush(Flush::Shutdown);
+}

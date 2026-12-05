@@ -504,12 +504,43 @@ fn verify_crc(bytes: &[u8]) -> io::Result<&[u8]> {
 /// such place has loaded: without it a clean restart forgets the crash, and what such a load
 /// brings back reads as a live dupe. Doubt about single IDs stays with the process that saw them:
 /// copies both seen live before a clean restart are no crash's after it. A file of its own, which
-/// older binaries ignore, so a store stays readable by them; the WAL's records are not.
+/// older binaries ignore, so a store stays readable by them; the WAL's records are not. It is
+/// bound to the save it was written with ([`Binding`]).
 const CRASH_FILE: &str = "post_crash.bin";
 
 pub(crate) struct CrashDoubt {
     pub(crate) bound: u64,
+    pub(crate) binding: Binding,
     pub(crate) places: HashSet<PlaceKey>,
+}
+
+/// The save a crash state belongs to: the store's snapshot and log, and the world's `level.dat`,
+/// as the clean shutdown that wrote it left them (length and CRC of each, None for a missing
+/// file). A later save of the store, a crash state restored apart from its store, and a world an
+/// engine without anti-dupe ran since (it rewrites `level.dat` and leaves this folder alone) all
+/// differ from it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Binding(pub(crate) [Option<(u64, u32)>; 3]);
+
+/// The [`Binding`] of the store in `dir` and its world as they are now.
+pub(crate) fn binding(dir: &Path) -> io::Result<Binding> {
+    let level = match dir.parent() {
+        Some(world) => digest(&world.join("level.dat"))?,
+        None => None,
+    };
+    Ok(Binding([
+        digest(&dir.join(SNAPSHOT_FILE))?,
+        digest(&dir.join(WAL_FILE))?,
+        level,
+    ]))
+}
+
+fn digest(path: &Path) -> io::Result<Option<(u64, u32)>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some((bytes.len() as u64, crc32fast::hash(&bytes)))),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
 }
 
 pub(crate) fn read_crash_doubt(dir: &Path) -> io::Result<Option<CrashDoubt>> {
@@ -527,7 +558,7 @@ pub(crate) fn write_crash_doubt(
 ) -> io::Result<()> {
     match doubt {
         Some((bound, places)) => {
-            let mut bytes = codec::crash_doubt(bound, places)?;
+            let mut bytes = codec::crash_doubt(bound, &binding(dir)?, places)?;
             append_crc(&mut bytes);
             atomic_write(dir, CRASH_FILE, &bytes)
         }
