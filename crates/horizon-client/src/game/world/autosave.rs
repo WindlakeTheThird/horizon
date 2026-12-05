@@ -121,15 +121,15 @@ impl Game<'_> {
                 }
             });
             if let Some(provenance) = provenance.as_deref_mut() {
-                let players: Vec<_> = (sealed.iter())
-                    .filter_map(|(conn, _)| guests.iter().find(|g| g.conn == *conn))
+                let players: Vec<_> = (sealed.into_iter())
+                    .filter_map(|(conn, held)| {
+                        guests.iter().find(|g| g.conn == conn).map(|g| (g, held))
+                    })
                     .collect();
-                let written = self.player_autosaves.save_disk_all(&players, &self.world_root);
-                for ((player, (_, held)), written) in players.iter().zip(&sealed).zip(written) {
-                    if written {
-                        provenance.census(tick, Pass::Save, Place::Player(player.uuid), held);
-                    }
-                }
+                self.player_autosaves
+                    .save_disk_sealed(players, &self.world_root, |player, held| {
+                        provenance.census(tick, Pass::Save, Place::Player(player.uuid), &held)
+                    });
             }
         }
         if self.options.execution_role == execution_role::ExecutionRole::DedicatedServer

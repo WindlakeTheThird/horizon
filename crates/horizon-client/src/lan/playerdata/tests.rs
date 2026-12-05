@@ -24,6 +24,37 @@ fn guest() -> Guest {
     )
 }
 
+/// An autosave of many players whose files land but one: each landed player gets its seal with
+/// its own census, in order, and the one whose file isn't on the disk gets none.
+#[test]
+fn a_player_whose_file_fails_in_a_batch_gets_no_seal() {
+    let dir = tempfile::tempdir().unwrap();
+    let players: Vec<Guest> = (0..5u128)
+        .map(|n| {
+            let mut g = guest();
+            g.uuid = 100 + n;
+            g.name = format!("P{n}");
+            g
+        })
+        .collect();
+    // Player 102's new file can't be made: a folder stands where it goes.
+    let blocked = path(dir.path(), 102).with_extension("dat_new");
+    std::fs::create_dir_all(blocked.join("x")).unwrap();
+    let mut autosaves = Autosaves::default();
+    let mut sealed = Vec::new();
+    autosaves.save_disk_sealed(
+        players.iter().map(|g| (g, g.uuid * 10)).collect(),
+        dir.path(),
+        |g, census| sealed.push((g.uuid, census)),
+    );
+    assert_eq!(sealed, vec![(100, 1000), (101, 1010), (103, 1030), (104, 1040)]);
+    for n in [100, 101, 103, 104] {
+        assert!(path(dir.path(), n).exists(), "{n} is on the disk");
+    }
+    assert!(!path(dir.path(), 102).exists());
+    assert!(autosaves.error.as_deref().is_some_and(|e| e.contains("P2")), "{:?}", autosaves.error);
+}
+
 /// #9965: the owner's warden warning level and cooldown reach the file on
 /// a save, instead of the ones the file was loaded with.
 #[test]

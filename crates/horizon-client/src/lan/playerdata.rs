@@ -574,35 +574,40 @@ impl Autosaves {
     }
 
     /// The autosave of many players with their stack IDs: every file written to the disk at once
-    /// ([`crate::save::write_dats_durable`]), after the autosaves queued before. Whether each was
-    /// written, in order: a seal is observed only for a file that was.
-    pub fn save_disk_all(&mut self, guests: &[&Guest], world: &Path) -> Vec<bool> {
+    /// ([`crate::save::write_dats_durable`]), after the autosaves queued before. `seal` hears each
+    /// player whose file is on the disk, in order, with what came with it; a player whose file
+    /// isn't gets no seal and the error is kept.
+    pub fn save_disk_sealed<T>(
+        &mut self,
+        players: Vec<(&Guest, T)>,
+        world: &Path,
+        mut seal: impl FnMut(&Guest, T),
+    ) {
         let ready = self.completed(true);
         self.ready.extend(ready);
-        let files = (guests.iter())
-            .map(|guest| {
+        let files = (players.iter())
+            .map(|(guest, _)| {
                 let tag = maybe_disk_codec(true, || encode_player_tag(guest));
                 (path(world, guest.uuid), tag)
             })
             .collect();
         let results = crate::save::write_dats_durable(files);
-        (guests.iter().zip(results))
-            .map(|(guest, result)| match result {
+        for ((guest, with), result) in players.into_iter().zip(results) {
+            match result {
                 Ok(()) => {
                     self.ready.push(SavedPlayer {
                         uuid: guest.uuid,
                         name: guest.name.clone(),
                     });
-                    true
+                    seal(guest, with);
                 }
                 Err(error) => {
                     let error = format!("{error} (player {} is not saved)", guest.name);
                     log::warn!("Horizon: {error}");
                     self.error = Some(error);
-                    false
                 }
-            })
-            .collect()
+            }
+        }
     }
 
     /// Serialize a newer logout snapshot after every queued autosave.

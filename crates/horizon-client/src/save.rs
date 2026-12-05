@@ -6186,34 +6186,47 @@ mod biome_tests;
 /// is Ok. Syncs that run together share the file system's journal commits, where one by one each
 /// waited for its own.
 pub fn write_dats_durable(files: Vec<(PathBuf, Tag)>) -> Vec<std::result::Result<(), String>> {
+    write_dats_durable_with(files, |_| false)
+}
+
+/// [`write_dats_durable`], with `refuse(k)` saying whether helper `k` is refused before it starts
+/// (as a container's thread limit refuses one). The calling thread stages files itself, from the
+/// same queue as its helpers: a helper that can't start leaves its share to it, never a panic.
+fn write_dats_durable_with(
+    files: Vec<(PathBuf, Tag)>,
+    refuse: impl Fn(usize) -> bool,
+) -> Vec<std::result::Result<(), String>> {
+    type Staged = Option<(PathBuf, std::result::Result<PathBuf, String>)>;
     let count = files.len();
-    let workers = count.clamp(1, 8);
-    let mut parts: Vec<Vec<(usize, PathBuf, Tag)>> = (0..workers).map(|_| Vec::new()).collect();
-    for (i, (path, tag)) in files.into_iter().enumerate() {
-        parts[i % workers].push((i, path, tag));
+    if count == 0 {
+        return Vec::new();
     }
-    let mut staged: Vec<Option<(PathBuf, std::result::Result<PathBuf, String>)>> =
-        (0..count).map(|_| None).collect();
+    let workers = count.min(8);
+    let queue = std::sync::Mutex::new(files.into_iter().enumerate().rev().collect::<Vec<_>>());
+    let staged = std::sync::Mutex::new((0..count).map(|_| None).collect::<Vec<Staged>>());
+    let work = || {
+        loop {
+            let next = queue.lock().unwrap_or_else(|e| e.into_inner()).pop();
+            let Some((i, (path, tag))) = next else {
+                break;
+            };
+            let temporary = stage_dat(&path, tag, true).map_err(|e| e.to_string());
+            staged.lock().unwrap_or_else(|e| e.into_inner())[i] = Some((path, temporary));
+        }
+    };
     std::thread::scope(|scope| {
-        let handles: Vec<_> = (parts.into_iter())
-            .map(|part| {
-                scope.spawn(move || {
-                    (part.into_iter())
-                        .map(|(i, path, tag)| {
-                            let temporary = stage_dat(&path, tag, true).map_err(|e| e.to_string());
-                            (i, path, temporary)
-                        })
-                        .collect::<Vec<_>>()
-                })
-            })
-            .collect();
-        for handle in handles {
-            let done = (handle.join()).unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-            for (i, path, temporary) in done {
-                staged[i] = Some((path, temporary));
+        for k in 1..workers {
+            let started = !refuse(k)
+                && (std::thread::Builder::new().name("horizon-player-save".into()))
+                    .spawn_scoped(scope, &work)
+                    .is_ok();
+            if !started {
+                break;
             }
         }
+        work();
     });
+    let staged = staged.into_inner().unwrap_or_else(|e| e.into_inner());
     // Renamed in order, then each folder synced once: its renames are on the disk after that.
     let mut results = Vec::with_capacity(count);
     let mut folders: Vec<(PathBuf, Vec<usize>)> = Vec::new();
@@ -6273,6 +6286,34 @@ mod durable_batch_tests {
         }
         let old = read_dat(&dir.join("p0.dat_old")).unwrap();
         assert_eq!(old.get("n"), Some(&Tag::Int(-1)));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// No file: nothing starts and nothing is returned. Helpers that can't start (a container's
+    /// thread limit) leave their files to the calling thread: every file still lands, no panic.
+    #[test]
+    fn a_batch_lands_whole_when_its_helpers_cannot_start() {
+        assert!(write_dats_durable_with(Vec::new(), |_| panic!("no helper for nothing")).is_empty());
+        let dir = std::env::temp_dir().join(format!("durable-refused-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let tag = |n: i32| {
+            let mut c = horizon_core::nbt::Compound::new();
+            c.insert("n".into(), Tag::Int(n));
+            Tag::Compound(c)
+        };
+        for refused_from in [1, 3] {
+            let files: Vec<_> = (0..12)
+                .map(|i| (dir.join(format!("r{refused_from}-{i}.dat")), tag(i)))
+                .collect();
+            let results = write_dats_durable_with(files, |k| k >= refused_from);
+            assert_eq!(results.len(), 12);
+            assert!(results.iter().all(|r| r.is_ok()), "{results:?}");
+            for i in 0..12 {
+                let read = read_dat(&dir.join(format!("r{refused_from}-{i}.dat"))).unwrap();
+                assert_eq!(read.get("n"), Some(&Tag::Int(i)), "{refused_from} {i}");
+            }
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }
