@@ -3394,6 +3394,59 @@ fn a_put_off_checkpoint_writes_nothing_after_the_records_it_needed() {
     assert!(after == before);
 }
 
+/// A checkpoint after a failed sync of the old log publishes, and a power loss takes the unsynced
+/// tail of that log back: a dirty open of the store at each step keeps the crash state's own
+/// place, its old log named by its marker.
+#[test]
+fn a_checkpoint_after_a_failed_log_sync_keeps_the_crash_state_through_a_power_loss() {
+    let config = Config {
+        enabled: true,
+        track: Track::Valuables,
+        log: String::new(),
+        checkpoint_mb: 0,
+        ..Config::default()
+    };
+    let (ours, own) = crash_state_with_a_place_of_its_own(&config);
+    let store = ours.storage();
+    let open = |world: &std::path::Path| crate::ledger::Ledger::open(config.clone(), world).unwrap();
+    let clean = open(&ours.world());
+    census_chunk(&clean, 4, Pass::Load, 34);
+    census_chunk(&clean, 5, Pass::Save, 34);
+    census_chunk(&clean, 6, Pass::Unload, 34);
+    clean.ask_rebind().unwrap();
+    // What a sync confirmed: a log with records after its marker (18 bytes), which the marker
+    // rule alone doesn't accept.
+    let synced = fs::metadata(store.join("wal.log")).unwrap().len();
+    assert!(synced > 18, "{synced}");
+    // From here, the log's syncs fail: the records reach the file, unconfirmed.
+    fs::write(store.join("test-fail-sync"), b"").unwrap();
+    census_chunk(&clean, 7, Pass::Load, 33);
+    census_chunk(&clean, 8, Pass::Save, 33);
+    census_chunk(&clean, 9, Pass::Unload, 33);
+    fs::write(store.join("test-kill-points"), b"").unwrap();
+    clean.flush(Flush::Save);
+    let _ = clean.ask_rebind();
+    fs::remove_file(store.join("test-kill-points")).unwrap();
+    fs::remove_file(store.join("test-fail-sync")).unwrap();
+    clean.flush(Flush::Shutdown);
+    drop(clean);
+    for step in ["sidecar", "snapshot"] {
+        let world = ours.world().join(format!("kill-{step}"));
+        assert!(world.exists(), "{step}: no copy");
+        let log = world.join("horizon-antidupe/wal.log");
+        let written = fs::metadata(&log).unwrap().len();
+        assert!(written > synced, "{step}: nothing unsynced to lose");
+        // The power loss: the old log as far as a sync confirmed it.
+        fs::OpenOptions::new().write(true).open(&log).unwrap().set_len(synced).unwrap();
+        let recovered = open(&world);
+        assert!(
+            recovered.restores(&own),
+            "{step}: a power loss here lost the crash state's own place"
+        );
+        drop(recovered);
+    }
+}
+
 /// The control: the crash state of the save the store is at is kept across a clean start.
 #[test]
 fn a_crash_state_of_this_save_is_kept() {

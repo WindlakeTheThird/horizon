@@ -642,19 +642,43 @@ pub(crate) fn read_crash_doubt(dir: &Path) -> io::Result<Option<CrashDoubt>> {
 }
 
 /// Writes the doubt, or removes the file when there is none, durably (the file synced before its
-/// rename, the folder after). Only the writer's thread calls it ([`Writer::bind`], a checkpoint).
+/// rename, the folder after), bound to the store as it is ([`sealed_binding`]). Only the
+/// writer's thread calls it ([`Writer::bind`], a checkpoint).
 fn write_crash_doubt(
     dir: &Path,
     doubt: Option<(u64, &HashSet<PlaceKey>)>,
+    sealed: Option<u64>,
 ) -> io::Result<()> {
     match doubt {
-        Some((bound, places)) => write_crash_doubt_bound(dir, bound, &[binding(dir)?], places),
+        Some((bound, places)) => {
+            write_crash_doubt_bound(dir, bound, &[sealed_binding(dir, sealed)?], places)
+        }
         None => match fs::remove_file(dir.join(CRASH_FILE)) {
             Ok(()) => sync_dir(dir),
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(err) => Err(err),
         },
     }
+}
+
+/// The store's [`binding`]; with `sealed`, the log by that generation's marker alone. A degraded
+/// writer's log can hold bytes no sync confirmed (a sync or a write failed), which a power loss
+/// takes back: the marker was synced when the log was made, and a dirty open keeps the crash
+/// state while the log starts with it.
+fn sealed_binding(dir: &Path, sealed: Option<u64>) -> io::Result<Binding> {
+    let mut found = binding(dir)?;
+    if let Some(generation) = sealed {
+        let marker = marker(generation)?;
+        let mut head = Vec::new();
+        File::open(dir.join(WAL_FILE))?
+            .take(marker.len() as u64)
+            .read_to_end(&mut head)?;
+        if head != marker {
+            return Err(invalid("anti-dupe WAL doesn't start with its generation's marker"));
+        }
+        found.0[1] = Some(digest_bytes(&marker));
+    }
+    Ok(found)
 }
 
 fn write_crash_doubt_bound(
@@ -1166,6 +1190,18 @@ fn sync_wal(wal: &mut BufWriter<File>) -> io::Result<()> {
     wal.get_ref().sync_all()
 }
 
+/// [`sync_wal`] on the writer's thread; in a test that asks for it (a `test-fail-sync` file in
+/// the store), the bytes reach the file but the sync fails, as on a disk that loses them.
+fn sync_log(dir: &Path, wal: &mut BufWriter<File>) -> io::Result<()> {
+    #[cfg(test)]
+    if dir.join("test-fail-sync").exists() {
+        wal.flush()?;
+        return Err(io::Error::other("test: the sync fails"));
+    }
+    let _ = dir;
+    sync_wal(wal)
+}
+
 fn writer_stopped() -> io::Error {
     io::Error::other("anti-dupe WAL writer stopped")
 }
@@ -1188,7 +1224,7 @@ fn run_writer(
     loop {
         if synced_at.elapsed() >= period {
             if dirty && !degraded {
-                if let Err(err) = sync_wal(&mut wal) {
+                if let Err(err) = sync_log(&dir, &mut wal) {
                     report("WAL sync", &err);
                     degraded = true;
                 }
@@ -1214,11 +1250,11 @@ fn run_writer(
                             if durable.is_some() {
                                 // Flush preceding history first. On a failed admin write,
                                 // discard its buffered bytes and restore the preceding tail.
-                                sync_wal(&mut wal)?;
+                                sync_log(&dir, &mut wal)?;
                                 let end = wal.get_ref().metadata()?.len();
                                 let file = wal.get_ref().try_clone()?;
                                 if let Err(err) = write_versioned_frame(&mut wal, BATCH_VERSION, &payload)
-                                    .and_then(|()| sync_wal(&mut wal))
+                                    .and_then(|()| sync_log(&dir, &mut wal))
                                 {
                                     let old = std::mem::replace(&mut wal, BufWriter::new(file));
                                     let _ = old.into_parts();
@@ -1262,7 +1298,7 @@ fn run_writer(
             }
             Ok(Work::Barrier(ack)) => {
                 if dirty && !degraded {
-                    if let Err(err) = sync_wal(&mut wal) {
+                    if let Err(err) = sync_log(&dir, &mut wal) {
                         report("WAL save barrier", &err);
                         degraded = true;
                     }
@@ -1312,7 +1348,7 @@ fn run_writer(
                 };
                 if dirty
                     && !degraded
-                    && let Err(err) = sync_wal(&mut wal)
+                    && let Err(err) = sync_log(&dir, &mut wal)
                 {
                     report("WAL sync", &err);
                     degraded = true;
@@ -1321,8 +1357,9 @@ fn run_writer(
                 let result = prepared.and_then(|(next, bytes)| {
                     kill_point(&dir, "start");
                     // The crash state first, durably: a checkpoint without it waits.
+                    let sealed = degraded.then_some(wal_generation);
                     if let Some(doubt) = &doubt
-                        && let Err(err) = bind_checkpoint(&dir, next, &bytes, doubt)
+                        && let Err(err) = bind_checkpoint(&dir, next, &bytes, doubt, sealed)
                     {
                         return Ok(Err(err));
                     }
@@ -1351,7 +1388,7 @@ fn run_writer(
                         // bindings written for the publication still name it.
                         if let Some(doubt) = &doubt {
                             let doubt = doubt.as_ref().map(|(bound, places)| (*bound, places));
-                            if let Err(err) = write_crash_doubt(&dir, doubt) {
+                            if let Err(err) = write_crash_doubt(&dir, doubt, None) {
                                 log::error!("keep the anti-dupe crash state: {err}");
                             }
                             kill_point(&dir, "rebound");
@@ -1389,7 +1426,7 @@ fn run_writer(
                 // does, so a power loss can't take back bytes it names.
                 let mut synced = Ok(());
                 if dirty && !degraded {
-                    synced = sync_wal(&mut wal);
+                    synced = sync_log(&dir, &mut wal);
                     match &synced {
                         Ok(()) => dirty = false,
                         Err(err) => {
@@ -1399,12 +1436,13 @@ fn run_writer(
                     }
                 }
                 let doubt = doubt.as_ref().map(|(bound, places)| (*bound, places));
-                let _ = ack.send(synced.and_then(|()| write_crash_doubt(&dir, doubt)));
+                let sealed = degraded.then_some(wal_generation);
+                let _ = ack.send(synced.and_then(|()| write_crash_doubt(&dir, doubt, sealed)));
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 if dirty
                     && !degraded
-                    && let Err(err) = sync_wal(&mut wal)
+                    && let Err(err) = sync_log(&dir, &mut wal)
                 {
                     report("final WAL sync", &err);
                 }
@@ -1433,12 +1471,19 @@ fn snapshot_file(generation: u64, data: &[u8]) -> io::Result<(u64, Vec<u8>)> {
 /// the old log, and with the new log, which an open after a kill between the two also starts),
 /// or no crash state with no doubt left. A dirty open keeps it while the store continues one
 /// ([`continues`]). Only the writer's thread writes the crash state, so no other write can
-/// come between this one and the publication.
-fn bind_checkpoint(dir: &Path, next: u64, bytes: &[u8], doubt: &Doubt) -> io::Result<()> {
+/// come between this one and the publication. A degraded writer's old log is named by its
+/// marker (`sealed`, [`sealed_binding`]).
+fn bind_checkpoint(
+    dir: &Path,
+    next: u64,
+    bytes: &[u8],
+    doubt: &Doubt,
+    sealed: Option<u64>,
+) -> io::Result<()> {
     let Some((bound, places)) = doubt else {
-        return write_crash_doubt(dir, None);
+        return write_crash_doubt(dir, None, None);
     };
-    let old = binding(dir)?;
+    let old = sealed_binding(dir, sealed)?;
     let snapshot = Some(digest_bytes(bytes));
     let fresh = Some(digest_bytes(&marker(next)?));
     let bindings = [
