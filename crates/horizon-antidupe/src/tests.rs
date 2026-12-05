@@ -3171,6 +3171,7 @@ fn a_rebind_during_a_checkpoint_never_replaces_its_crash_state() {
     }
     fs::remove_file(store.join("test-pause-log")).unwrap();
     let (mut held, mut rebound) = (false, false);
+    let (mut sent, mut early, mut bound) = (false, true, None);
     std::thread::scope(|scope| {
         let (done, finished) = std::sync::mpsc::channel();
         let clean = &clean;
@@ -3182,13 +3183,27 @@ fn a_rebind_during_a_checkpoint_never_replaces_its_crash_state() {
         rebound = wait_for(&store.join("paused-rebind"), Duration::from_secs(2));
         let _ = fs::remove_file(store.join("test-pause-rebind"));
         let _ = finished.recv_timeout(Duration::from_secs(10));
+        // A bind asked for now, its request queued while the checkpoint is held: it is answered
+        // only after the checkpoint published, and never replaces its crash state.
+        fs::write(store.join("test-pause-bind-sent"), b"").unwrap();
+        let (answer, answered) = std::sync::mpsc::channel();
+        scope.spawn(move || {
+            let _ = answer.send(clean.ask_rebind());
+        });
+        sent = wait_for(&store.join("paused-bind-sent"), Duration::from_secs(10));
+        let _ = fs::remove_file(store.join("test-pause-bind-sent"));
+        early = answered.try_recv().is_ok();
         let _ = fs::remove_file(store.join("test-pause-sidecar"));
+        bound = answered.recv_timeout(Duration::from_secs(10)).ok().map(|r| r.is_ok());
     });
     let logged = wait_for(&ours.world().join("kill-log"), Duration::from_secs(10));
     fs::remove_file(store.join("test-kill-points")).unwrap();
     clean.flush(Flush::Shutdown);
     drop(clean);
     assert!(first && held && logged, "hooks: {first} {held} {logged}");
+    assert!(sent, "the bind wasn't asked for during the checkpoint");
+    assert!(!early, "a bind was answered while the checkpoint was held");
+    assert_eq!(bound, Some(true), "the bind failed");
     eprintln!("a rebind ran during the checkpoint: {rebound}");
     for step in ["sidecar", "snapshot", "log"] {
         let recovered = open(&ours.world().join(format!("kill-{step}")));

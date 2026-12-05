@@ -1036,9 +1036,14 @@ impl Writer {
     pub(crate) fn bind(&self, doubt: Doubt) -> io::Result<()> {
         let (ack, reply) = mpsc::channel();
         self.send(Work::Bind { doubt, ack })?;
+        #[cfg(test)]
+        test_pause(&self.dir, "bind-sent");
         reply.recv().map_err(|_| writer_stopped())?
     }
 
+    /// A save whose checkpoint leaves the crash state as it is: the tests' alone, since a
+    /// checkpoint that doesn't carry it would publish a store the crash state doesn't name.
+    #[cfg(test)]
     pub(crate) fn save(&mut self, state: &mut State, shutdown: bool) -> io::Result<()> {
         self.save_with(state, shutdown, None)
     }
@@ -1350,8 +1355,21 @@ fn run_writer(
                 }
             }
             Ok(Work::Bind { doubt, ack }) => {
+                // The binding names the log as the file holds it: synced first, as a checkpoint
+                // does, so a power loss can't take back bytes it names.
+                let mut synced = Ok(());
+                if dirty && !degraded {
+                    synced = sync_wal(&mut wal);
+                    match &synced {
+                        Ok(()) => dirty = false,
+                        Err(err) => {
+                            report("WAL sync", err);
+                            degraded = true;
+                        }
+                    }
+                }
                 let doubt = doubt.as_ref().map(|(bound, places)| (*bound, places));
-                let _ = ack.send(write_crash_doubt(&dir, doubt));
+                let _ = ack.send(synced.and_then(|()| write_crash_doubt(&dir, doubt)));
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 if dirty

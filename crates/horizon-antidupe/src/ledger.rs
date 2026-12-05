@@ -477,6 +477,12 @@ impl Ledger {
         self.inner.lock().unwrap().writer.stall()
     }
 
+    /// Asks the writer to bind the crash state to the store as it is now, as the open does.
+    pub(crate) fn ask_rebind(&self) -> std::io::Result<()> {
+        let inner = self.inner.lock().unwrap();
+        inner.writer.bind(inner.crash_doubt())
+    }
+
     /// Whether `place`'s first load after a crash is still to come.
     pub(crate) fn restores(&self, place: &PlaceKey) -> bool {
         self.inner.lock().unwrap().to_restore.contains(place)
