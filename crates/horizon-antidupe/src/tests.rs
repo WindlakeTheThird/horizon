@@ -2112,6 +2112,168 @@ fn a_writer_stalled_for_more_ticks_than_its_queue_holds_loses_nothing() {
     assert_eq!(after.with_state(|state| Some(state.active[&id].home)), home);
 }
 
+/// The bound on what waits for a stalled writer counts its memory: a few records whose sets are
+/// large pass it, though far fewer than a full queue's records.
+#[test]
+fn what_waits_for_a_stalled_writer_is_bound_in_bytes() {
+    let scratch = Scratch::new();
+    let config = Config {
+        enabled: true,
+        log: String::new(),
+        ..Config::default()
+    };
+    let ledger = crate::ledger::Ledger::open(config, &scratch.world()).unwrap();
+    let first = ledger.reserve(1000).start;
+    let held: Vec<Held> = (0..1000)
+        .map(|n| totem(first + n, slot(1, n as u16)))
+        .collect();
+    view(&ledger, 1, Pass::Load, 1, &held);
+    ledger.bound_pending(256 << 10);
+    let resume = ledger.stall_writer();
+    // Each save differs from the last (one stack in and out), so each seals 1,000 IDs again.
+    let mut degraded = false;
+    for tick in 2..60 {
+        let shown = if tick % 2 == 0 { &held[..] } else { &held[1..] };
+        view(&ledger, tick, Pass::Save, 1, shown);
+        if !drain(&ledger).is_empty() {
+            degraded = true;
+            break;
+        }
+    }
+    let (records, bytes) = ledger.pending();
+    resume.send(()).unwrap();
+    assert!(
+        degraded,
+        "58 saves of 1,000 stacks ({records} records, {bytes} bytes wait) passed a 256 KiB bound"
+    );
+}
+
+/// An operator's hold waits for room in a stalled writer's queue, and is written once it has
+/// room; a command its checks refuse answers at once.
+#[test]
+fn an_operators_hold_waits_for_room_after_its_checks() {
+    use horizon_core::provenance::Query;
+    let scratch = Scratch::new();
+    let config = Config {
+        enabled: true,
+        mode: crate::config::Mode::Quarantine,
+        log: String::new(),
+        ..Config::default()
+    };
+    let ledger = crate::ledger::Ledger::open(config, &scratch.world()).unwrap();
+    let id = ledger.reserve(2).start;
+    let mut held = [totem(id, slot(1, 0))];
+    view(&ledger, 1, Pass::Load, 1, &held);
+    let resume = ledger.stall_writer();
+    // Ticks 1 to QUEUE fill the queue; the next waits in the ledger.
+    for tick in 2..=crate::wal::QUEUE as u64 + 1 {
+        let next = [totem(id, slot(1, (tick % 36) as u16))];
+        let _ = ledger.transaction(&transaction(tick, &held, &next));
+        held = next;
+    }
+    assert_eq!(ledger.unsent_batches(), 1, "the queue is full");
+    let ledger = &ledger;
+    std::thread::scope(|scope| {
+        let (answers, answer) = std::sync::mpsc::channel();
+        let ask = |query: Query| {
+            let answers = answers.clone();
+            scope.spawn(move || {
+                let report = ledger.query_as(0, &query, 300, Actor::Server);
+                let _ = answers.send(report.lines.join(" "));
+            });
+        };
+        ask(Query::Release(StackId::from_raw(id + 1)));
+        let refusal = answer.recv_timeout(Duration::from_secs(5));
+        if refusal.is_err() {
+            resume.send(()).unwrap();
+        }
+        let refusal = refusal.expect("a refused command waited for the stalled writer");
+        assert!(refusal.contains("not held"), "{refusal}");
+        ask(Query::Quarantine(StackId::from_raw(id)));
+        let early = answer.recv_timeout(Duration::from_millis(300));
+        resume.send(()).unwrap();
+        assert!(early.is_err(), "the hold didn't wait for room: {early:?}");
+        let hold = answer.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(hold.contains("held."), "{hold}");
+    });
+    assert!(drain(ledger).is_empty(), "the wait degraded the writer");
+    ledger.flush(Flush::Shutdown);
+}
+
+/// The memory a load and a save of the S3 world's scale (about 11,700 tracked stacks: 200
+/// players with 20 each, the rest in chests over 1,000 chunks) put in front of a stalled writer,
+/// against the bound. It prints the numbers.
+#[test]
+fn the_pending_bound_holds_many_saves_of_the_worlds_scale() {
+    const PLAYERS: u64 = 200;
+    const IDS: u64 = 11_700;
+    const CHUNKS: u64 = 1_000;
+    let scratch = Scratch::new();
+    let config = Config {
+        enabled: true,
+        log: String::new(),
+        ..Config::default()
+    };
+    let ledger = crate::ledger::Ledger::open(config, &scratch.world()).unwrap();
+    let first = ledger.reserve(IDS as u32).start;
+    let mut places: Vec<(Place, Vec<Held>)> = (0..PLAYERS)
+        .map(|p| {
+            let held = (0..20)
+                .map(|n| totem(first + p * 20 + n, slot(1000 + p as u128, n as u16)))
+                .collect();
+            (Place::Player(1000 + p as u128), held)
+        })
+        .collect();
+    let mut chests: Vec<(Place, Vec<Held>)> = (0..CHUNKS)
+        .map(|c| {
+            let (cx, cz) = ((c % 40) as i32, (c / 40) as i32);
+            (Place::Chunk { dim: 0, cx, cz }, Vec::new())
+        })
+        .collect();
+    for (n, id) in (first + PLAYERS * 20..first + IDS).enumerate() {
+        let (Place::Chunk { cx, cz, .. }, held) = &mut chests[n % CHUNKS as usize] else {
+            unreachable!()
+        };
+        let at = Location::Block {
+            dim: 0,
+            pos: [*cx * 16, 64, *cz * 16],
+            slot: held.len() as u16,
+        };
+        held.push(totem(id, at));
+    }
+    places.extend(chests);
+    let census = |tick, pass| {
+        for (place, held) in &places {
+            ledger.census(&Census {
+                tick,
+                pass,
+                place: *place,
+                held,
+            });
+        }
+    };
+    let wal = scratch.storage().join("wal.log");
+    let resume = ledger.stall_writer();
+    census(1, Pass::Load);
+    let (load_records, load_bytes) = ledger.pending();
+    census(2, Pass::Save);
+    let (save_records, both) = ledger.pending();
+    let before = fs::metadata(&wal).map_or(0, |m| m.len());
+    resume.send(()).unwrap();
+    ledger.flush(Flush::Save);
+    let written = fs::metadata(&wal).map_or(0, |m| m.len()) - before;
+    assert!(drain(&ledger).is_empty());
+    let save_bytes = both - load_bytes;
+    println!(
+        "S3 scale: load tick {load_records} records, {load_bytes} bytes; save tick \
+         {save_records} records, {save_bytes} bytes; both in the WAL {written} bytes; bound \
+         {} bytes = {} saves",
+        crate::ledger::MAX_PENDING_BYTES,
+        crate::ledger::MAX_PENDING_BYTES / save_bytes.max(1)
+    );
+    assert!(save_bytes * 32 < crate::ledger::MAX_PENDING_BYTES);
+}
+
 /// After a crash, a stack whose home no save confirmed is marked missing until it turns up. If
 /// it ends first, the state as the disk gave it still reads.
 #[test]

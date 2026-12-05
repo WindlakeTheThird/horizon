@@ -424,6 +424,11 @@ struct Inner {
     /// The records in `unsent`, and the most it held back for a full writer queue.
     unsent_records: usize,
     held_back_peak: usize,
+    /// [`wal::Queued::bytes`] of `unsent`; the most that waited for the writer at once (held back
+    /// and queued), and the bound on it.
+    unsent_bytes: usize,
+    pending_peak: usize,
+    pending_cap: usize,
     /// The checkpoint the crash state on the disk is bound to ([`Inner::rebind_crash_doubt`]);
     /// none at the start.
     rebound: Option<u64>,
@@ -459,6 +464,17 @@ impl Ledger {
     /// How many batches wait for the writer.
     pub(crate) fn unsent_batches(&self) -> usize {
         self.inner.lock().unwrap().unsent.len()
+    }
+
+    /// The records held back for the writer, and the bytes held back and queued.
+    pub(crate) fn pending(&self) -> (usize, usize) {
+        let inner = self.inner.lock().unwrap();
+        (inner.unsent_records, inner.unsent_bytes + inner.writer.queued_bytes())
+    }
+
+    /// Sets the bound on what waits for the writer.
+    pub(crate) fn bound_pending(&self, bytes: usize) {
+        self.inner.lock().unwrap().pending_cap = bytes;
     }
 
     /// Stalls the writer until the returned sender sends or drops.
@@ -574,6 +590,9 @@ impl Ledger {
                 unsent_records: 0,
                 held_back_peak: 0,
                 rebound: None,
+                unsent_bytes: 0,
+                pending_peak: 0,
+                pending_cap: MAX_PENDING_BYTES,
                 alert_log,
                 alerts: Vec::new(),
                 alert_count: 0,
@@ -657,8 +676,11 @@ fn carried_doubt(
 }
 
 const MAX_HELD: usize = 65_536;
-/// The records the ledger holds back while the writer's queue is full, before it degrades.
-const MAX_HELD_BACK: usize = 1 << 18;
+/// What may wait for the writer, held back and queued, before it degrades ([`wal::Queued::bytes`]):
+/// about what the old bound of 262,144 small records took. At the S3 world's scale a first load
+/// is about 2.8 MiB of it and a save of every place 1.2 MiB (see
+/// `the_pending_bound_holds_many_saves_of_the_worlds_scale`).
+pub(crate) const MAX_PENDING_BYTES: usize = 64 << 20;
 
 impl Inner {
     /// Binds the crash state on the disk to the store as it is now, once at the start and after
@@ -1389,13 +1411,15 @@ impl Inner {
             self.ship();
         }
         self.unsent_records += records.len();
-        self.unsent.push(wal::Queued::now(batch, records));
+        let queued = wal::Queued::now(batch, records);
+        self.unsent_bytes += queued.bytes();
+        self.unsent.push(queued);
     }
 
     /// Sends the batches made so far to the writer as one piece of work, once a tick or before
     /// anything else reaches it: a tick can make more batches than the writer's queue holds.
     /// A full queue (the writer behind on a sync the disk stalls) leaves them here, to go with
-    /// the next ones, up to `MAX_HELD_BACK` records.
+    /// the next ones, while what waits for the writer stays under `MAX_PENDING_BYTES`.
     fn ship(&mut self) {
         self.ship_with(false);
     }
@@ -1406,20 +1430,25 @@ impl Inner {
         if self.unsent.is_empty() {
             return;
         }
+        let pending = self.unsent_bytes + self.writer.queued_bytes();
+        self.pending_peak = self.pending_peak.max(pending);
+        if !wait && pending > self.pending_cap {
+            // The writer reports it once, then refuses batches until a checkpoint captures the
+            // current state. A save waits instead: its barrier comes after them.
+            self.writer.overflow(self.unsent_records, pending);
+            self.unsent.clear();
+            self.unsent_records = 0;
+            self.unsent_bytes = 0;
+            return;
+        }
         let batches = std::mem::take(&mut self.unsent);
         let Some(back) = self.writer.offer_batches(batches, wait) else {
             self.unsent_records = 0;
+            self.unsent_bytes = 0;
             return;
         };
         self.held_back_peak = self.held_back_peak.max(self.unsent_records);
-        if self.unsent_records > MAX_HELD_BACK {
-            // The writer reports it once, then refuses batches until a checkpoint captures the
-            // current state.
-            self.writer.overflow(self.unsent_records);
-            self.unsent_records = 0;
-        } else {
-            self.unsent = back;
-        }
+        self.unsent = back;
     }
 }
 
@@ -1802,10 +1831,13 @@ impl Sink for Ledger {
                 };
                 lines.push(format!("{label} {count}"));
                 lines.push(format!(
-                    "writer queue peak {}/{} appends, held back peak {} records",
+                    "writer queue peak {}/{} appends, held back peak {} records, waiting peak \
+                     {} of {} KiB",
                     inner.writer.queue_peak(),
                     wal::QUEUE,
-                    inner.held_back_peak
+                    inner.held_back_peak,
+                    inner.pending_peak >> 10,
+                    inner.pending_cap >> 10
                 ));
                 if unconfirmed > 0 {
                     lines.push(format!(
@@ -1923,7 +1955,6 @@ impl Sink for Ledger {
             _ => return self.query(ticket, query),
         };
         let mut inner = self.inner.lock().unwrap();
-        inner.ship_with(true);
         let exists = inner.state.held.contains(&id);
         let line = if !inner.quarantine {
             "Quarantine mode is disabled.".into()
@@ -1955,6 +1986,9 @@ impl Sink for Ledger {
                 cause: Some(Cause::Command),
                 ..Batch::census(tick)
             };
+            // After the checks, which read the state, not the log: the write waits for the
+            // batches before it and for room in the queue, as a save does.
+            inner.ship_with(true);
             match inner.writer.append_durable(batch, record) {
                 Ok(()) => {
                     inner.state.apply(
