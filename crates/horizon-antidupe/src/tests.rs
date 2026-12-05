@@ -3235,6 +3235,33 @@ fn a_checkpoint_that_cannot_keep_its_crash_state_waits() {
     drop(after);
 }
 
+/// A crash that tears the log's marker after a clean start, then two opens in a row that end
+/// before they bind the crash state again: both keep its place. The first open truncates the log
+/// and writes the snapshot's marker anew; the second finds that marker.
+#[test]
+fn a_torn_log_marker_keeps_the_crash_state_across_two_interrupted_opens() {
+    let (config, _) = crash_chunk();
+    let (ours, own) = crash_state_with_a_place_of_its_own(&config);
+    let open = |world: &std::path::Path| crate::ledger::Ledger::open(config.clone(), world).unwrap();
+    let clean = open(&ours.world());
+    assert!(clean.restores(&own));
+    let crashed = Scratch::new();
+    copy_store(&ours.storage(), &crashed.storage());
+    clean.flush(Flush::Shutdown);
+    drop(clean);
+    let log = crashed.storage().join("wal.log");
+    fs::OpenOptions::new().write(true).open(&log).unwrap().set_len(3).unwrap();
+    fs::write(crashed.storage().join("test-kill-points"), b"").unwrap();
+    let first = open(&crashed.world());
+    assert!(first.restores(&own), "the first open lost the crash state's own place");
+    drop(first);
+    let interrupted = crashed.world().join("kill-open");
+    assert!(interrupted.join("horizon-antidupe/post_crash.bin").exists());
+    let second = open(&interrupted);
+    assert!(second.restores(&own), "the second open lost the crash state's own place");
+    drop(second);
+}
+
 /// The control: the crash state of the save the store is at is kept across a clean start.
 #[test]
 fn a_crash_state_of_this_save_is_kept() {

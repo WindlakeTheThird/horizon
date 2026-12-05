@@ -625,6 +625,7 @@ impl Ledger {
         }
         // The crash state on the disk is the writer's to write: bound to the store as this open
         // left it (a dirty open may have repaired the log), or removed with no doubt left.
+        wal::kill_point(&dir, "open");
         let inner = ledger.inner.get_mut().unwrap();
         if let Err(err) = inner.writer.bind(inner.crash_doubt()) {
             log::error!("keep the anti-dupe crash state: {err}");

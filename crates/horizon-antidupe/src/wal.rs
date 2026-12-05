@@ -576,11 +576,14 @@ fn digest_bytes(bytes: &[u8]) -> (u64, Digest) {
 
 /// Whether the store in `dir` still continues a save one of `bindings` names after a run that
 /// ended in a crash: the run appended to the log and rewrote `level.dat`, but the snapshot is the
-/// same and the log starts with the one the binding names. A checkpoint since (a new snapshot, a
-/// new log) or another store reads as not.
+/// same and the log starts with the one the binding names, or holds no more than the start of
+/// the snapshot's own marker ([`marker_only`]). A checkpoint since (a new snapshot, a new log) or
+/// another store reads as not.
 pub(crate) fn continues(dir: &Path, bindings: &[Binding]) -> io::Result<bool> {
     let snapshot = digest(&dir.join(SNAPSHOT_FILE))?;
+    let mut matched = false;
     for binding in bindings.iter().filter(|binding| binding.0[0] == snapshot) {
+        matched = true;
         let continued = match binding.0[1] {
             None => !dir.join(WAL_FILE).exists(),
             Some((len, log)) => match File::open(dir.join(WAL_FILE)) {
@@ -593,7 +596,41 @@ pub(crate) fn continues(dir: &Path, bindings: &[Binding]) -> io::Result<bool> {
             return Ok(true);
         }
     }
+    // A log that holds no more than its generation's marker, torn or written anew by an open
+    // after the crash, continues the snapshot a binding names.
+    if matched {
+        return marker_only(dir);
+    }
     Ok(false)
+}
+
+/// Whether the log holds no more than the start of the marker for the snapshot's generation: an
+/// open after a crash that tore the marker truncates the log and writes that marker anew, and an
+/// open interrupted there leaves it so. The snapshot is the one a binding names (its SHA-256), and
+/// the log it starts is that snapshot's, empty of records: nothing of another save.
+fn marker_only(dir: &Path) -> io::Result<bool> {
+    let generation = match fs::read(dir.join(SNAPSHOT_FILE)) {
+        Ok(bytes) => {
+            let data = verify_crc(&bytes)?;
+            let field = data
+                .get(1..9)
+                .ok_or_else(|| invalid("anti-dupe snapshot too short"))?;
+            u64::from_le_bytes(field.try_into().unwrap())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => 0,
+        Err(err) => return Err(err),
+    };
+    let marker = marker(generation)?;
+    let log = match File::open(dir.join(WAL_FILE)) {
+        Ok(file) => {
+            let mut log = Vec::new();
+            file.take(marker.len() as u64 + 1).read_to_end(&mut log)?;
+            log
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(err) => return Err(err),
+    };
+    Ok(marker.starts_with(&log))
 }
 
 pub(crate) fn read_crash_doubt(dir: &Path) -> io::Result<Option<CrashDoubt>> {
@@ -1420,7 +1457,7 @@ pub(crate) fn craft_crash_doubt(dir: &Path, doubt: &CrashDoubt) -> io::Result<()
 /// kill at `step` of a checkpoint's publication leaves it, to `<world>/kill-<step>/`; then holds
 /// at `step` if the test asks ([`test_pause`]).
 #[cfg(test)]
-fn kill_point(dir: &Path, step: &str) {
+pub(crate) fn kill_point(dir: &Path, step: &str) {
     fn copy(from: &Path, to: &Path) -> io::Result<()> {
         fs::create_dir_all(to)?;
         for entry in fs::read_dir(from)? {
@@ -1449,7 +1486,7 @@ fn kill_point(dir: &Path, step: &str) {
 }
 
 #[cfg(not(test))]
-fn kill_point(_: &Path, _: &str) {}
+pub(crate) fn kill_point(_: &Path, _: &str) {}
 
 #[cfg(test)]
 mod tests {
