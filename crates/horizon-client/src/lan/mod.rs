@@ -2777,6 +2777,79 @@ mod tests {
         trickle.join().unwrap();
     }
 
+    /// An admitted login whose client sends its login acknowledgment a byte at a time is closed at
+    /// the configuration limit, and its player's place is given back: the acknowledgment is the
+    /// first of the steps the client completes by itself, under the same limit.
+    #[test]
+    fn a_login_that_trickles_its_acknowledgment_is_closed_and_its_place_given_back() {
+        use horizon_protocol::{
+            connection::Connection,
+            crypto::offline_uuid,
+            packets::{handshake, login},
+        };
+        use std::io::Write;
+        let config = NetConfig {
+            announce: false,
+            listen: false,
+            ..NetConfig::loopback(0, "Trickle".into(), 1)
+        };
+        let lan = Lan::start_with(Arc::new(data::SyncData::empty()), config).unwrap();
+        let shared = &lan.shared;
+        shared.configuration_limits.lock().unwrap().automatic = Duration::from_millis(500);
+        let (client, server) = socket_pair();
+        let mut raw = client.try_clone().unwrap();
+        let thread = admit(shared, server, SocketAddr::new(ip("198.51.100.44"), 40000))
+            .expect("served");
+        let mut c = Connection::from_stream(client).unwrap();
+        c.reader
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        for packet in [
+            handshake::Serverbound::Intention(handshake::Intention {
+                protocol: horizon_protocol::PROTOCOL_VERSION,
+                host: "127.0.0.1".into(),
+                port: 0,
+                intent: handshake::LOGIN,
+            })
+            .encode(),
+            login::Serverbound::Hello(login::ServerHello {
+                name: "Ack".into(),
+                uuid: offline_uuid("Ack"),
+            })
+            .encode(),
+        ] {
+            c.send(&packet).unwrap();
+        }
+        loop {
+            let (id, body) = c.recv().unwrap();
+            match login::Clientbound::decode(id, &body).unwrap() {
+                login::Clientbound::Compression(p) => c.set_compression(p.threshold),
+                login::Clientbound::LoginFinished(_) => break,
+                other => panic!("unexpected login packet {other:?}"),
+            }
+        }
+        assert_eq!(shared.online(), 1, "admitted: the place is taken");
+        // The acknowledgment, as a frame of 200 bytes sent a byte every 20 ms.
+        let trickle = std::thread::spawn(move || {
+            let _ = raw.write_all(&[200, 1]);
+            for _ in 0..400 {
+                if raw.write_all(&[0]).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let start = Instant::now();
+        while shared.online() > 0 && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(shared.online(), 0, "the place is still held after {:?}", start.elapsed());
+        assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
+        thread.join().unwrap();
+        drop(c);
+        trickle.join().unwrap();
+    }
+
     /// Admission and making room never interleave: a connection a full server closed first gets
     /// no place, and one admitted first has left the waiting list with its place, so there is
     /// nothing to close.

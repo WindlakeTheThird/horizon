@@ -65,12 +65,19 @@ const CONFIGURATION_LIMIT: Duration = Duration::from_secs(120);
 /// admitted login holds a player's place from `try_admit` on; this bounds a client that never
 /// answers.
 const PROMPT_LIMIT: Duration = Duration::from_secs(300);
+/// How long a resource pack may take to download and load once the client reports progress
+/// (accepted, downloaded), in all from that first report: [`PROMPT_LIMIT`] bounds only the
+/// player's answer. A large pack on a slow line can take minutes; this still ends a client that
+/// never finishes.
+const PACK_LOAD_LIMIT: Duration = Duration::from_secs(15 * 60);
 
-/// Configuration's limits ([`CONFIGURATION_LIMIT`], [`PROMPT_LIMIT`]): a test shortens them.
+/// Configuration's limits ([`CONFIGURATION_LIMIT`], [`PROMPT_LIMIT`], [`PACK_LOAD_LIMIT`]): a
+/// test shortens them.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ConfigurationLimits {
     pub(super) automatic: Duration,
     pub(super) prompt: Duration,
+    pub(super) pack_load: Duration,
 }
 
 impl Default for ConfigurationLimits {
@@ -78,6 +85,7 @@ impl Default for ConfigurationLimits {
         Self {
             automatic: CONFIGURATION_LIMIT,
             prompt: PROMPT_LIMIT,
+            pack_load: PACK_LOAD_LIMIT,
         }
     }
 }
@@ -1550,6 +1558,13 @@ fn login_and_configure(
     properties: Vec<login::Property>,
 ) -> Result<Option<Parts>, String> {
     let e = |e: horizon_protocol::Error| e.to_string();
+    let limits = *shared
+        .configuration_limits
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    // The steps the client completes by itself, its login acknowledgment first: the place is
+    // taken already (`try_admit`), so they share one allowance.
+    let mut automatic = limits.automatic;
     // ServerLoginPacketListenerImpl: memory connections are not compressed.
     let threshold = shared.config.compression_threshold;
     if threshold >= 0 && !c.is_memory() {
@@ -1569,7 +1584,7 @@ fn login_and_configure(
         .encode(),
     )
     .map_err(e)?;
-    let (id, payload) = c.recv().map_err(e)?;
+    let (id, payload) = recv_acknowledgment(c, &mut automatic)?;
     match login::Serverbound::decode(id, &payload).map_err(e)? {
         login::Serverbound::LoginAcknowledged(_) => {}
         // handleCustomQueryPacket and handleCookieResponse: this server sends no query and no
@@ -1660,11 +1675,6 @@ fn login_and_configure(
     )?;
     let mut info = ClientInformation::new(10);
     let mut brand = String::from("vanilla");
-    let limits = *shared
-        .configuration_limits
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let mut automatic = limits.automatic;
     let known_pack = loop {
         let (id, payload) = recv_within(c, &mut automatic)?;
         let Some(packet) = receive_configuration(
@@ -1917,7 +1927,7 @@ fn login_and_configure(
             &mut info,
             &payload_transport,
             &mut payload_negotiation,
-            limits.prompt,
+            limits,
         )?
     {
         let (reason, text) = pack_rejected(shared, name, rejected);
@@ -1972,6 +1982,32 @@ fn login_and_configure(
         brand,
         datapack_offer,
     }))
+}
+
+/// The login acknowledgment, its wait taken from `left` as [`recv_within`] takes it: the reader's
+/// deadline ends the wait however slowly the frame's bytes come. A plain read timeout would
+/// restart with every byte while the login holds its place.
+fn recv_acknowledgment(
+    c: &mut Connection,
+    left: &mut Duration,
+) -> Result<(i32, Vec<u8>), String> {
+    let e = |e: horizon_protocol::Error| e.to_string();
+    if c.is_memory() {
+        return c.recv().map_err(e);
+    }
+    if left.is_zero() {
+        return Err(e(horizon_protocol::Error::timed_out()));
+    }
+    let start = Instant::now();
+    c.reader
+        .set_deadline(Some(start + *left), LOGIN_TIMEOUT)
+        .map_err(e)?;
+    let packet = c.recv();
+    *left = left.saturating_sub(start.elapsed());
+    let cleared = c.reader.set_deadline(None, LOGIN_TIMEOUT).map_err(e);
+    let packet = packet.map_err(e)?;
+    cleared?;
+    Ok(packet)
 }
 
 /// The next packet of a configuration step the client completes by itself, its wait taken from
@@ -2183,7 +2219,7 @@ fn offer_pack(
     info: &mut ClientInformation,
     transport: &Transport,
     negotiation: &mut horizon_protocol::payload_negotiation::Negotiation,
-    limit: Duration,
+    limits: ConfigurationLimits,
 ) -> Result<Option<u128>, String> {
     let e = |e: horizon_protocol::Error| e.to_string();
     let push = cfg::ResourcePackPush {
@@ -2195,18 +2231,34 @@ fn offer_pack(
     };
     c.send(&cfg::Clientbound::ResourcePackPush(push).encode())
         .map_err(e)?;
-    wait_alive(c, transport, negotiation, limit, |packet| match packet {
-        Ok(cfg::Serverbound::ResourcePack(r)) if !matches!(r.action, 3 | 4) => {
-            let rejected = r.action == PACK_DECLINED && pack.required;
-            Some(Ok(rejected.then_some(r.id)))
-        }
+    // The player's answer within the prompt's limit: a final one (declined, failed, loaded), or
+    // the client's first progress (accepted, downloaded).
+    let answer = wait_alive(c, transport, negotiation, limits.prompt, |packet| match packet {
+        Ok(cfg::Serverbound::ResourcePack(r)) if matches!(r.action, 3 | 4) => Some(Ok(None)),
+        Ok(cfg::Serverbound::ResourcePack(r)) => Some(Ok(Some(r))),
         Ok(cfg::Serverbound::ClientInformation(i)) => {
             *info = i;
             None
         }
         Ok(_) => None,
         Err(err) => Some(Err(err)),
-    })
+    })?;
+    // Then the download and load, within their own limit from that first report: a later
+    // progress report doesn't renew it.
+    let last = match answer {
+        Some(last) => last,
+        None => wait_alive(c, transport, negotiation, limits.pack_load, |packet| match packet {
+            Ok(cfg::Serverbound::ResourcePack(r)) if !matches!(r.action, 3 | 4) => Some(Ok(r)),
+            Ok(cfg::Serverbound::ClientInformation(i)) => {
+                *info = i;
+                None
+            }
+            Ok(_) => None,
+            Err(err) => Some(Err(err)),
+        })?,
+    };
+    let rejected = last.action == PACK_DECLINED && pack.required;
+    Ok(rejected.then_some(last.id))
 }
 
 /// ServerCodeOfConductConfigurationTask: send the text, then wait for
@@ -3319,6 +3371,84 @@ mod tests {
             );
             assert!(took < Duration::from_secs(2), "{took:?}");
         });
+    }
+
+    /// The resource pack prompt: the player's answer within the prompt's limit; once the client
+    /// reports progress, the download and load within a limit of their own, counted from that
+    /// first report, which a later report doesn't renew. A client that never answers ends at the
+    /// prompt's limit.
+    #[test]
+    fn a_resource_pack_gets_its_answer_then_its_download_limit() {
+        for progress in [false, true] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            std::thread::spawn(move || {
+                let mut client =
+                    Connection::from_stream(TcpStream::connect(address).unwrap()).unwrap();
+                let report = |action| {
+                    cfg::Serverbound::ResourcePack(cfg::ResourcePackResponse { id: 7, action })
+                        .encode()
+                };
+                if progress {
+                    let _ = client.send(&report(3));
+                }
+                let pong = cfg::Serverbound::Pong(cfg::Ping { id: 1 }).encode();
+                let mut sent = 0;
+                while client.send(&pong).is_ok() {
+                    sent += 1;
+                    if progress && sent == 25 {
+                        let _ = client.send(&report(4));
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            });
+            let (stream, _) = listener.accept().unwrap();
+            let mut server = Connection::from_stream(stream).unwrap();
+            server.reader.set_read_timeout(Some(READ_TIMEOUT)).unwrap();
+            let transport = Transport::empty();
+            let (events, _receiver) = super::super::event_channel_with_capacity(1 << 20);
+            let mut io = ConfigIo::new(&mut server, transport.clone(), events).unwrap();
+            let mut negotiation = horizon_protocol::payload_negotiation::Negotiation::new(
+                transport.local.manifest.clone(),
+            );
+            let mut info = ClientInformation::new(10);
+            let pack = crate::server::properties::ResourcePackInfo {
+                id: 7,
+                url: "http://pack.invalid/pack.zip".into(),
+                hash: String::new(),
+                required: true,
+                prompt: None,
+            };
+            let limits = ConfigurationLimits {
+                automatic: Duration::from_secs(5),
+                prompt: Duration::from_millis(300),
+                pack_load: Duration::from_millis(900),
+            };
+            let (done, result) = std::sync::mpsc::channel();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let start = Instant::now();
+                    let answer =
+                        offer_pack(&mut io, &pack, &mut info, &transport, &mut negotiation, limits);
+                    let _ = done.send((answer, start.elapsed()));
+                });
+                let (answer, took) = result
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("the pack was still waiting after 5 s");
+                assert_eq!(
+                    answer.unwrap_err(),
+                    horizon_protocol::Error::timed_out().to_string()
+                );
+                if progress {
+                    assert!(
+                        took >= Duration::from_millis(800) && took < Duration::from_millis(1300),
+                        "the download's own limit, from the first report: {took:?}"
+                    );
+                } else {
+                    assert!(took < Duration::from_millis(800), "the answer's limit: {took:?}");
+                }
+            });
+        }
     }
 
     /// A client that keeps sending packets but never finishes a configuration step it completes
