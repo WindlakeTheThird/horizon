@@ -101,6 +101,9 @@ struct ConfigurationWatch {
     /// What is left of the automatic steps' allowance, and since when it runs.
     left: Duration,
     since: Option<Instant>,
+    /// Closes the connection from the configuring thread, for a deadline that passed before the
+    /// watch thread woke to it ([`Self::expired`]).
+    closer: Option<horizon_protocol::connection::Closer>,
 }
 
 #[derive(Default)]
@@ -118,11 +121,13 @@ impl ConfigurationWatch {
             thread: None,
             left: automatic,
             since: None,
+            closer: None,
         };
         if c.is_memory() {
             return Ok(watch);
         }
         let closer = c.reader.closer().map_err(|e| e.to_string())?;
+        watch.closer = Some(c.reader.closer().map_err(|e| e.to_string())?);
         let shared = Arc::new((
             std::sync::Mutex::new(WatchState::default()),
             std::sync::Condvar::new(),
@@ -155,10 +160,27 @@ impl ConfigurationWatch {
         Ok(watch)
     }
 
+    /// Whether the deadline fired: one that passed fires here, under the watch's lock, should the
+    /// watch thread not have woken to it yet. A phase change or the stop checks it first, so a
+    /// deadline missed while the configuring thread worked never gives way to a later one.
+    fn expired(&self, s: &mut WatchState) -> bool {
+        if !s.fired && s.deadline.is_some_and(|at| Instant::now() >= at) {
+            s.fired = true;
+            if let Some(closer) = &self.closer {
+                closer.close();
+            }
+        }
+        s.fired
+    }
+
     fn set(&self, deadline: Option<Instant>) {
         if let Some(shared) = &self.shared {
             let (state, wake) = &**shared;
-            state.lock().unwrap_or_else(|e| e.into_inner()).deadline = deadline;
+            let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+            if self.expired(&mut s) {
+                return;
+            }
+            s.deadline = deadline;
             wake.notify_one();
         }
     }
@@ -191,9 +213,10 @@ impl ConfigurationWatch {
         let fired = {
             let (state, wake) = &*shared;
             let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+            let fired = self.expired(&mut s);
             s.done = true;
             wake.notify_one();
-            s.fired
+            fired
         };
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -3522,6 +3545,47 @@ mod tests {
             );
             assert!(took < Duration::from_secs(2), "{took:?}");
         });
+    }
+
+    /// A configuration deadline that passed while the configuring thread worked, before the watch
+    /// thread woke to it, fires at the next phase change or at the stop: the connection closes
+    /// and the login counts as timed out. The watch here has no thread, so only those checks can
+    /// fire it.
+    #[test]
+    fn a_passed_configuration_deadline_fires_before_a_phase_change() {
+        use std::io::Read;
+        let passed = |listener: &std::net::TcpListener| {
+            let peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let (stream, _) = listener.accept().unwrap();
+            let server = Connection::from_stream(stream).unwrap();
+            let state = WatchState {
+                deadline: Some(Instant::now()),
+                ..WatchState::default()
+            };
+            let watch = ConfigurationWatch {
+                shared: Some(std::sync::Arc::new((
+                    std::sync::Mutex::new(state),
+                    std::sync::Condvar::new(),
+                ))),
+                thread: None,
+                left: Duration::from_secs(60),
+                since: None,
+                closer: Some(server.reader.closer().unwrap()),
+            };
+            (peer, server, watch)
+        };
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        // A prompt's pause, then the stop.
+        let (mut peer, _server, mut watch) = passed(&listener);
+        watch.pause(Some(Duration::from_secs(60)));
+        let fired = watch.finish();
+        let read = peer.read(&mut [0; 16]).map_err(|e| e.kind());
+        assert!(fired, "the pause replaced a deadline that had passed");
+        assert_eq!(read, Ok(0), "the connection stayed open");
+        // The stop alone.
+        let (_peer, _server, watch) = passed(&listener);
+        assert!(watch.finish(), "the stop missed a deadline that had passed");
     }
 
     /// The resource pack prompt: the player's answer within the prompt's limit; once the client
