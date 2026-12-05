@@ -3262,6 +3262,30 @@ fn a_torn_log_marker_keeps_the_crash_state_across_two_interrupted_opens() {
     drop(second);
 }
 
+/// A crash state rc8 wrote (version 3: one binding, no count) is kept across the upgrade: the
+/// open binds it anew in version 4, and the chunk's next load is still tagged as the crash's.
+#[test]
+fn an_rc8_crash_state_is_kept_and_written_anew() {
+    let scratch = Scratch::new();
+    crash_then_clean_stop(&scratch, || {});
+    let file = scratch.storage().join("post_crash.bin");
+    let bytes = fs::read(&file).unwrap();
+    let body = &bytes[..bytes.len() - 4];
+    assert_eq!((body[0], body[9]), (4, 1), "a version 4 file with one binding");
+    let mut old = vec![3];
+    old.extend_from_slice(&body[1..9]);
+    old.extend_from_slice(&body[10..]);
+    old.extend_from_slice(&crc32fast::hash(&old).to_le_bytes());
+    fs::write(&file, old).unwrap();
+    let (config, _) = crash_chunk();
+    let ledger = crate::ledger::Ledger::open(config, &scratch.world()).unwrap();
+    let version = fs::read(&file).ok().and_then(|bytes| bytes.first().copied());
+    ledger.flush(Flush::Shutdown);
+    drop(ledger);
+    assert_eq!(version, Some(4), "the open didn't keep the rc8 crash state");
+    assert!(inflation_after_start(&scratch, 10));
+}
+
 /// The control: the crash state of the save the store is at is kept across a clean start.
 #[test]
 fn a_crash_state_of_this_save_is_kept() {
