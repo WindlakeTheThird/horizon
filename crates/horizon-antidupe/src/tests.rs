@@ -2709,6 +2709,162 @@ fn inflation_after_start(scratch: &Scratch, tick: u64) -> bool {
     alert.post_crash
 }
 
+/// Two stores whose snapshots and logs have the same lengths and are both valid (each frame ends
+/// in its CRC) still bind apart: a crash state written with one is dropped with the other's files
+/// in its place.
+#[test]
+fn a_crash_state_is_dropped_with_another_store_of_the_same_lengths() {
+    let made = |count| {
+        let scratch = Scratch::new();
+        let (config, census) = crash_chunk();
+        let open = || crate::ledger::Ledger::open(config.clone(), &scratch.world()).unwrap();
+        let ledger = open();
+        census(&ledger, 1, Pass::Load, count);
+        census(&ledger, 2, Pass::Save, count);
+        census(&ledger, 3, Pass::Unload, count);
+        drop(ledger);
+        let after = open();
+        after.flush(Flush::Shutdown);
+        drop(after);
+        assert!(scratch.storage().join("post_crash.bin").exists());
+        scratch
+    };
+    let (ours, other) = (made(3), made(4));
+    // The snapshots differ; after a clean shutdown each log is its header alone.
+    for name in ["snapshot.bin", "wal.log"] {
+        let (a, b) = (
+            fs::read(ours.storage().join(name)).unwrap(),
+            fs::read(other.storage().join(name)).unwrap(),
+        );
+        assert_eq!(a.len(), b.len(), "{name}: the same lengths");
+        assert!(name != "snapshot.bin" || a != b, "the snapshots differ");
+        fs::write(ours.storage().join(name), b).unwrap();
+    }
+    // Both stores open; the crash state is ours, the files are the other's.
+    assert!(!inflation_after_start(&ours, 10));
+    assert!(!ours.storage().join("post_crash.bin").exists());
+}
+
+/// After a new crash the crash state is kept only while the store continues its save: one from
+/// another store doesn't carry its places into the recovery.
+#[test]
+fn a_dirty_open_drops_a_crash_state_of_another_store() {
+    let config = Config {
+        enabled: true,
+        track: Track::Valuables,
+        log: String::new(),
+        ..Config::default()
+    };
+    let chest = |cx: i32| Location::Block {
+        dim: 0,
+        pos: [cx * 16, 64, 150],
+        slot: 0,
+    };
+    let place = |cx| Place::Chunk { dim: 0, cx, cz: 9 };
+    let census = |sink: &dyn Sink, tick, pass, cx| {
+        sink.census(&Census {
+            tick,
+            pass,
+            place: place(cx),
+            held: &[diamond(3, chest(cx))],
+        })
+    };
+    // Ours: a crash, then a clean stop that keeps chunk 31 in doubt.
+    let ours = Scratch::new();
+    let open = |scratch: &Scratch| {
+        crate::ledger::Ledger::open(config.clone(), &scratch.world()).unwrap()
+    };
+    let ledger = open(&ours);
+    census(&ledger, 1, Pass::Load, 31);
+    census(&ledger, 2, Pass::Save, 31);
+    census(&ledger, 3, Pass::Unload, 31);
+    drop(ledger);
+    let after = open(&ours);
+    after.flush(Flush::Shutdown);
+    drop(after);
+    // Another store, left after a crash, with only chunk 32: our crash state in its folder.
+    let other = Scratch::new();
+    let ledger = open(&other);
+    census(&ledger, 1, Pass::Load, 32);
+    census(&ledger, 2, Pass::Save, 32);
+    drop(ledger);
+    fs::copy(
+        ours.storage().join("post_crash.bin"),
+        other.storage().join("post_crash.bin"),
+    )
+    .unwrap();
+    let recovered = open(&other);
+    assert_eq!(recovered.places_to_restore(), 1, "only the other store's own chunk");
+    recovered.flush(Flush::Shutdown);
+}
+
+/// The control for `a_dirty_open_drops_a_crash_state_of_another_store`: a new crash keeps this
+/// store's crash state, after a checkpoint (each one binds it again) and after a second crash.
+#[test]
+fn a_dirty_open_keeps_its_own_crash_state() {
+    for (case, checkpoint, twice) in [
+        ("plain", false, false),
+        ("checkpoint", true, false),
+        ("twice", false, true),
+    ] {
+        let config = Config {
+            enabled: true,
+            track: Track::Valuables,
+            log: String::new(),
+            checkpoint_mb: 0,
+            ..Config::default()
+        };
+        let chest = |cx: i32| Location::Block {
+            dim: 0,
+            pos: [cx * 16, 64, 150],
+            slot: 0,
+        };
+        let census = |sink: &dyn Sink, tick, pass, cx| {
+            sink.census(&Census {
+                tick,
+                pass,
+                place: Place::Chunk { dim: 0, cx, cz: 9 },
+                held: &[diamond(3, chest(cx))],
+            })
+        };
+        let ours = Scratch::new();
+        let open = || crate::ledger::Ledger::open(config.clone(), &ours.world()).unwrap();
+        let sidecar = ours.storage().join("post_crash.bin");
+        // A crash, then a clean stop that keeps chunk 31 in doubt.
+        let ledger = open();
+        census(&ledger, 1, Pass::Load, 31);
+        census(&ledger, 2, Pass::Save, 31);
+        census(&ledger, 3, Pass::Unload, 31);
+        drop(ledger);
+        let after = open();
+        after.flush(Flush::Shutdown);
+        drop(after);
+        assert!(sidecar.exists());
+        // A clean start that plays on, then a new crash.
+        let clean = open();
+        census(&clean, 4, Pass::Load, 33);
+        census(&clean, 5, Pass::Save, 33);
+        assert!(drain(&clean).is_empty());
+        if checkpoint {
+            clean.flush(Flush::Save);
+            clean.flush(Flush::Save);
+            assert!(drain(&clean).is_empty());
+        }
+        census(&clean, 6, Pass::Unload, 33);
+        drop(clean);
+        if twice {
+            let again = open();
+            census(&again, 7, Pass::Load, 34);
+            assert!(drain(&again).is_empty());
+            drop(again);
+        }
+        let recovered = open();
+        assert!(sidecar.exists(), "{case}: the crash state was dropped");
+        assert!(recovered.places_to_restore() >= 1, "{case}");
+        recovered.flush(Flush::Shutdown);
+    }
+}
+
 /// The control: the crash state of the save the store is at is kept across a clean start.
 #[test]
 fn a_crash_state_of_this_save_is_kept() {

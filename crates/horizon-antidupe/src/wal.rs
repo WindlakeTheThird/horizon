@@ -515,12 +515,15 @@ pub(crate) struct CrashDoubt {
 }
 
 /// The save a crash state belongs to: the store's snapshot and log, and the world's `level.dat`,
-/// as the clean shutdown that wrote it left them (length and CRC of each, None for a missing
+/// as the clean shutdown that wrote it left them (length and SHA-256 of each, None for a missing
 /// file). A later save of the store, a crash state restored apart from its store, and a world an
 /// engine without anti-dupe ran since (it rewrites `level.dat` and leaves this folder alone) all
-/// differ from it.
+/// differ from it. A content digest: a CRC over a frame that ends in its own CRC is the same for
+/// every valid frame of a length.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Binding(pub(crate) [Option<(u64, u32)>; 3]);
+pub(crate) struct Binding(pub(crate) [Option<(u64, Digest)>; 3]);
+
+pub(crate) type Digest = [u8; 32];
 
 /// The [`Binding`] of the store in `dir` and its world as they are now.
 pub(crate) fn binding(dir: &Path) -> io::Result<Binding> {
@@ -535,10 +538,45 @@ pub(crate) fn binding(dir: &Path) -> io::Result<Binding> {
     ]))
 }
 
-fn digest(path: &Path) -> io::Result<Option<(u64, u32)>> {
-    match fs::read(path) {
-        Ok(bytes) => Ok(Some((bytes.len() as u64, crc32fast::hash(&bytes)))),
+fn digest(path: &Path) -> io::Result<Option<(u64, Digest)>> {
+    match File::open(path) {
+        Ok(file) => digest_of(file, u64::MAX).map(Some),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// The length and SHA-256 of `file`'s first `limit` bytes, read a block at a time.
+fn digest_of(file: File, limit: u64) -> io::Result<(u64, Digest)> {
+    use sha2::{Digest as _, Sha256};
+    let mut hasher = Sha256::new();
+    let mut reader = BufReader::new(file).take(limit);
+    let mut block = vec![0; 1 << 16];
+    let mut len = 0u64;
+    loop {
+        let read = reader.read(&mut block)?;
+        if read == 0 {
+            return Ok((len, hasher.finalize().into()));
+        }
+        hasher.update(&block[..read]);
+        len += read as u64;
+    }
+}
+
+/// Whether the store in `dir` still continues the save `binding` names after a run that ended in
+/// a crash: the run appended to the log and rewrote `level.dat`, but the snapshot is the same and
+/// the log starts with the one the binding names. A checkpoint since (a new snapshot, a new log)
+/// or another store reads as not.
+pub(crate) fn continues(dir: &Path, binding: &Binding) -> io::Result<bool> {
+    if digest(&dir.join(SNAPSHOT_FILE))? != binding.0[0] {
+        return Ok(false);
+    }
+    let Some((len, log)) = binding.0[1] else {
+        return Ok(!dir.join(WAL_FILE).exists());
+    };
+    match File::open(dir.join(WAL_FILE)) {
+        Ok(file) => Ok(digest_of(file, len)? == (len, log)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(err) => Err(err),
     }
 }
@@ -663,6 +701,8 @@ pub(crate) struct Writer {
     health: Arc<Mutex<WriterHealth>>,
     history: History,
     checkpoint: Option<Receiver<io::Result<(Vec<u64>, u64)>>>,
+    /// The checkpoints written since the start that the ledger collected.
+    landed: u64,
 }
 
 impl Writer {
@@ -703,6 +743,7 @@ impl Writer {
             health,
             history,
             checkpoint: None,
+            landed: 0,
         })
     }
 
@@ -818,10 +859,30 @@ impl Writer {
         self.health.lock().unwrap().wal_bytes
     }
 
+    /// The checkpoints written since the start, as [`Self::collect_checkpoint`] took them in.
+    pub(crate) fn checkpoints_landed(&self) -> u64 {
+        self.landed
+    }
+
+    /// Waits for the checkpoint a save queued and takes it in, as the ledger's drop does: the
+    /// crash state is bound to the store it leaves.
+    pub(crate) fn finish_checkpoint(&mut self, state: &mut State) {
+        if let Some(reply) = self.checkpoint.take()
+            && let Ok(Ok((compacted, mark))) = reply.recv()
+        {
+            self.landed += 1;
+            for id in compacted {
+                state.terminal.remove(&id);
+            }
+            state.checkpoint_high_water = state.checkpoint_high_water.max(mark);
+        }
+    }
+
     pub(crate) fn collect_checkpoint(&mut self, state: &mut State) {
         if let Some(reply) = &self.checkpoint {
             match reply.try_recv() {
                 Ok(Ok((compacted, mark))) => {
+                    self.landed += 1;
                     for id in compacted {
                         state.terminal.remove(&id);
                     }
@@ -1265,6 +1326,7 @@ mod provenance_format_tests {
             health: Default::default(),
             history: History::start(dir.join("history")).unwrap(),
             checkpoint: None,
+            landed: 0,
         };
         writer
             .append_batch(Batch::census(1), vec![RecordKind::Taint(1)])

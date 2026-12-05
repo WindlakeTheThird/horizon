@@ -11,6 +11,7 @@ horizon-core = { path = "../horizon-core" }
 serde = { version = "1", features = ["derive"] }
 toml = "1.1"
 crc32fast = "1"
+sha2 = "0.10.9"
 log = "0.4"
 
 [lints]

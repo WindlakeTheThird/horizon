@@ -875,8 +875,9 @@ pub(super) fn read_snapshot(bytes: &[u8], instance: u16) -> io::Result<(State, u
 }
 
 /// What a crash still leaves in doubt at a clean shutdown: see `wal::write_crash_doubt`.
-/// The crash state's own version: 1 had no [`super::Binding`] and is read as unreadable.
-const CRASH_VERSION: u8 = 2;
+/// The crash state's own version: 1 had no [`super::Binding`], 2 bound it by CRC; both are read
+/// as unreadable.
+const CRASH_VERSION: u8 = 3;
 
 pub(super) fn crash_doubt(
     bound: u64,
@@ -887,10 +888,12 @@ pub(super) fn crash_doubt(
     out.u64(bound);
     for part in binding.0 {
         match part {
-            Some((len, crc)) => {
+            Some((len, digest)) => {
                 out.u8(1);
                 out.u64(len);
-                out.u32(crc);
+                for byte in digest {
+                    out.u8(byte);
+                }
             }
             None => out.u8(0),
         }
@@ -912,7 +915,14 @@ pub(super) fn read_crash_doubt(bytes: &[u8]) -> io::Result<super::CrashDoubt> {
     for part in &mut binding.0 {
         *part = match reader.u8()? {
             0 => None,
-            1 => Some((reader.u64()?, reader.u32()?)),
+            1 => {
+                let len = reader.u64()?;
+                let mut digest = [0; 32];
+                for byte in &mut digest {
+                    *byte = reader.u8()?;
+                }
+                Some((len, digest))
+            }
             _ => return Err(invalid("invalid anti-dupe crash doubt binding")),
         };
     }
