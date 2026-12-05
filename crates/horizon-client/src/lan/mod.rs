@@ -495,6 +495,8 @@ pub struct Shared {
     closing: AtomicUsize,
     /// Connections turned away since the last report of them, and when that was.
     turned_away: Mutex<(usize, Option<Instant>)>,
+    /// How long configuration may wait on a client ([`conn::ConfigurationLimits`]).
+    configuration_limits: Mutex<conn::ConfigurationLimits>,
     /// Public addresses by their connections waiting before a verified login or play.
     reserved: Mutex<HashMap<IpAddr, usize>>,
     /// How connections end before play, since the last report of them.
@@ -910,6 +912,7 @@ impl Lan {
             next_connection: AtomicU64::new(0),
             closing: AtomicUsize::new(0),
             turned_away: Mutex::new((0, None)),
+            configuration_limits: Mutex::default(),
             reserved: Mutex::new(HashMap::new()),
             tally: Mutex::default(),
             flood: Mutex::default(),
@@ -2674,6 +2677,87 @@ mod tests {
         ));
         drop((c, rest));
         thread.join().unwrap();
+    }
+
+    /// An admitted login whose client sends a configuration frame a byte at a time is closed at
+    /// the configuration limit, and its player's place is given back: a byte now and then no
+    /// longer keeps a stalled session in a place for good.
+    #[test]
+    fn a_login_that_trickles_bytes_is_closed_and_its_place_given_back() {
+        use horizon_protocol::{
+            connection::Connection,
+            crypto::offline_uuid,
+            packets::{Empty, configuration as cfg, handshake, login},
+        };
+        use std::io::Write;
+        let config = NetConfig {
+            announce: false,
+            listen: false,
+            ..NetConfig::loopback(0, "Trickle".into(), 1)
+        };
+        let lan = Lan::start_with(Arc::new(data::SyncData::empty()), config).unwrap();
+        let shared = &lan.shared;
+        shared.configuration_limits.lock().unwrap().automatic = Duration::from_millis(500);
+        let (client, server) = socket_pair();
+        let mut raw = client.try_clone().unwrap();
+        let thread = admit(shared, server, SocketAddr::new(ip("198.51.100.43"), 40000))
+            .expect("served");
+        let mut c = Connection::from_stream(client).unwrap();
+        c.reader
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        for packet in [
+            handshake::Serverbound::Intention(handshake::Intention {
+                protocol: horizon_protocol::PROTOCOL_VERSION,
+                host: "127.0.0.1".into(),
+                port: 0,
+                intent: handshake::LOGIN,
+            })
+            .encode(),
+            login::Serverbound::Hello(login::ServerHello {
+                name: "Slow".into(),
+                uuid: offline_uuid("Slow"),
+            })
+            .encode(),
+        ] {
+            c.send(&packet).unwrap();
+        }
+        loop {
+            let (id, body) = c.recv().unwrap();
+            match login::Clientbound::decode(id, &body).unwrap() {
+                login::Clientbound::Compression(p) => c.set_compression(p.threshold),
+                login::Clientbound::LoginFinished(_) => break,
+                other => panic!("unexpected login packet {other:?}"),
+            }
+        }
+        c.send(&login::Serverbound::LoginAcknowledged(Empty).encode())
+            .unwrap();
+        loop {
+            let (id, body) = c.recv().unwrap();
+            if let cfg::Clientbound::SelectKnownPacks(_) = cfg::Clientbound::decode(id, &body).unwrap() {
+                break;
+            }
+        }
+        assert_eq!(shared.online(), 1, "admitted: the place is taken");
+        // The known packs' answer, as a frame of 200 bytes sent a byte every 20 ms.
+        let trickle = std::thread::spawn(move || {
+            let _ = raw.write_all(&[200, 1]);
+            for _ in 0..400 {
+                if raw.write_all(&[0]).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let start = Instant::now();
+        while shared.online() > 0 && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(shared.online(), 0, "the place is still held after {:?}", start.elapsed());
+        assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
+        thread.join().unwrap();
+        drop(c);
+        trickle.join().unwrap();
     }
 
     #[test]

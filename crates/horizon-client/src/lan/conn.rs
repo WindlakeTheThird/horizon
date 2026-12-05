@@ -60,6 +60,27 @@ const LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
 /// pings or sent stray packets would hold it for good. The steps that wait on the player (the
 /// code of conduct, the resource pack prompt) and the server's own work don't count.
 const CONFIGURATION_LIMIT: Duration = Duration::from_secs(120);
+/// How long each prompt the player answers in configuration (the code of conduct, the resource
+/// pack: its download can take minutes) may wait on them. Vanilla has no limit, but here an
+/// admitted login holds a player's place from `try_admit` on; this bounds a client that never
+/// answers.
+const PROMPT_LIMIT: Duration = Duration::from_secs(300);
+
+/// Configuration's limits ([`CONFIGURATION_LIMIT`], [`PROMPT_LIMIT`]): a test shortens them.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ConfigurationLimits {
+    pub(super) automatic: Duration,
+    pub(super) prompt: Duration,
+}
+
+impl Default for ConfigurationLimits {
+    fn default() -> Self {
+        Self {
+            automatic: CONFIGURATION_LIMIT,
+            prompt: PROMPT_LIMIT,
+        }
+    }
+}
 /// Vanilla's server-side disconnect during login is a JSON component.
 fn login_disconnect(c: &mut Connection, reason: &horizon_core::nbt::Tag) {
     let json = component_json(reason);
@@ -1639,7 +1660,11 @@ fn login_and_configure(
     )?;
     let mut info = ClientInformation::new(10);
     let mut brand = String::from("vanilla");
-    let mut automatic = CONFIGURATION_LIMIT;
+    let limits = *shared
+        .configuration_limits
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut automatic = limits.automatic;
     let known_pack = loop {
         let (id, payload) = recv_within(c, &mut automatic)?;
         let Some(packet) = receive_configuration(
@@ -1882,6 +1907,7 @@ fn login_and_configure(
             &mut info,
             &payload_transport,
             &mut payload_negotiation,
+            limits.prompt,
         )?;
     }
     if let Some(pack) = &shared.config.resource_pack
@@ -1891,6 +1917,7 @@ fn login_and_configure(
             &mut info,
             &payload_transport,
             &mut payload_negotiation,
+            limits.prompt,
         )?
     {
         let (reason, text) = pack_rejected(shared, name, rejected);
@@ -1948,8 +1975,9 @@ fn login_and_configure(
 }
 
 /// The next packet of a configuration step the client completes by itself, its wait taken from
-/// `left`, what is left of [`CONFIGURATION_LIMIT`]: the read waits no longer than that. The
-/// integrated server's own player, over memory, has no limit.
+/// `left`, what is left of [`CONFIGURATION_LIMIT`]: the reader's deadline ends the wait then,
+/// however slowly the frame's bytes come. The integrated server's own player, over memory, has no
+/// limit.
 fn recv_within(c: &mut ConfigIo<'_>, left: &mut Duration) -> Result<(i32, Vec<u8>), String> {
     let e = |e: horizon_protocol::Error| e.to_string();
     if c.is_memory() {
@@ -1959,17 +1987,16 @@ fn recv_within(c: &mut ConfigIo<'_>, left: &mut Duration) -> Result<(i32, Vec<u8
     if left.is_zero() {
         return Err(e(horizon_protocol::Error::timed_out()));
     }
-    let shortened = *left < READ_TIMEOUT;
-    if shortened {
-        c.reader.set_read_timeout(Some(*left)).map_err(e)?;
-    }
     let start = Instant::now();
+    c.reader
+        .set_deadline(Some(start + *left), READ_TIMEOUT)
+        .map_err(e)?;
     let packet = c.recv();
     *left = left.saturating_sub(start.elapsed());
-    if shortened {
-        c.reader.set_read_timeout(Some(READ_TIMEOUT)).map_err(e)?;
-    }
-    packet.map_err(e)
+    let cleared = c.reader.set_deadline(None, READ_TIMEOUT).map_err(e);
+    let packet = packet.map_err(e)?;
+    cleared?;
+    Ok(packet)
 }
 
 fn send_payload_control(
@@ -2156,6 +2183,7 @@ fn offer_pack(
     info: &mut ClientInformation,
     transport: &Transport,
     negotiation: &mut horizon_protocol::payload_negotiation::Negotiation,
+    limit: Duration,
 ) -> Result<Option<u128>, String> {
     let e = |e: horizon_protocol::Error| e.to_string();
     let push = cfg::ResourcePackPush {
@@ -2167,7 +2195,7 @@ fn offer_pack(
     };
     c.send(&cfg::Clientbound::ResourcePackPush(push).encode())
         .map_err(e)?;
-    wait_alive(c, transport, negotiation, |packet| match packet {
+    wait_alive(c, transport, negotiation, limit, |packet| match packet {
         Ok(cfg::Serverbound::ResourcePack(r)) if !matches!(r.action, 3 | 4) => {
             let rejected = r.action == PACK_DECLINED && pack.required;
             Some(Ok(rejected.then_some(r.id)))
@@ -2192,11 +2220,12 @@ fn accept_code_of_conduct(
     info: &mut ClientInformation,
     transport: &Transport,
     negotiation: &mut horizon_protocol::payload_negotiation::Negotiation,
+    limit: Duration,
 ) -> Result<(), String> {
     let e = |e: horizon_protocol::Error| e.to_string();
     c.send(&cfg::Clientbound::CodeOfConduct(cfg::CodeOfConduct { text: text.into() }).encode())
         .map_err(e)?;
-    wait_alive(c, transport, negotiation, |packet| match packet {
+    wait_alive(c, transport, negotiation, limit, |packet| match packet {
         Ok(cfg::Serverbound::AcceptCodeOfConduct(_)) => Some(Ok(())),
         Ok(cfg::Serverbound::FinishConfiguration(_)) => {
             Some(Err("Unexpected configuration task".to_owned()))
@@ -2212,8 +2241,31 @@ fn accept_code_of_conduct(
 
 /// Read configuration packets until `answer` has a result, sending a
 /// keep-alive every `KEEP_ALIVE_EVERY` meanwhile
-/// (ServerConfigurationPacketListenerImpl.tick).
+/// (ServerConfigurationPacketListenerImpl.tick), for at most `limit` over the
+/// network: the reader's deadline ends a wait the player never answers.
 fn wait_alive<T>(
+    c: &mut ConfigIo<'_>,
+    transport: &Transport,
+    negotiation: &mut horizon_protocol::payload_negotiation::Negotiation,
+    limit: Duration,
+    answer: impl FnMut(Result<cfg::Serverbound, String>) -> Option<Result<T, String>>,
+) -> Result<T, String> {
+    let e = |e: horizon_protocol::Error| e.to_string();
+    if c.is_memory() {
+        return wait_alive_unbounded(c, transport, negotiation, answer);
+    }
+    c.reader
+        .set_deadline(Some(Instant::now() + limit), READ_TIMEOUT)
+        .map_err(e)?;
+    let result = wait_alive_unbounded(c, transport, negotiation, answer);
+    let cleared = c.reader.set_deadline(None, READ_TIMEOUT).map_err(e);
+    let result = result?;
+    cleared?;
+    Ok(result)
+}
+
+/// [`wait_alive`]'s reads, with whatever deadline the reader has.
+fn wait_alive_unbounded<T>(
     c: &mut ConfigIo<'_>,
     transport: &Transport,
     negotiation: &mut horizon_protocol::payload_negotiation::Negotiation,
@@ -3208,10 +3260,65 @@ mod tests {
             transport.local.manifest.clone(),
         );
         let mut info = ClientInformation::new(10);
-        accept_code_of_conduct(&mut io, "Be kind.", &mut info, &transport, &mut negotiation)
-            .unwrap();
+        accept_code_of_conduct(
+            &mut io,
+            "Be kind.",
+            &mut info,
+            &transport,
+            &mut negotiation,
+            PROMPT_LIMIT,
+        )
+        .unwrap();
         let announced = io.channels.announced.as_ref().map(|list| list.list());
         assert_eq!(announced, Some(vec!["voicechat:secret".to_owned()]));
+    }
+
+    /// A client that keeps the connection alive but never answers a prompt (here the code of
+    /// conduct) is closed at the prompt's limit, however often it sends.
+    #[test]
+    fn a_prompt_never_answered_ends_at_its_limit() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let mut client = Connection::from_stream(TcpStream::connect(address).unwrap()).unwrap();
+            let pong = cfg::Serverbound::Pong(cfg::Ping { id: 1 }).encode();
+            while client.send(&pong).is_ok() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let (stream, _) = listener.accept().unwrap();
+        let mut server = Connection::from_stream(stream).unwrap();
+        server.reader.set_read_timeout(Some(READ_TIMEOUT)).unwrap();
+        let transport = Transport::empty();
+        let (events, _receiver) = super::super::event_channel_with_capacity(1 << 20);
+        let mut io = ConfigIo::new(&mut server, transport.clone(), events).unwrap();
+        let mut negotiation = horizon_protocol::payload_negotiation::Negotiation::new(
+            transport.local.manifest.clone(),
+        );
+        let mut info = ClientInformation::new(10);
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let start = Instant::now();
+                let answer = accept_code_of_conduct(
+                    &mut io,
+                    "Be kind.",
+                    &mut info,
+                    &transport,
+                    &mut negotiation,
+                    Duration::from_millis(300),
+                );
+                let _ = done.send((answer, start.elapsed()));
+            });
+            let (answer, took) = result
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the prompt was still waiting after 5 s");
+            assert_eq!(
+                answer.unwrap_err(),
+                horizon_protocol::Error::timed_out().to_string()
+            );
+            assert!(took < Duration::from_secs(2), "{took:?}");
+        });
     }
 
     /// A client that keeps sending packets but never finishes a configuration step it completes
