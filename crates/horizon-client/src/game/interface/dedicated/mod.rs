@@ -2943,9 +2943,16 @@ impl Game<'_> {
         self.lan_recorder_stop();
         std::thread::sleep(Duration::from_millis(100));
         log("INFO", "Saving worlds");
+        // Held past the hub, which the save drops before the regions' last writes: the ledger is
+        // marked clean only after those, when the stop isn't a crash's. Every other end (a panic,
+        // a failed save) leaves it as after a crash, so the next start checks the world again.
+        let provenance = self.lan.as_ref().and_then(|host| host.hub.provenance_sink());
         let result = self.finish_server_save(crashed);
         if result.is_ok() {
             self.log_saved_levels();
+            if !crashed && let Some(sink) = provenance {
+                sink.flush(horizon_core::provenance::Flush::Shutdown);
+            }
         }
         result
     }

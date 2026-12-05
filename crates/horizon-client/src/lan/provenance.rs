@@ -173,9 +173,13 @@ impl ProvenanceHost {
     }
 }
 
+/// Dropped, the host makes what it gave the ledger durable but never marks it clean: a drop can be
+/// a panic's unwinding (the network tick with the hub out of the game) before the world is saved.
+/// The stop's explicit shutdown does that, once the world's last save is on the disk
+/// (`Game::stop_dedicated`).
 impl Drop for ProvenanceHost {
     fn drop(&mut self) {
-        self.sink.flush(Flush::Shutdown);
+        self.sink.flush(Flush::Save);
     }
 }
 
@@ -192,6 +196,11 @@ impl Hub {
 
     pub fn provenance(&self) -> Option<&dyn Sink> {
         self.provenance.as_ref().map(|host| host.sink.as_ref())
+    }
+
+    /// The ledger itself, for a stop that marks it clean after the hub is gone.
+    pub fn provenance_sink(&self) -> Option<Arc<dyn Sink>> {
+        self.provenance.as_ref().map(|host| host.sink.clone())
     }
 
     pub fn provenance_on(&self) -> bool {
@@ -823,6 +832,41 @@ impl<'a> View<'a> {
 #[cfg(test)]
 mod report_tests {
     use super::*;
+
+    #[derive(Default)]
+    struct Flushes(std::sync::Mutex<Vec<String>>);
+
+    impl Sink for Flushes {
+        fn policy(&self) -> Policy {
+            Policy::default()
+        }
+        fn reserve(&self, count: u32) -> std::ops::Range<u64> {
+            1..1 + u64::from(count)
+        }
+        fn transaction(&self, _: &Transaction<'_>) -> horizon_core::provenance::Verdict {
+            horizon_core::provenance::Verdict::Allow
+        }
+        fn census(&self, _: &Census<'_>) {}
+        fn alerts(&self, _: &mut Vec<horizon_core::provenance::Alert>) {}
+        fn flush(&self, why: Flush) {
+            self.0.lock().unwrap().push(format!("{why:?}"));
+        }
+    }
+
+    /// A host dropped by a panic (the network tick unwinding with the hub out of the game) or by
+    /// any other drop never tells the ledger to shut down clean: the crash save comes after it.
+    #[test]
+    fn a_dropped_host_never_marks_the_ledger_clean() {
+        let sink = Arc::new(Flushes::default());
+        let host = ProvenanceHost::new(sink.clone());
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _host = host;
+            panic!("the network tick panicked");
+        }));
+        assert!(unwound.is_err());
+        drop(ProvenanceHost::new(sink.clone()));
+        assert_eq!(*sink.0.lock().unwrap(), ["Save", "Save"]);
+    }
 
     #[test]
     fn provenance_pending_reports_expire_if_the_worker_never_replies() {

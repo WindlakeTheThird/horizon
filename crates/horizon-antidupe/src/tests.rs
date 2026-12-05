@@ -2549,6 +2549,54 @@ fn a_crash_stays_in_doubt_across_a_clean_restart() {
     }
 }
 
+/// A ledger that goes without an explicit shutdown (its process unwinds from a panic, or the
+/// world's save failed) is not marked clean: the next open is after a crash, and what the first
+/// load of a sealed place brings back is the crash's. An explicit shutdown still marks it clean.
+#[test]
+fn a_ledger_dropped_without_a_shutdown_opens_as_after_a_crash() {
+    let config = Config {
+        enabled: true,
+        track: Track::Valuables,
+        log: String::new(),
+        ..Config::default()
+    };
+    let place = Place::Chunk {
+        dim: 0,
+        cx: 7,
+        cz: -3,
+    };
+    let chest = Location::Block {
+        dim: 0,
+        pos: [120, 64, -40],
+        slot: 0,
+    };
+    let census = |sink: &dyn Sink, tick, pass, count| {
+        sink.census(&Census {
+            tick,
+            pass,
+            place,
+            held: &[diamond(count, chest)],
+        })
+    };
+    for shut_down in [false, true] {
+        let scratch = Scratch::new();
+        let open = || crate::ledger::Ledger::open(config.clone(), &scratch.world()).unwrap();
+        let ledger = open();
+        census(&ledger, 1, Pass::Load, 3);
+        census(&ledger, 2, Pass::Save, 3);
+        census(&ledger, 3, Pass::Unload, 3);
+        if shut_down {
+            ledger.flush(Flush::Shutdown);
+        }
+        drop(ledger);
+        let after = open();
+        census(&after, 4, Pass::Load, 19);
+        let alert = assert_alert(&after, 0, AlertKind::CountInflation);
+        assert_eq!(alert.post_crash, !shut_down, "shut down: {shut_down}: {alert:?}");
+        after.flush(Flush::Shutdown);
+    }
+}
+
 /// Once every place in doubt has loaded, the doubt ends: the next clean start keeps nothing.
 #[test]
 fn a_crash_doubt_ends_once_its_places_have_loaded() {

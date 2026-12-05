@@ -2075,10 +2075,13 @@ impl Ledger {
     }
 }
 
+/// Dropped without [`Flush::Shutdown`], the ledger makes its log durable but is not marked clean:
+/// the process may be unwinding from a panic, or its world's save failed, so the next open treats
+/// what it finds as after a crash.
 impl Drop for Ledger {
     fn drop(&mut self) {
         if let Ok(inner) = self.inner.get_mut() {
-            inner.save(true);
+            inner.save(false);
         }
     }
 }
