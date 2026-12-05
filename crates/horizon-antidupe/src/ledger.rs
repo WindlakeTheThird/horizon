@@ -401,8 +401,6 @@ struct Inner {
     /// The bound is an earlier crash's, carried across a clean shutdown: only the first loads of
     /// the places it left in doubt can bring back what that crash's save held.
     carried_only: bool,
-    /// The store's folder, which keeps the crash's doubt across a clean shutdown.
-    dir: std::path::PathBuf,
     /// After a crash: the IDs whose home no save confirmed, which the open marked missing.
     recovered: HashSet<u64>,
     /// After a crash: the places the log knows to hold or to have held IDs, until their first
@@ -429,9 +427,6 @@ struct Inner {
     unsent_bytes: usize,
     pending_peak: usize,
     pending_cap: usize,
-    /// The checkpoint the crash state on the disk is bound to ([`Inner::rebind_crash_doubt`]);
-    /// none at the start.
-    rebound: Option<u64>,
     /// The places this process has a census of and has not unloaded. A load census of one
     /// of them shows live state, not what storage holds.
     live: HashSet<PlaceKey>,
@@ -482,6 +477,11 @@ impl Ledger {
         self.inner.lock().unwrap().writer.stall()
     }
 
+    /// Whether `place`'s first load after a crash is still to come.
+    pub(crate) fn restores(&self, place: &PlaceKey) -> bool {
+        self.inner.lock().unwrap().to_restore.contains(place)
+    }
+
     /// How many places' first load after a crash is still to come.
     pub(crate) fn places_to_restore(&self) -> usize {
         self.inner.lock().unwrap().to_restore.len()
@@ -514,7 +514,7 @@ impl Ledger {
         });
         let (state, allocator, writer, post_crash) =
             wal::open_with_config(&dir, config.instance, &config)?;
-        let carried = carried_doubt(&dir, post_crash, found, sidecar);
+        let carried = carried_doubt(post_crash, found, sidecar);
         // A clean start that carries an earlier crash's doubt keeps it to the places it names.
         let carried_only = carried.is_some() && !post_crash;
         if state.held.len() > MAX_HELD {
@@ -579,7 +579,6 @@ impl Ledger {
                 writer,
                 recovery_bound,
                 carried_only,
-                dir,
                 recovered: HashSet::new(),
                 to_restore: HashSet::new(),
                 restored_unsaved: HashMap::new(),
@@ -589,7 +588,6 @@ impl Ledger {
                 unsent: Vec::new(),
                 unsent_records: 0,
                 held_back_peak: 0,
-                rebound: None,
                 unsent_bytes: 0,
                 pending_peak: 0,
                 pending_cap: MAX_PENDING_BYTES,
@@ -625,6 +623,12 @@ impl Ledger {
             // An earlier crash's places, as its own process left them at its shutdown.
             ledger.inner.get_mut().unwrap().to_restore = doubt.places;
         }
+        // The crash state on the disk is the writer's to write: bound to the store as this open
+        // left it (a dirty open may have repaired the log), or removed with no doubt left.
+        let inner = ledger.inner.get_mut().unwrap();
+        if let Err(err) = inner.writer.bind(inner.crash_doubt()) {
+            log::error!("keep the anti-dupe crash state: {err}");
+        }
         Ok(ledger)
     }
 }
@@ -633,19 +637,15 @@ impl Ledger {
 /// ([`wal::Binding`], `found` before this open wrote anything). After a new crash it adds to the
 /// doubt recomputed in full, while the store still continues that save ([`wal::continues`]). One
 /// written with another save (restored apart from its store, or the world ran without anti-dupe
-/// since) or one that can't be read is dropped with a warning and removed: the ledger's own state
-/// says whether this start is after a crash.
+/// since) or one that can't be read is dropped with a warning (the open's binding replaces it):
+/// the ledger's own state says whether this start is after a crash.
 fn carried_doubt(
-    dir: &Path,
     post_crash: bool,
     found: io::Result<wal::Binding>,
     sidecar: io::Result<Option<(wal::CrashDoubt, io::Result<bool>)>>,
 ) -> Option<wal::CrashDoubt> {
     let drop_it = |why: String| {
         log::warn!("anti-dupe crash state dropped: {why}");
-        if let Err(err) = wal::write_crash_doubt(dir, None) {
-            log::warn!("remove the anti-dupe crash state: {err}");
-        }
         None
     };
     match sidecar {
@@ -683,21 +683,11 @@ const MAX_HELD: usize = 65_536;
 pub(crate) const MAX_PENDING_BYTES: usize = 64 << 20;
 
 impl Inner {
-    /// Binds the crash state on the disk to the store as it is now, once at the start and after
-    /// each checkpoint: after a crash, a dirty open keeps it only while the store continues the
-    /// save it names ([`wal::continues`]), and a checkpoint replaces the snapshot and the log.
-    fn rebind_crash_doubt(&mut self) {
-        let landed = self.writer.checkpoints_landed();
-        if self.stopped || self.rebound == Some(landed) {
-            return;
-        }
-        self.rebound = Some(landed);
-        let doubt = (self.recovery_bound)
+    /// What a crash still leaves in doubt: the places not loaded since, with its ID bound.
+    fn crash_doubt(&self) -> wal::Doubt {
+        (self.recovery_bound)
             .filter(|_| !self.to_restore.is_empty())
-            .map(|bound| (bound, &self.to_restore));
-        if let Err(err) = wal::write_crash_doubt(&self.dir, doubt) {
-            log::error!("keep the anti-dupe crash state: {err}");
-        }
+            .map(|bound| (bound, self.to_restore.clone()))
     }
 
     fn record(&mut self, tick: u64, records: &mut Vec<RecordKind>, record: RecordKind) {
@@ -1383,24 +1373,19 @@ impl Inner {
         }
         self.ship_with(true);
         self.writer.collect_checkpoint(&mut self.state);
-        // A checkpoint binds the crash's doubt before it replaces the store: see `commit_snapshot`.
-        let doubt = (self.recovery_bound)
-            .filter(|_| !self.to_restore.is_empty())
-            .map(|bound| (bound, self.to_restore.clone()));
-        match self.writer.save_with(&mut self.state, shutdown, doubt) {
+        // A checkpoint makes the crash's doubt durable before it replaces the store, on the
+        // writer's thread: see `wal::bind_checkpoint`.
+        let doubt = self.crash_doubt();
+        match self.writer.save_with(&mut self.state, shutdown, Some(doubt)) {
+            // The shutdown's checkpoint wrote the crash's doubt before it answered: a shutdown
+            // marked clean without it would forget it, while one left unclean (the checkpoint
+            // failed) recomputes it on the next start.
             Ok(()) if shutdown => {
-                // The crash's doubt first: a shutdown marked clean without it would forget it,
-                // while one left unclean recomputes it on the next start.
-                let doubt = (self.recovery_bound)
-                    .filter(|_| !self.to_restore.is_empty())
-                    .map(|bound| (bound, &self.to_restore));
-                if let Err(err) = wal::write_crash_doubt(&self.dir, doubt) {
-                    log::error!("keep the anti-dupe crash state: {err}");
-                } else if let Err(err) = self.allocator.clean_shutdown() {
+                if let Err(err) = self.allocator.clean_shutdown() {
                     log::error!("mark anti-dupe shutdown clean: {err}");
                 }
             }
-            Ok(()) => self.rebind_crash_doubt(),
+            Ok(()) => {}
             Err(err) if !self.writer.is_degraded() => log::error!("flush anti-dupe ledger: {err}"),
             Err(_) => {}
         }
@@ -1753,7 +1738,6 @@ impl Sink for Ledger {
         inner.storage_alerts();
         let Inner { writer, state, .. } = &mut *inner;
         writer.collect_checkpoint(state);
-        inner.rebind_crash_doubt();
         out.append(&mut inner.alerts);
     }
 
@@ -2307,12 +2291,9 @@ impl Ledger {
 impl Drop for Ledger {
     fn drop(&mut self) {
         if let Ok(inner) = self.inner.get_mut() {
+            // A checkpoint the save queues carries the crash state with it, on the writer's
+            // way out.
             inner.save(false);
-            // A checkpoint the save queued replaces the snapshot and the log on the writer's way
-            // out: the crash state follows it, for the open after this unclean end.
-            let Inner { writer, state, .. } = &mut *inner;
-            writer.finish_checkpoint(state);
-            inner.rebind_crash_doubt();
         }
     }
 }

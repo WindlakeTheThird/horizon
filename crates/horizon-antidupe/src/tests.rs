@@ -3093,6 +3093,148 @@ fn a_kill_anywhere_in_a_checkpoint_keeps_the_crash_state() {
     }
 }
 
+/// A crash, then a clean stop that keeps chunk 31 in doubt, with a place only the crash state
+/// names (the ledger knows chunk 31 itself): whether a later open kept the crash state shows in
+/// that place alone.
+fn crash_state_with_a_place_of_its_own(config: &Config) -> (Scratch, crate::ledger::PlaceKey) {
+    let scratch = Scratch::new();
+    let open = || crate::ledger::Ledger::open(config.clone(), &scratch.world()).unwrap();
+    let ledger = open();
+    census_chunk(&ledger, 1, Pass::Load, 31);
+    census_chunk(&ledger, 2, Pass::Save, 31);
+    census_chunk(&ledger, 3, Pass::Unload, 31);
+    drop(ledger);
+    let after = open();
+    after.flush(Flush::Shutdown);
+    drop(after);
+    let own = crate::ledger::PlaceKey::Chunk(0, 99, 99);
+    let mut doubt = crate::wal::read_crash_doubt(&scratch.storage()).unwrap().unwrap();
+    doubt.places.insert(own.clone());
+    crate::wal::craft_crash_doubt(&scratch.storage(), &doubt).unwrap();
+    (scratch, own)
+}
+
+fn census_chunk(sink: &dyn Sink, tick: u64, pass: Pass, cx: i32) {
+    sink.census(&Census {
+        tick,
+        pass,
+        place: Place::Chunk { dim: 0, cx, cz: 9 },
+        held: &[diamond(
+            3,
+            Location::Block {
+                dim: 0,
+                pos: [cx * 16, 64, 150],
+                slot: 0,
+            },
+        )],
+    })
+}
+
+fn wait_for(path: &std::path::Path, limit: Duration) -> bool {
+    let start = Instant::now();
+    while !path.exists() {
+        if start.elapsed() > limit {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    true
+}
+
+/// Another thread binds the crash state while a checkpoint publishes: a kill after the new
+/// snapshot still finds a crash state that names it. The steps are ordered by the store's pause
+/// hooks: the checkpoint holds after its crash state, the binder (in rc9, the tick thread after
+/// the previous checkpoint landed) holds before it writes.
+#[test]
+fn a_rebind_during_a_checkpoint_never_replaces_its_crash_state() {
+    let config = Config {
+        enabled: true,
+        track: Track::Valuables,
+        log: String::new(),
+        checkpoint_mb: 0,
+        ..Config::default()
+    };
+    let (ours, own) = crash_state_with_a_place_of_its_own(&config);
+    let store = ours.storage();
+    let open = |world: &std::path::Path| crate::ledger::Ledger::open(config.clone(), world).unwrap();
+    let clean = open(&ours.world());
+    assert!(clean.restores(&own));
+    census_chunk(&clean, 4, Pass::Load, 33);
+    census_chunk(&clean, 5, Pass::Save, 33);
+    assert!(drain(&clean).is_empty());
+    // A first checkpoint, held at its end until the hooks for the next are set.
+    fs::write(store.join("test-pause-log"), b"").unwrap();
+    clean.flush(Flush::Save);
+    let first = wait_for(&store.join("paused-log"), Duration::from_secs(10));
+    for name in ["test-kill-points", "test-pause-sidecar", "test-pause-rebind"] {
+        fs::write(store.join(name), b"").unwrap();
+    }
+    fs::remove_file(store.join("test-pause-log")).unwrap();
+    let (mut held, mut rebound) = (false, false);
+    std::thread::scope(|scope| {
+        let (done, finished) = std::sync::mpsc::channel();
+        let clean = &clean;
+        scope.spawn(move || {
+            clean.flush(Flush::Save);
+            let _ = done.send(());
+        });
+        held = wait_for(&store.join("paused-sidecar"), Duration::from_secs(10));
+        rebound = wait_for(&store.join("paused-rebind"), Duration::from_secs(2));
+        let _ = fs::remove_file(store.join("test-pause-rebind"));
+        let _ = finished.recv_timeout(Duration::from_secs(10));
+        let _ = fs::remove_file(store.join("test-pause-sidecar"));
+    });
+    let logged = wait_for(&ours.world().join("kill-log"), Duration::from_secs(10));
+    fs::remove_file(store.join("test-kill-points")).unwrap();
+    clean.flush(Flush::Shutdown);
+    drop(clean);
+    assert!(first && held && logged, "hooks: {first} {held} {logged}");
+    eprintln!("a rebind ran during the checkpoint: {rebound}");
+    for step in ["sidecar", "snapshot", "log"] {
+        let recovered = open(&ours.world().join(format!("kill-{step}")));
+        assert!(
+            recovered.restores(&own),
+            "{step}: a kill here lost the crash state's own place"
+        );
+        drop(recovered);
+    }
+}
+
+/// A checkpoint whose crash state can't be written keeps the old snapshot and log, and the next
+/// checkpoint tries again.
+#[test]
+fn a_checkpoint_that_cannot_keep_its_crash_state_waits() {
+    let config = Config {
+        enabled: true,
+        track: Track::Valuables,
+        log: String::new(),
+        checkpoint_mb: 0,
+        ..Config::default()
+    };
+    let (ours, own) = crash_state_with_a_place_of_its_own(&config);
+    let store = ours.storage();
+    let clean = crate::ledger::Ledger::open(config.clone(), &ours.world()).unwrap();
+    census_chunk(&clean, 4, Pass::Load, 33);
+    census_chunk(&clean, 5, Pass::Save, 33);
+    let before = fs::read(store.join("snapshot.bin")).unwrap();
+    // The crash state's temporary file can't be made.
+    fs::create_dir_all(store.join("post_crash.bin.tmp").join("x")).unwrap();
+    clean.flush(Flush::Save);
+    clean.flush(Flush::Save);
+    let kept = fs::read(store.join("snapshot.bin")).unwrap() == before;
+    fs::remove_dir_all(store.join("post_crash.bin.tmp")).unwrap();
+    clean.flush(Flush::Save);
+    clean.flush(Flush::Save);
+    let later = fs::read(store.join("snapshot.bin")).unwrap() != before;
+    clean.flush(Flush::Shutdown);
+    drop(clean);
+    assert!(kept, "the snapshot was published without its crash state");
+    assert!(later, "the next checkpoint didn't try again");
+    let after = crate::ledger::Ledger::open(config, &ours.world()).unwrap();
+    assert!(after.restores(&own));
+    drop(after);
+}
+
 /// The control: the crash state of the save the store is at is kept across a clean start.
 #[test]
 fn a_crash_state_of_this_save_is_kept() {
