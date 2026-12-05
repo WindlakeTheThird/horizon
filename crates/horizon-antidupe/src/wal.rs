@@ -1365,9 +1365,11 @@ fn run_writer(
                             "anti-dupe checkpoint put off: can't keep the crash state with it: {err}"
                         );
                         // A writer degraded before (here, or by the ledger's enqueue) needed
-                        // this snapshot for the records it refused meanwhile: it stays degraded.
+                        // this snapshot for the records it refused meanwhile: it stays degraded,
+                        // here too, so the appends queued behind it aren't written after them.
                         if degraded || needed {
                             keep_degraded(&err);
+                            degraded = true;
                         }
                         let _ = ack.send(Err(err));
                     }

@@ -3344,6 +3344,56 @@ fn a_checkpoint_put_off_keeps_a_degraded_writer_degraded() {
     assert!(recovered, "the next checkpoint didn't recover the writer");
 }
 
+/// A checkpoint the ledger's enqueue needed (records refused, in no log) is put off with a batch
+/// queued behind it: the log reopens as it was before the refusal, nothing written after the gap.
+#[test]
+fn a_put_off_checkpoint_writes_nothing_after_the_records_it_needed() {
+    let config = Config {
+        enabled: true,
+        track: Track::Valuables,
+        log: String::new(),
+        checkpoint_mb: 0,
+        ..Config::default()
+    };
+    let (ours, _) = crash_state_with_a_place_of_its_own(&config);
+    let store = ours.storage();
+    let clean = crate::ledger::Ledger::open(config, &ours.world()).unwrap();
+    census_chunk(&clean, 4, Pass::Load, 33);
+    census_chunk(&clean, 5, Pass::Save, 33);
+    clean.ask_rebind().unwrap();
+    let before = fs::read(store.join("wal.log")).unwrap();
+    // Records refused, then a checkpoint that can't keep its crash state, held at its start.
+    clean.degrade_writer();
+    fs::create_dir_all(store.join("post_crash.bin.tmp").join("x")).unwrap();
+    fs::write(store.join("test-pause-start"), b"").unwrap();
+    clean.flush(Flush::Save);
+    let held = wait_for(&store.join("paused-start"), Duration::from_secs(10));
+    // Batches queued behind it: ticks 6 and 7, shipped as the next tick comes.
+    census_chunk(&clean, 6, Pass::Load, 35);
+    census_chunk(&clean, 7, Pass::Save, 35);
+    census_chunk(&clean, 8, Pass::Unload, 35);
+    fs::remove_file(store.join("test-pause-start")).unwrap();
+    // Answered after the batch was taken.
+    let _ = clean.ask_rebind();
+    let crashed = Scratch::new();
+    copy_store(&store, &crashed.storage());
+    fs::remove_dir_all(store.join("post_crash.bin.tmp")).unwrap();
+    clean.flush(Flush::Shutdown);
+    drop(clean);
+    assert!(held, "the checkpoint wasn't held");
+    let _ = fs::remove_dir_all(crashed.storage().join("post_crash.bin.tmp"));
+    let after = fs::read(crashed.storage().join("wal.log")).unwrap();
+    let (_, _, _, post_crash) =
+        crate::wal::open(&crashed.storage(), 0, Duration::from_secs(1)).unwrap();
+    assert!(post_crash);
+    assert_eq!(
+        after.len(),
+        before.len(),
+        "the writer wrote after the records the degradation refused"
+    );
+    assert!(after == before);
+}
+
 /// The control: the crash state of the save the store is at is kept across a clean start.
 #[test]
 fn a_crash_state_of_this_save_is_kept() {
