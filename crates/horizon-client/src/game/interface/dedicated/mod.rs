@@ -2951,7 +2951,16 @@ impl Game<'_> {
         if result.is_ok() {
             self.log_saved_levels();
             if !crashed && let Some(sink) = provenance {
-                sink.flush(horizon_core::provenance::Flush::Shutdown);
+                // A player whose latest file didn't land (in an autosave, at logout or now) has
+                // an older file than the ledger knows: the next start checks the world again.
+                if self.player_autosaves.unsaved_players() {
+                    log(
+                        "WARN",
+                        "Horizon antidupe: a player's file is not saved, so the ledger is not marked clean; the next start checks the world as after a crash",
+                    );
+                } else {
+                    sink.flush(horizon_core::provenance::Flush::Shutdown);
+                }
             }
         }
         result

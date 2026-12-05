@@ -55,6 +55,37 @@ fn a_player_whose_file_fails_in_a_batch_gets_no_seal() {
     assert!(autosaves.error.as_deref().is_some_and(|e| e.contains("P2")), "{:?}", autosaves.error);
 }
 
+/// A player whose latest write failed, in a batch or at logout, leaves the files unsaved until
+/// one of theirs lands: the anti-dupe ledger isn't marked clean meanwhile.
+#[test]
+fn a_failed_player_write_stays_unsaved_until_one_of_theirs_lands() {
+    let dir = tempfile::tempdir().unwrap();
+    let players: Vec<Guest> = (0..3u128)
+        .map(|n| {
+            let mut g = guest();
+            g.uuid = 200 + n;
+            g.name = format!("Q{n}");
+            g
+        })
+        .collect();
+    let blocked = path(dir.path(), 201).with_extension("dat_new");
+    std::fs::create_dir_all(blocked.join("x")).unwrap();
+    let mut autosaves = Autosaves::default();
+    assert!(!autosaves.unsaved_players());
+    autosaves.save_disk_sealed(players.iter().map(|g| (g, ())).collect(), dir.path(), |_, ()| {});
+    assert!(autosaves.unsaved_players(), "a batch left 201 unsaved");
+    // Another player's logout landing doesn't change it.
+    assert!(autosaves.save_after_disk(&players[0], dir.path(), true).1);
+    assert!(autosaves.unsaved_players());
+    std::fs::remove_dir_all(&blocked).unwrap();
+    autosaves.save_disk_sealed(vec![(&players[1], ())], dir.path(), |_, ()| {});
+    assert!(!autosaves.unsaved_players(), "201's next file landed");
+    // A logout whose write fails leaves that player unsaved, as at the stop.
+    std::fs::create_dir_all(path(dir.path(), 202).with_extension("dat_new").join("x")).unwrap();
+    assert!(!autosaves.save_after_disk(&players[2], dir.path(), true).1);
+    assert!(autosaves.unsaved_players(), "a failed logout write");
+}
+
 /// #9965: the owner's warden warning level and cooldown reach the file on
 /// a save, instead of the ones the file was loaded with.
 #[test]

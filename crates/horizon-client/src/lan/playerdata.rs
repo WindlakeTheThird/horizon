@@ -484,7 +484,7 @@ fn write_snapshot(snapshot: Snapshot) -> Result<SavedPlayer, String> {
 
 struct PlayerWriter {
     send: std::sync::mpsc::Sender<Snapshot>,
-    done: std::sync::mpsc::Receiver<Result<SavedPlayer, String>>,
+    done: std::sync::mpsc::Receiver<(u128, Result<SavedPlayer, String>)>,
     thread: std::thread::JoinHandle<()>,
 }
 
@@ -496,6 +496,10 @@ pub struct Autosaves {
     pending: usize,
     error: Option<String>,
     ready: Vec<SavedPlayer>,
+    /// The players whose latest write failed, until one of theirs lands; `lost` once the writer
+    /// stopped with writes queued, whose players aren't known.
+    unsaved: std::collections::HashSet<u128>,
+    lost: bool,
 }
 
 impl Autosaves {
@@ -513,17 +517,7 @@ impl Autosaves {
             durable: provenance,
         };
         if provenance {
-            return match write_snapshot(snapshot) {
-                Ok(player) => {
-                    self.ready.push(player);
-                    true
-                }
-                Err(error) => {
-                    log::warn!("Horizon: {error}");
-                    self.error = Some(error);
-                    false
-                }
-            };
+            return self.write_inline(snapshot);
         }
         if self.writer.is_none() {
             let (send, receive) = std::sync::mpsc::channel::<Snapshot>();
@@ -532,7 +526,8 @@ impl Autosaves {
                 .name("horizon-player-writer".into())
                 .spawn(move || {
                     for snapshot in receive {
-                        let _ = complete.send(write_snapshot(snapshot));
+                        let uuid = snapshot.uuid;
+                        let _ = complete.send((uuid, write_snapshot(snapshot)));
                     }
                 }) {
                 Ok(thread) => self.writer = Some(PlayerWriter { send, done, thread }),
@@ -560,14 +555,22 @@ impl Autosaves {
         } else {
             snapshot
         };
+        self.write_inline(snapshot)
+    }
+
+    /// Writes `snapshot` on this thread.
+    fn write_inline(&mut self, snapshot: Snapshot) -> bool {
+        let uuid = snapshot.uuid;
         match write_snapshot(snapshot) {
             Ok(player) => {
                 self.ready.push(player);
+                self.landed(uuid, true);
                 true
             }
             Err(error) => {
                 log::warn!("Horizon: {error}");
                 self.error = Some(error);
+                self.landed(uuid, false);
                 false
             }
         }
@@ -593,6 +596,7 @@ impl Autosaves {
             .collect();
         let results = crate::save::write_dats_durable(files);
         for ((guest, with), result) in players.into_iter().zip(results) {
+            self.landed(guest.uuid, result.is_ok());
             match result {
                 Ok(()) => {
                     self.ready.push(SavedPlayer {
@@ -623,7 +627,9 @@ impl Autosaves {
         provenance: bool,
     ) -> (Vec<SavedPlayer>, bool) {
         let saved = self.completed(true);
-        (saved, save_disk(guest, world, provenance))
+        let written = save_disk(guest, world, provenance);
+        self.landed(guest.uuid, written);
+        (saved, written)
     }
 
     /// Drain completions on the tick thread; `wait` is the durability barrier
@@ -639,8 +645,9 @@ impl Autosaves {
                 done.try_recv()
             };
             match result {
-                Ok(result) => {
+                Ok((uuid, result)) => {
                     self.pending -= 1;
+                    self.landed(uuid, result.is_ok());
                     match result {
                         Ok(player) => saved.push(player),
                         Err(error) => {
@@ -651,6 +658,7 @@ impl Autosaves {
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.lost = true;
                     self.error = Some("the player writer stopped".into());
                     log::warn!("Horizon: the player writer stopped");
                     self.pending = 0;
@@ -662,6 +670,22 @@ impl Autosaves {
             }
         }
         saved
+    }
+
+    fn landed(&mut self, uuid: u128, written: bool) {
+        if written {
+            self.unsaved.remove(&uuid);
+        } else {
+            self.unsaved.insert(uuid);
+        }
+    }
+
+    /// Whether a player's file on the disk can be older than what the server last wrote for
+    /// them: a write failed and none of theirs landed since (an autosave, a logout, the stop),
+    /// writes are still queued, or the writer stopped with some queued. The anti-dupe ledger is
+    /// marked clean only without any.
+    pub fn unsaved_players(&self) -> bool {
+        !self.unsaved.is_empty() || self.lost || self.pending > 0
     }
 
     pub fn writes_finished(&mut self) -> crate::Result<bool> {
