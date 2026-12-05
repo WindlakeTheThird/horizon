@@ -2077,6 +2077,41 @@ fn a_tick_of_clicks_reaches_the_writer_at_once() {
     assert_eq!(after.with_state(|state| Some(state.active[&id].home)), home);
 }
 
+/// The writer stalls (a sync the disk holds up) while the game makes four times more ticks of
+/// records than its queue holds: they wait in the ledger and reach the log once it catches up,
+/// with no degraded storage and nothing lost.
+#[test]
+fn a_writer_stalled_for_more_ticks_than_its_queue_holds_loses_nothing() {
+    let scratch = Scratch::new();
+    let config = || Config {
+        enabled: true,
+        log: String::new(),
+        ..Config::default()
+    };
+    let ledger = crate::ledger::Ledger::open(config(), &scratch.world()).unwrap();
+    let id = ledger.reserve(1).start;
+    let mut held = [totem(id, slot(1, 0))];
+    view(&ledger, 1, Pass::Load, 1, &held);
+    let resume = ledger.stall_writer();
+    for tick in 2..2 + 4 * crate::wal::QUEUE as u64 {
+        let next = [totem(id, slot(1, (tick % 36) as u16))];
+        let _ = ledger.transaction(&transaction(tick, &held, &next));
+        held = next;
+    }
+    let alerts = drain(&ledger);
+    assert!(alerts.is_empty(), "the stall degraded the ledger: {alerts:?}");
+    resume.send(()).unwrap();
+    ledger.flush(Flush::Save);
+    assert!(drain(&ledger).is_empty());
+    let crashed = Scratch::new();
+    copy_store(&scratch.storage(), &crashed.storage());
+    drop(ledger);
+
+    let after = crate::ledger::Ledger::open(config(), &crashed.world()).unwrap();
+    let home = LocationKey::from_location(held[0].at);
+    assert_eq!(after.with_state(|state| Some(state.active[&id].home)), home);
+}
+
 /// After a crash, a stack whose home no save confirmed is marked missing until it turns up. If
 /// it ends first, the state as the disk gave it still reads.
 #[test]

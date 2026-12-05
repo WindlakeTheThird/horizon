@@ -418,6 +418,9 @@ struct Inner {
     unsure: HashSet<u64>,
     /// The batches made since the writer last got any: see `Inner::ship`.
     unsent: Vec<wal::Queued>,
+    /// The records in `unsent`, and the most it held back for a full writer queue.
+    unsent_records: usize,
+    held_back_peak: usize,
     /// The places this process has a census of and has not unloaded. A load census of one
     /// of them shows live state, not what storage holds.
     live: HashSet<PlaceKey>,
@@ -450,6 +453,11 @@ impl Ledger {
     /// How many batches wait for the writer.
     pub(crate) fn unsent_batches(&self) -> usize {
         self.inner.lock().unwrap().unsent.len()
+    }
+
+    /// Stalls the writer until the returned sender sends or drops.
+    pub(crate) fn stall_writer(&self) -> std::sync::mpsc::Sender<()> {
+        self.inner.lock().unwrap().writer.stall()
     }
 
     /// How many places' first load after a crash is still to come.
@@ -549,6 +557,8 @@ impl Ledger {
                 restoring: false,
                 unsure: HashSet::new(),
                 unsent: Vec::new(),
+                unsent_records: 0,
+                held_back_peak: 0,
                 alert_log,
                 alerts: Vec::new(),
                 alert_count: 0,
@@ -619,6 +629,8 @@ fn carried_doubt(
 }
 
 const MAX_HELD: usize = 65_536;
+/// The records the ledger holds back while the writer's queue is full, before it degrades.
+const MAX_HELD_BACK: usize = 1 << 18;
 
 impl Inner {
     fn record(&mut self, tick: u64, records: &mut Vec<RecordKind>, record: RecordKind) {
@@ -1272,7 +1284,7 @@ impl Inner {
         if self.stopped {
             return;
         }
-        self.ship();
+        self.ship_with(true);
         self.writer.collect_checkpoint(&mut self.state);
         match self.writer.save(&mut self.state, shutdown) {
             Ok(()) if shutdown => {
@@ -1301,16 +1313,37 @@ impl Inner {
         if (self.unsent.last()).is_some_and(|last| last.batch.tick != batch.tick) {
             self.ship();
         }
+        self.unsent_records += records.len();
         self.unsent.push(wal::Queued::now(batch, records));
     }
 
     /// Sends the batches made so far to the writer as one piece of work, once a tick or before
     /// anything else reaches it: a tick can make more batches than the writer's queue holds.
+    /// A full queue (the writer behind on a sync the disk stalls) leaves them here, to go with
+    /// the next ones, up to `MAX_HELD_BACK` records.
     fn ship(&mut self) {
-        if !self.unsent.is_empty() {
-            // The writer reports a queue failure once, then stops accepting
-            // batches until a checkpoint captures the current state.
-            let _ = self.writer.append_batches(std::mem::take(&mut self.unsent));
+        self.ship_with(false);
+    }
+
+    /// [`Self::ship`]; with `wait`, it waits for room in the queue instead: a save's barrier and
+    /// an operator's durable write must come after them in the log.
+    fn ship_with(&mut self, wait: bool) {
+        if self.unsent.is_empty() {
+            return;
+        }
+        let batches = std::mem::take(&mut self.unsent);
+        let Some(back) = self.writer.offer_batches(batches, wait) else {
+            self.unsent_records = 0;
+            return;
+        };
+        self.held_back_peak = self.held_back_peak.max(self.unsent_records);
+        if self.unsent_records > MAX_HELD_BACK {
+            // The writer reports it once, then refuses batches until a checkpoint captures the
+            // current state.
+            self.writer.overflow(self.unsent_records);
+            self.unsent_records = 0;
+        } else {
+            self.unsent = back;
         }
     }
 }
@@ -1692,6 +1725,12 @@ impl Sink for Ledger {
                     inner.dry_run.len()
                 };
                 lines.push(format!("{label} {count}"));
+                lines.push(format!(
+                    "writer queue peak {}/{} appends, held back peak {} records",
+                    inner.writer.queue_peak(),
+                    wal::QUEUE,
+                    inner.held_back_peak
+                ));
                 if unconfirmed > 0 {
                     lines.push(format!(
                         "unconfirmed at crash: {unconfirmed} (no save confirmed where they were \
@@ -1808,7 +1847,7 @@ impl Sink for Ledger {
             _ => return self.query(ticket, query),
         };
         let mut inner = self.inner.lock().unwrap();
-        inner.ship();
+        inner.ship_with(true);
         let exists = inner.state.held.contains(&id);
         let line = if !inner.quarantine {
             "Quarantine mode is disabled.".into()

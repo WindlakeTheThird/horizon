@@ -620,6 +620,8 @@ enum Work {
     },
     Barrier(mpsc::Sender<io::Result<bool>>),
     Trace(TraceRequest),
+    #[cfg(test)]
+    Stall(Receiver<()>),
     Checkpoint {
         state: Box<State>,
         shutdown: bool,
@@ -632,6 +634,9 @@ struct WriterHealth {
     degraded: bool,
     failures: Vec<String>,
     wal_bytes: u64,
+    /// Appends queued for the writer, and the most at once since the start.
+    queued: usize,
+    queue_peak: usize,
 }
 
 impl WriterHealth {
@@ -647,6 +652,9 @@ impl WriterHealth {
         }
     }
 }
+
+/// The writer's queue, in pieces of work: an append is one tick's batches, or more.
+pub(crate) const QUEUE: usize = 256;
 
 pub(crate) struct Writer {
     dir: PathBuf,
@@ -665,7 +673,7 @@ impl Writer {
         period: Duration,
         limits: Limits,
     ) -> io::Result<Self> {
-        let (tx, rx) = mpsc::sync_channel(256);
+        let (tx, rx) = mpsc::sync_channel(QUEUE);
         let health = Arc::new(Mutex::new(WriterHealth {
             wal_bytes: file.metadata()?.len(),
             ..WriterHealth::default()
@@ -699,8 +707,66 @@ impl Writer {
     }
 
     /// Queues `batches` as one piece of work, whatever their number.
+    #[cfg(test)]
     pub(crate) fn append_batches(&self, batches: Vec<Queued>) -> io::Result<()> {
         self.enqueue_append(batches, None)
+    }
+
+    /// Queues `batches` as one piece of work, whatever their number. With `wait` it waits for
+    /// room; without, a full queue gives them back: the writer is behind (on a sync the disk
+    /// stalls), and the caller sends them with its next ones. A degraded writer refuses them,
+    /// as it does every append until a checkpoint captures the state.
+    pub(crate) fn offer_batches(&self, batches: Vec<Queued>, wait: bool) -> Option<Vec<Queued>> {
+        let tx = self.tx.as_ref().filter(|_| !self.is_degraded())?;
+        let work = Work::Append {
+            batches,
+            durable: None,
+        };
+        let sent = if wait {
+            tx.send(work).map_err(|_| writer_stopped())
+        } else {
+            match tx.try_send(work) {
+                Ok(()) => Ok(()),
+                Err(mpsc::TrySendError::Full(Work::Append { batches, .. })) => return Some(batches),
+                Err(_) => Err(writer_stopped()),
+            }
+        };
+        match sent {
+            Ok(()) => self.count_queued(),
+            Err(err) => self.health.lock().unwrap().fail(&self.dir, "WAL enqueue", &err),
+        }
+        None
+    }
+
+    /// The batches held back for a full queue passed what the ledger keeps: as a full queue did
+    /// before, the writer degrades until a checkpoint captures the state.
+    pub(crate) fn overflow(&self, records: usize) {
+        let err = io::Error::other(format!(
+            "anti-dupe WAL queue is full and {records} records wait for it"
+        ));
+        self.health
+            .lock()
+            .unwrap()
+            .fail(&self.dir, "WAL enqueue", &err);
+    }
+
+    /// The most appends queued at once since the start.
+    pub(crate) fn queue_peak(&self) -> usize {
+        self.health.lock().unwrap().queue_peak
+    }
+
+    fn count_queued(&self) {
+        let mut health = self.health.lock().unwrap();
+        health.queued += 1;
+        health.queue_peak = health.queue_peak.max(health.queued);
+    }
+
+    /// Holds the writer still, as a sync the disk stalls does, until the sender sends or drops.
+    #[cfg(test)]
+    pub(crate) fn stall(&self) -> mpsc::Sender<()> {
+        let (resume, until) = mpsc::channel();
+        self.send(Work::Stall(until)).unwrap();
+        resume
     }
 
     #[cfg(test)]
@@ -724,6 +790,7 @@ impl Writer {
         }
         let tx = self.tx.as_ref().ok_or_else(writer_stopped)?;
         tx.try_send(Work::Append { batches, durable })
+            .map(|()| self.count_queued())
             .map_err(|err| {
                 let err = match err {
                     mpsc::TrySendError::Full(_) => io::Error::other("anti-dupe WAL queue is full"),
@@ -892,6 +959,10 @@ fn run_writer(
         }
         match rx.recv_timeout(period.saturating_sub(synced_at.elapsed())) {
             Ok(Work::Append { batches, durable }) => {
+                {
+                    let mut health = health.lock().unwrap();
+                    health.queued = health.queued.saturating_sub(1);
+                }
                 let result = if degraded || durable.is_some() && health.lock().unwrap().degraded {
                     Err(io::Error::other("anti-dupe WAL is degraded"))
                 } else {
@@ -935,6 +1006,10 @@ fn run_writer(
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
+            #[cfg(test)]
+            Ok(Work::Stall(until)) => {
+                let _ = until.recv();
+            }
             Ok(Work::Barrier(ack)) => {
                 if dirty && !degraded {
                     if let Err(err) = sync_wal(&mut wal) {
