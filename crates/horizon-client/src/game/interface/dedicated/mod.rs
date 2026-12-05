@@ -344,8 +344,26 @@ fn load_chat_filter() -> Option<Box<dyn horizon_server_files::chat_guard::ChatGu
 /// run (the section doesn't parse, the ledger doesn't open, no loader) stops the start: running on
 /// without it would leave the server unguarded while its operator believes it guarded.
 fn load_provenance(world_dir: &Path) -> Result<Option<Arc<dyn horizon_core::provenance::Sink>>> {
-    let Ok(text) = std::fs::read_to_string("server.toml") else {
-        return Ok(None);
+    load_provenance_from(Path::new("server.toml"), world_dir)
+}
+
+/// [`load_provenance`] from `file`. Only a missing file means no anti-dupe: one that can't be read
+/// (permissions, an I/O error, not UTF-8) may well enable it, so the start stops and says why.
+fn load_provenance_from(
+    file: &Path,
+    world_dir: &Path,
+) -> Result<Option<Arc<dyn horizon_core::provenance::Sink>>> {
+    let text = match std::fs::read_to_string(file) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(format!(
+                "Horizon antidupe: can't read {}: {e}. It may enable [antidupe], so the server \
+                 won't start without knowing; fix the file's permissions or contents",
+                file.display()
+            )
+            .into());
+        }
     };
     let loaded = horizon_core::provenance::load(&text, world_dir);
     Ok(provenance_from(&text, loaded)?)
@@ -3050,6 +3068,30 @@ mod tests {
             super::antidupe_summary("[antidupe]\nenabled = true\n"),
             "mode=alert, track=unstackable"
         );
+    }
+
+    /// A server.toml that can't be read stops the start, where it used to read as no file and
+    /// leave anti-dupe off; only a missing file does that.
+    #[test]
+    fn an_unreadable_server_toml_stops_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let world = dir.path().join("world");
+        let missing = dir.path().join("missing.toml");
+        assert!(matches!(super::load_provenance_from(&missing, &world), Ok(None)));
+        // Not UTF-8: the read fails with InvalidData.
+        let garbled = dir.path().join("garbled.toml");
+        std::fs::write(&garbled, b"[antidupe]\nenabled = true\n\xff\xfe\n").unwrap();
+        // A folder where the file goes: the read fails, whoever runs the test (root reads any file).
+        let folder = dir.path().join("folder.toml");
+        std::fs::create_dir(&folder).unwrap();
+        for file in [garbled, folder] {
+            let err = super::load_provenance_from(&file, &world)
+                .err()
+                .unwrap_or_else(|| panic!("{} was read as no file", file.display()))
+                .to_string();
+            assert!(err.contains("can't read"), "{err}");
+            assert!(!world.join("horizon-antidupe").exists(), "no ledger opened");
+        }
     }
 
     #[test]
