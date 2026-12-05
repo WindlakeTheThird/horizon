@@ -340,31 +340,68 @@ fn load_chat_filter() -> Option<Box<dyn horizon_server_files::chat_guard::ChatGu
     loaded.guard
 }
 
-fn load_provenance(world_dir: &Path) -> Option<Arc<dyn horizon_core::provenance::Sink>> {
-    use horizon_core::provenance::{Loaded, load};
+/// `server.toml`'s `[antidupe]`: none without the file or with anti-dupe off. Enabled but unable to
+/// run (the section doesn't parse, the ledger doesn't open, no loader) stops the start: running on
+/// without it would leave the server unguarded while its operator believes it guarded.
+fn load_provenance(world_dir: &Path) -> Result<Option<Arc<dyn horizon_core::provenance::Sink>>> {
+    let Ok(text) = std::fs::read_to_string("server.toml") else {
+        return Ok(None);
+    };
+    let loaded = horizon_core::provenance::load(&text, world_dir);
+    Ok(provenance_from(&text, loaded)?)
+}
 
-    let text = std::fs::read_to_string("server.toml").ok()?;
-    match load(&text, world_dir) {
-        Loaded::Disabled => None,
+fn provenance_from(
+    text: &str,
+    loaded: horizon_core::provenance::Loaded,
+) -> std::result::Result<Option<Arc<dyn horizon_core::provenance::Sink>>, String> {
+    use horizon_core::provenance::Loaded;
+    let refuse = |why: String| {
+        Err(format!(
+            "Horizon antidupe: {why}. server.toml enables [antidupe] but it can't run, so the \
+             server won't start without it; fix the section, or set enabled = false to run \
+             without anti-dupe"
+        ))
+    };
+    match loaded {
+        Loaded::Disabled => Ok(None),
         Loaded::Active(sink) => {
-            log::info!("Horizon antidupe: observing item provenance");
-            Some(sink)
+            log::info!(
+                "Horizon antidupe: on ({}), observing item provenance",
+                antidupe_summary(text)
+            );
+            Ok(Some(sink))
         }
         Loaded::MissingLoader => {
-            let enabled = toml::from_str::<toml::Table>(&text)
+            let enabled = toml::from_str::<toml::Table>(text)
                 .ok()
                 .and_then(|table| table.get("antidupe")?.get("enabled")?.as_bool());
             if enabled == Some(true) {
-                log::error!("Horizon antidupe: enabled in server.toml but no loader is installed");
+                refuse("no loader is installed in this build".into())
+            } else {
+                Ok(None)
             }
-            None
         }
-        Loaded::Error(err) => {
-            log::error!("Horizon antidupe: {err}");
-            None
-        }
-        _ => None,
+        Loaded::Error(err) => refuse(err),
+        _ => Ok(None),
     }
+}
+
+/// `[antidupe]`'s mode and tracking, as the start reports them (the defaults where unset).
+fn antidupe_summary(text: &str) -> String {
+    let table = toml::from_str::<toml::Table>(text).ok();
+    let section = table.as_ref().and_then(|table| table.get("antidupe"));
+    let value = |key: &str, default: &str| {
+        section
+            .and_then(|section| section.get(key)?.as_str())
+            .unwrap_or(default)
+            .to_owned()
+    };
+    format!(
+        "mode={}, track={}",
+        value("mode", "alert"),
+        value("track", "unstackable")
+    )
 }
 
 /// `server.toml`'s `[combat]` (docs/pvp.md): `legacy = true` resolves melee hits by 1.8.9's rules. Off without
@@ -1353,7 +1390,7 @@ impl Game<'_> {
         let sync = super::lan::sync::preload_sync_data(&self.res.core.item_data);
         // `finish_open_world` loads the data packs, which admits the reloadable registries (WorldLoader)
         // before the server listens or reports Ready.
-        let provenance = load_provenance(&world_dir);
+        let provenance = load_provenance(&world_dir)?;
         prepared.save.set_provenance(provenance.is_some());
         self.finish_open_world(prepared)?;
         if new_world {
@@ -2982,6 +3019,39 @@ impl Game<'_> {
 
 #[cfg(test)]
 mod tests {
+    /// `[antidupe]` enabled but unable to run stops the start with the reason, where it used to
+    /// log one line and run without anti-dupe; off stays off, and on says its mode and tracking.
+    #[test]
+    fn antidupe_that_cannot_run_stops_the_start() {
+        use horizon_core::provenance::Loaded;
+        let broken = "[antidupe]\nenabled = true\nhistory_keep_days = 14\n";
+        let err = super::provenance_from(
+            broken,
+            Loaded::Error("unknown field `history_keep_days`".into()),
+        )
+        .err()
+        .expect("a broken [antidupe] stops the start");
+        assert!(err.contains("history_keep_days"), "{err}");
+        assert!(err.contains("enabled = false"), "{err}");
+        let err = super::provenance_from("[antidupe]\nenabled = true\n", Loaded::MissingLoader)
+            .err()
+            .expect("no loader stops the start");
+        assert!(err.contains("no loader"), "{err}");
+        assert!(matches!(
+            super::provenance_from("[antidupe]\nenabled = false\n", Loaded::Disabled),
+            Ok(None)
+        ));
+        assert!(matches!(super::provenance_from("", Loaded::MissingLoader), Ok(None)));
+        assert_eq!(
+            super::antidupe_summary("[antidupe]\nenabled = true\nmode = 'alert'\ntrack = 'valuables'\n"),
+            "mode=alert, track=valuables"
+        );
+        assert_eq!(
+            super::antidupe_summary("[antidupe]\nenabled = true\n"),
+            "mode=alert, track=unstackable"
+        );
+    }
+
     #[test]
     #[ignore = "daily"]
     fn broadcast_console_destination_follows_role_not_launch_marker() {
