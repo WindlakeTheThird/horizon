@@ -476,6 +476,25 @@ impl Game<'_> {
         Option<horizon_client::lan::containers::ObservedClick>,
     ) {
         self.with_lan_lifted(|game, host| {
+            // A vehicle's slots go into the click's observation under the UUID the entity census
+            // files them by (`provenance_entity_uuid`). The residency table knows no cart's or
+            // boat's UUID, and slots without a location are left out of before and after, so a
+            // take from them read as items gained.
+            let vehicle = host
+                .hub
+                .guest(conn)
+                .filter(|_| host.hub.provenance_on())
+                .and_then(|guest| guest.menu.as_ref())
+                .filter(|menu| menu.window == p.container)
+                .and_then(|menu| match menu.slots {
+                    horizon_client::lan::menu::Slots::Block((
+                        _,
+                        horizon_client::lan::menu::VEHICLE_KEY_Y,
+                        id,
+                    )) => u32::try_from(id).ok(),
+                    _ => None,
+                })
+                .map(|id| (id, game.provenance_entity_uuid(id)));
             // The game is lent to the click as the mods' `menu_slot_rules` (their read-only `Host`).
             // `self.lan` is `None` meanwhile: what a hook reads of the LAN host answers as if none
             // were open.
@@ -492,8 +511,7 @@ impl Game<'_> {
             let (outcome, observed) =
                 host.hub
                     .run_click_observed(&mut prepared, p, &rules, &game.world, |id| {
-                        game.known_resident_entity_uuid_at(game.dim.key(), id)
-                            .map(horizon_client::lan::playerdata::ints_uuid)
+                        vehicle.and_then(|(vehicle, uuid)| (vehicle == id).then_some(uuid))
                     });
             let takes = match (&before, prepared.container()) {
                 (Some(before), Some(after)) => slot_takes(before, after),
@@ -1098,6 +1116,158 @@ mod quarantine_tests {
             let (_, slot, _, cursor) = state(game);
             assert_eq!(slot.unwrap().0 + cursor.unwrap().0, 8);
             assert_eq!(cursor.unwrap().0, 4);
+        });
+    }
+
+    /// A vehicle's container slots are in a click's before and after, under the UUID the entity
+    /// census files them by: emptying a mineshaft chest minecart whose loot its first open rolls,
+    /// a cart whose loot is a tracked stack, a hopper minecart and a chest boat moves items and
+    /// raises no alert.
+    #[test]
+    #[ignore = "daily"]
+    fn provenance_vehicle_container_clicks_gain_nothing() {
+        use crate::game::{
+            boats::Boat,
+            minecarts::{CART_KEY_Y, CartKind, Minecart},
+        };
+        use horizon_client::{containers::BlockEntity, save::PendingContainerLoot};
+        use horizon_core::{geometry::Vec3, nbt::Tag};
+        with_guests(|game| {
+            game.build_registries();
+            game.world.chunks.insert(
+                (0, 0),
+                std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+            );
+            // The vanilla loot tables, as a world loads them, and one that always rolls a
+            // stack the ledger tracks.
+            let pickaxe = serde_json::json!({"pools": [{"rolls": 1, "entries": [
+                {"type": "minecraft:item", "name": "minecraft:diamond_pickaxe"}
+            ]}]});
+            let files = [(
+                "loot_table/test:pickaxe".to_owned(),
+                vec![serde_json::to_vec(&pickaxe).unwrap()],
+            )];
+            let loot = horizon_world::loot::LootData::load(
+                &game.options.resources,
+                &horizon_world::loot::PackOverlay {
+                    files: &files,
+                    ..horizon_world::loot::PackOverlay::NONE
+                },
+                game.res.item_defaults(),
+            )
+            .unwrap();
+            assert!(loot.has_table("minecraft:chests/abandoned_mineshaft"));
+            game.server_loot.set(Some(std::sync::Arc::new(loot)));
+            let dir = tempfile::tempdir().unwrap();
+            let Loaded::Active(sink) = horizon_antidupe::load_from_server_toml(
+                "[antidupe]\nenabled=true\nmode='alert'\ntrack='valuables'\nlog=''",
+                dir.path(),
+            ) else {
+                panic!("expected an alert-mode ledger")
+            };
+            let hub = &mut game.lan.as_mut().unwrap().hub;
+            hub.set_provenance(Some(sink.clone()));
+            hub.update_guest(12, |guest| {
+                guest.loaded = true;
+                guest.loading = false;
+                guest.load_timeout = 0;
+            })
+            .unwrap();
+            let at = Vec3::new(0.5, 64.0, 0.5);
+            let stack = |item: &str, count| Some(ItemStack::new(item, count));
+            // As world generation leaves a mineshaft's cart: a loot table, nothing rolled yet.
+            game.next_entity += 1;
+            let mineshaft = game.next_entity;
+            let mut cart = Minecart::new(mineshaft, CartKind::Chest, at);
+            cart.loot = Some(PendingContainerLoot {
+                table: Tag::String("minecraft:chests/abandoned_mineshaft".into()),
+                seed: Some(Tag::Long(19629)),
+            });
+            game.carts.push(cart);
+            game.next_entity += 1;
+            let tracked = game.next_entity;
+            let mut cart = Minecart::new(tracked, CartKind::Chest, at);
+            cart.loot = Some(PendingContainerLoot {
+                table: Tag::String("test:pickaxe".into()),
+                seed: Some(Tag::Long(1)),
+            });
+            game.carts.push(cart);
+            game.next_entity += 1;
+            let hopper = game.next_entity;
+            let mut cart = Minecart::new(hopper, CartKind::Hopper, at);
+            cart.items[0] = stack("minecraft:torch", 1);
+            cart.items[2] = stack("minecraft:torch", 13);
+            game.carts.push(cart);
+            game.next_entity += 1;
+            let chest_boat = game.next_entity;
+            let mut boat = Boat::new(chest_boat, "oak".into(), at, 0.0).with_chest();
+            boat.items[0] = stack("minecraft:melon_seeds", 1);
+            boat.items[5] = stack("minecraft:melon_seeds", 2);
+            game.boats.push(boat);
+
+            for id in [mineshaft, tracked, hopper, chest_boat] {
+                let key = (i32::MAX - 15, CART_KEY_Y, id as i32);
+                // The guest's use of the vehicle, then the container its turn hands over
+                // (`lan_open_container`).
+                let opened = game
+                    .as_guest(12, |g| {
+                        if let Some(i) = g.carts.iter().position(|c| c.id == id) {
+                            g.open_cart_container(i);
+                        } else {
+                            let i = g.boats.iter().position(|b| b.id == id).unwrap();
+                            g.open_chest_boat_container(i);
+                        }
+                        g.container.take()
+                    })
+                    .unwrap();
+                assert_eq!(opened, Some(key));
+                assert!(
+                    game.lan_open_container(12, key),
+                    "vehicle {id} opened no menu"
+                );
+                let guest = game.lan.as_ref().unwrap().hub.guest(12).unwrap();
+                let window = guest.menu.as_ref().unwrap().window;
+                let Some(BlockEntity::Chest(items)) = game.world.block_entities.get(&key) else {
+                    panic!("vehicle {id} has no open container")
+                };
+                let first = items
+                    .iter()
+                    .position(Option::is_some)
+                    .unwrap_or_else(|| panic!("vehicle {id} holds nothing"));
+                let click = |game: &mut Game<'_>, input| {
+                    game.lan_guest_packet(
+                        12,
+                        play::Serverbound::ContainerClick(play::ContainerClick {
+                            container: window,
+                            state: 0,
+                            slot: first as i16,
+                            button: 0,
+                            input,
+                            changed: vec![],
+                            carried: None,
+                        }),
+                    );
+                };
+                // A take, then a double click that collects the rest of the item.
+                click(game, 0);
+                let carried = |game: &Game<'_>| {
+                    let guest = game.lan.as_ref().unwrap().hub.guest(12).unwrap();
+                    guest.carried.as_ref().map_or(0, |s| s.count)
+                };
+                let taken = carried(game);
+                assert!(taken > 0, "vehicle {id}: the click took nothing");
+                if id == tracked {
+                    let guest = game.lan.as_ref().unwrap().hub.guest(12).unwrap();
+                    let pickaxe = guest.carried.as_ref().unwrap();
+                    assert!(pickaxe.stack_id.is_tracked(), "{pickaxe:?}");
+                }
+                click(game, 6);
+                eprintln!("vehicle {id}: took {taken}, then {} in hand", carried(game));
+                game.guest_close_menus_and_tell(12);
+            }
+            let mut alerts = Vec::new();
+            sink.alerts(&mut alerts);
+            assert!(alerts.is_empty(), "{alerts:#?}");
         });
     }
 }
