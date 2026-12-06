@@ -1706,7 +1706,12 @@ impl Game<'_> {
                 AutomationEntity::Container(id) => {
                     self.native_hopper_inventory_search([x, y, z], None, Some(id));
                     self.with_entity_container(id, |g, source| {
-                        g.suck_from_slots(None, source, hopper)
+                        let before = g.provenance_tracked_in(&[source]);
+                        let took = g.suck_from_slots(None, source, hopper);
+                        if took {
+                            g.record_provenance_take_from_vehicle(&before, source, hopper);
+                        }
+                        took
                     })
                 }
                 AutomationEntity::Part(entity, part) => {
@@ -1947,6 +1952,89 @@ impl Game<'_> {
         };
         if let Some(BlockEntity::Chest(slots)) = slots {
             *items = slots;
+        }
+    }
+    /// The tracked stacks in `views`' slots, where the censuses file them: a vehicle's
+    /// placeholder slots under the vehicle's UUID.
+    fn provenance_tracked_in(&mut self, views: &[&View]) -> Vec<horizon_core::provenance::Held> {
+        use horizon_core::provenance::{Held, Location, Origin};
+        if !self
+            .lan
+            .as_ref()
+            .is_some_and(|host| host.hub.provenance_on())
+        {
+            return Vec::new();
+        }
+        let dim = horizon_client::lan::provenance::dimension_id(self.dim.id());
+        let mut held = Vec::new();
+        for view in views {
+            for &(pos, _) in &view.parts {
+                let Some(entity) = self.world.block_entities.get(&pos) else {
+                    continue;
+                };
+                let tracked: Vec<_> = (entity.slots().iter().enumerate())
+                    .filter_map(|(slot, stack)| {
+                        let stack = stack.as_ref().filter(|s| s.stack_id.is_tracked())?;
+                        let max = stack.max_stack_size(self.items());
+                        Some((
+                            slot as u16,
+                            stack.stack_id,
+                            stack.item.clone(),
+                            stack.count,
+                            max,
+                        ))
+                    })
+                    .collect();
+                let vehicle = (pos.0 == i32::MAX - 15 && pos.1 == super::minecarts::CART_KEY_Y)
+                    .then(|| self.provenance_entity_uuid(pos.2 as u32));
+                for (slot, id, item, count, max) in tracked {
+                    let at = match vehicle {
+                        Some(uuid) => Location::Entity { uuid, slot },
+                        None => Location::Block {
+                            dim,
+                            pos: [pos.0, pos.1, pos.2],
+                            slot,
+                        },
+                    };
+                    held.push(Held {
+                        at,
+                        id,
+                        item,
+                        count,
+                        max,
+                        origin: Origin::Kept,
+                    });
+                }
+            }
+        }
+        held
+    }
+    /// A hopper's take from a vehicle goes to the ledger as a move out of the vehicle's slot.
+    /// A stack a player puts in a vehicle has the vehicle's UUID as its home until an entity
+    /// census sees it there, and no census covers that UUID alone: a take before that census,
+    /// unrecorded, left the ID's home in the vehicle for good, with every later sighting of it,
+    /// a copy's too, pending against that home.
+    fn record_provenance_take_from_vehicle(
+        &mut self,
+        before: &[horizon_core::provenance::Held],
+        source: &View,
+        hopper: &View,
+    ) {
+        use horizon_core::provenance::{Actor, Cause, Transaction};
+        if before.is_empty() {
+            return;
+        }
+        let mut after = self.provenance_tracked_in(&[source, hopper]);
+        after.retain(|held| before.iter().any(|b| b.id.same_id(held.id)));
+        let Some(host) = self.lan.as_ref() else {
+            return;
+        };
+        if let Some(ledger) = host.hub.provenance_host() {
+            ledger.transaction(
+                &Transaction::new(host.hub.ticks, Actor::Server, Cause::Tick)
+                    .before(before)
+                    .after(&after),
+            );
         }
     }
     /// The item half of `HopperBlockEntity.suckInItems` (`getItemsAtAndAbove`):

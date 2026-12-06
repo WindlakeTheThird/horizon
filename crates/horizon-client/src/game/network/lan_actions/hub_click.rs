@@ -1456,6 +1456,85 @@ mod quarantine_tests {
             );
         });
     }
+
+    /// A tracked stack a guest puts in a chest or hopper minecart, which a hopper under the cart
+    /// takes out before an entity census sees it there, moves with the hopper's take: the hopper
+    /// is its home, and a copy seen later in another chunk collides with it.
+    #[test]
+    #[ignore = "daily"]
+    fn provenance_a_hopper_take_from_a_vehicle_moves_a_deposited_stack() {
+        use crate::game::minecarts::{CartKind, Minecart};
+        use horizon_client::save::PendingContainerLoot;
+        use horizon_core::{
+            nbt::Tag,
+            provenance::{AlertKind, Pass},
+        };
+        for kind in [CartKind::Chest, CartKind::Hopper] {
+            with_guests(|game| {
+                let (_dir, sink) = vehicle_game(game, "alert");
+                game.next_entity += 1;
+                let id = game.next_entity;
+                let mut cart =
+                    Minecart::new(id, kind, horizon_core::geometry::Vec3::new(0.5, 64.0, 0.5));
+                cart.loot = Some(PendingContainerLoot {
+                    table: Tag::String("test:pickaxe".into()),
+                    seed: Some(Tag::Long(1)),
+                });
+                game.carts.push(cart);
+                // The guest takes the pickaxe the cart's loot rolls and puts it in another slot.
+                let (window, slot) = open_vehicle(game, id);
+                click_vehicle(game, window, slot, 0);
+                let pickaxe = guest_carried(game).unwrap();
+                assert!(pickaxe.stack_id.is_tracked(), "{pickaxe:?}");
+                click_vehicle(game, window, if slot == 0 { 1 } else { 0 }, 0);
+                assert!(guest_carried(game).is_none());
+                game.guest_close_menus_and_tell(12);
+
+                let registry = game.pack.assets.registry;
+                let hopper = (0, 63, 0);
+                let state = registry.default_state("minecraft:hopper").unwrap();
+                game.world.set(hopper.0, hopper.1, hopper.2, state).unwrap();
+                (game.world.block_entities)
+                    .insert(hopper, BlockEntity::for_block("minecraft:hopper").unwrap());
+                game.world.game_time += 1;
+                game.tick_hopper(hopper);
+                let taken = game.world.block_entities[&hopper].slots()[0].clone();
+                assert!(
+                    taken.is_some_and(|s| s.stack_id.same_id(pickaxe.stack_id)),
+                    "{kind:?}: the hopper took no pickaxe"
+                );
+                let census = game.collect_chunk_provenance([(0, 0)]).unwrap();
+                game.publish_provenance_census(Pass::Save, &census);
+                let mut alerts = Vec::new();
+                sink.alerts(&mut alerts);
+                assert!(alerts.is_empty(), "{kind:?}: {alerts:#?}");
+
+                // A copy of it in a chest in the next chunk.
+                game.world.chunks.insert(
+                    (1, 0),
+                    std::sync::Arc::new(horizon_client::chunk::Chunk::empty(1, 0)),
+                );
+                let chest = (20, 64, 0);
+                let state = registry.default_state("minecraft:chest").unwrap();
+                game.world.set(chest.0, chest.1, chest.2, state).unwrap();
+                let mut copy = BlockEntity::for_block("minecraft:chest").unwrap();
+                copy.slots_mut()[0] = Some(pickaxe.clone());
+                game.world.block_entities.insert(chest, copy);
+                for chunk in [(1, 0), (0, 0)] {
+                    let census = game.collect_chunk_provenance([chunk]).unwrap();
+                    game.publish_provenance_census(Pass::Save, &census);
+                }
+                sink.alerts(&mut alerts);
+                assert!(
+                    alerts
+                        .iter()
+                        .any(|a| matches!(a.kind, AlertKind::LocationCollision)
+                            && &*a.item == "minecraft:diamond_pickaxe"),
+                    "{kind:?}: {alerts:#?}"
+                );
+            });
+        }
+    }
 }
 
 #[cfg(test)]
