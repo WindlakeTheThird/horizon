@@ -1129,6 +1129,18 @@ mod quarantine_tests {
         tempfile::TempDir,
         std::sync::Arc<dyn horizon_core::provenance::Sink>,
     ) {
+        vehicle_game_tracking(game, mode, "valuables")
+    }
+
+    /// `vehicle_game` with the ledger's `track` setting.
+    fn vehicle_game_tracking(
+        game: &mut Game<'_>,
+        mode: &str,
+        track: &str,
+    ) -> (
+        tempfile::TempDir,
+        std::sync::Arc<dyn horizon_core::provenance::Sink>,
+    ) {
         game.build_registries();
         game.world.chunks.insert(
             (0, 0),
@@ -1154,7 +1166,7 @@ mod quarantine_tests {
         game.server_loot.set(Some(std::sync::Arc::new(loot)));
         let dir = tempfile::tempdir().unwrap();
         let Loaded::Active(sink) = horizon_antidupe::load_from_server_toml(
-            &format!("[antidupe]\nenabled=true\nmode='{mode}'\ntrack='valuables'\nlog=''"),
+            &format!("[antidupe]\nenabled=true\nmode='{mode}'\ntrack='{track}'\nlog=''"),
             dir.path(),
         ) else {
             panic!("expected a {mode} ledger")
@@ -1298,6 +1310,15 @@ mod quarantine_tests {
             }
             // The double click also collects what the guest's inventory holds of the item.
             click_vehicle(game, window, slot, 6);
+            if id == vehicles[2] {
+                // The hopper minecart's second torch stack leaves its slot.
+                let Some(BlockEntity::Chest(items)) =
+                    game.world.block_entities.get(&vehicle_key(id))
+                else {
+                    panic!("the hopper minecart's container closed")
+                };
+                assert!(items[2].is_none(), "{items:?}");
+            }
             assert!(guest_carried(game).is_some());
             let left = vehicle_totals(game, id);
             for (item, count) in held {
@@ -1534,6 +1555,149 @@ mod quarantine_tests {
                 );
             });
         }
+    }
+
+    /// A hopper under the vehicles, holding `items`.
+    fn hopper_under(game: &mut Game<'_>, items: Vec<Option<ItemStack>>) -> (i32, i32, i32) {
+        let registry = game.pack.assets.registry;
+        let hopper = (0, 63, 0);
+        let state = registry.default_state("minecraft:hopper").unwrap();
+        game.world.set(hopper.0, hopper.1, hopper.2, state).unwrap();
+        let mut entity = BlockEntity::for_block("minecraft:hopper").unwrap();
+        for (slot, item) in entity.slots_mut().iter_mut().zip(items) {
+            *slot = item;
+        }
+        game.world.block_entities.insert(hopper, entity);
+        hopper
+    }
+
+    fn cart_with(game: &mut Game<'_>, items: &[(usize, ItemStack)]) -> u32 {
+        use crate::game::minecarts::{CartKind, Minecart};
+        game.next_entity += 1;
+        let id = game.next_entity;
+        let mut cart = Minecart::new(
+            id,
+            CartKind::Chest,
+            horizon_core::geometry::Vec3::new(0.5, 64.0, 0.5),
+        );
+        for (slot, item) in items {
+            cart.items[*slot] = Some(item.clone());
+        }
+        game.carts.push(cart);
+        id
+    }
+
+    fn trace(sink: &dyn horizon_core::provenance::Sink, id: StackId) -> Vec<String> {
+        sink.query_as(0, &Query::Trace(id), 1, Actor::Server).lines
+    }
+
+    /// A hopper taking a torch out of a chest minecart leaves the cart's other stacks out of
+    /// what it records: a pickaxe whose ID the ledger ended, as an rc11 ledger can hold one,
+    /// raises nothing and keeps its record.
+    #[test]
+    #[ignore = "daily"]
+    fn provenance_a_hopper_take_from_a_vehicle_records_only_the_stack_it_moves() {
+        with_guests(|game| {
+            use horizon_core::provenance::{Cause, Destroy, Held, Location, Origin, Transaction};
+            let (_dir, sink) = vehicle_game(game, "alert");
+            let mut pickaxe = ItemStack::new("minecraft:diamond_pickaxe", 1);
+            pickaxe.stack_id = StackId::from_raw(sink.reserve(1).start);
+            let id = cart_with(
+                game,
+                &[
+                    (0, ItemStack::new("minecraft:torch", 2)),
+                    (1, pickaxe.clone()),
+                ],
+            );
+            let uuid = game.provenance_entity_uuid(id);
+            let ended = Held {
+                at: Location::Entity { uuid, slot: 1 },
+                id: pickaxe.stack_id,
+                item: pickaxe.item.clone(),
+                count: 1,
+                max: 1,
+                origin: Origin::Kept,
+            };
+            let _ = sink.transaction(
+                &Transaction::new(1, Actor::Server, Cause::Destroy(Destroy::Used))
+                    .closed(true)
+                    .before(std::slice::from_ref(&ended))
+                    .destroyed(std::slice::from_ref(&ended)),
+            );
+            let before = trace(&*sink, pickaxe.stack_id);
+            let hopper = hopper_under(game, Vec::new());
+            game.world.game_time += 1;
+            game.tick_hopper(hopper);
+            let taken = game.world.block_entities[&hopper].slots()[0].clone();
+            assert_eq!(
+                taken.map(|s| (s.item.to_string(), s.count)),
+                Some(("minecraft:torch".into(), 1))
+            );
+            let cart = game.carts.iter().find(|c| c.id == id).unwrap();
+            assert!(
+                cart.items[1]
+                    .as_ref()
+                    .is_some_and(|s| s.stack_id.same_id(pickaxe.stack_id))
+            );
+            let mut alerts = Vec::new();
+            sink.alerts(&mut alerts);
+            assert!(alerts.is_empty(), "{alerts:#?}");
+            assert_eq!(trace(&*sink, pickaxe.stack_id), before);
+        });
+    }
+
+    /// With every stack tracked, one diamond a hopper takes out of a chest minecart and merges
+    /// into its own diamonds ends the cart stack's ID as merged: it is no longer in the cart.
+    #[test]
+    #[ignore = "daily"]
+    fn provenance_a_hopper_merge_from_a_vehicle_ends_the_merged_id() {
+        with_guests(|game| {
+            use horizon_core::provenance::{Cause, Held, Location, Origin, Transaction};
+            let (_dir, sink) = vehicle_game_tracking(game, "alert", "all");
+            let ids = sink.reserve(2);
+            let mut single = ItemStack::new("minecraft:diamond", 1);
+            single.stack_id = StackId::from_raw(ids.start);
+            let mut kept = ItemStack::new("minecraft:diamond", 3);
+            kept.stack_id = StackId::from_raw(ids.start + 1);
+            let id = cart_with(game, &[(0, single.clone())]);
+            // The ledger has the single diamond in the cart's slot, as the entity census files it.
+            let uuid = game.provenance_entity_uuid(id);
+            let in_cart = Held {
+                at: Location::Entity { uuid, slot: 0 },
+                id: single.stack_id,
+                item: single.item.clone(),
+                count: 1,
+                max: 64,
+                origin: Origin::Kept,
+            };
+            let _ = sink.transaction(
+                &Transaction::new(1, Actor::Server, Cause::Tick)
+                    .after(std::slice::from_ref(&in_cart)),
+            );
+            assert!(
+                trace(&*sink, single.stack_id)
+                    .iter()
+                    .any(|l| l.contains(" home=Entity("))
+            );
+            let hopper = hopper_under(game, vec![Some(kept.clone())]);
+            game.world.game_time += 1;
+            game.tick_hopper(hopper);
+            let merged = game.world.block_entities[&hopper].slots()[0]
+                .clone()
+                .unwrap();
+            assert_eq!(merged.count, 4);
+            assert!(merged.stack_id.same_id(kept.stack_id));
+            let mut alerts = Vec::new();
+            sink.alerts(&mut alerts);
+            assert!(alerts.is_empty(), "{alerts:#?}");
+            let gone = trace(&*sink, single.stack_id);
+            assert!(
+                gone.iter().any(|l| l.ends_with("has no live entry.")),
+                "{gone:#?}"
+            );
+            let into = trace(&*sink, kept.stack_id);
+            assert!(into.iter().any(|l| l.contains(" count=4 ")), "{into:#?}");
+        });
     }
 }
 
