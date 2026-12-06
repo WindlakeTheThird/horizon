@@ -209,6 +209,33 @@ fn resurrected_terminal_and_compacted_ids_alert() {
 }
 
 #[test]
+fn live_at_names_only_the_home_of_a_live_id() {
+    let scratch = Scratch::new();
+    let ledger = scratch.ledger();
+    let id = ledger.reserve(1).start;
+    let stack = StackId::from_raw(id);
+    let item = [totem(id, slot(1, 0))];
+    assert!(!ledger.live_at(stack, slot(1, 0)));
+    view(&*ledger, 1, Pass::Load, 1, &item);
+    assert!(ledger.live_at(stack, slot(1, 0)));
+    assert!(!ledger.live_at(stack, slot(1, 1)));
+    assert!(!ledger.live_at(stack, slot(2, 0)));
+    ledger.flush(Flush::Shutdown);
+    drop(ledger);
+
+    let ledger = scratch.ledger();
+    assert!(ledger.live_at(stack, slot(1, 0)));
+    assert_eq!(
+        ledger.transaction(&transaction(2, &item, &[])),
+        Verdict::Allow
+    );
+    assert!(!ledger.live_at(stack, slot(1, 0)));
+    ledger.flush(Flush::Shutdown);
+    drop(ledger);
+    assert!(!scratch.ledger().live_at(stack, slot(1, 0)));
+}
+
+#[test]
 fn destruction_can_be_the_first_observation_of_a_reserved_stack() {
     let scratch = Scratch::new();
     let ledger = scratch.ledger();

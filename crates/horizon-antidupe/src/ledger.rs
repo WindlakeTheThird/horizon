@@ -2016,6 +2016,14 @@ impl Sink for Ledger {
         }
     }
 
+    fn live_at(&self, id: StackId, at: Location) -> bool {
+        let inner = self.inner.lock().unwrap();
+        !inner.stopped
+            && LocationKey::from_location(at).is_some_and(|home| {
+                (inner.state.active.get(&id.raw())).is_some_and(|entry| entry.home == home)
+            })
+    }
+
     fn standing(&self, out: &mut Vec<(StackId, bool)>) {
         let mut inner = self.inner.lock().unwrap();
         if !inner.quarantine || !inner.standing_dirty {

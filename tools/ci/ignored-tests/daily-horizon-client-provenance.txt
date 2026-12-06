@@ -27,6 +27,8 @@ horizon-client game::lan_actions::hub_click::quarantine_tests::provenance_a_dupl
 horizon-client game::lan_actions::hub_click::quarantine_tests::provenance_a_hopper_take_from_a_vehicle_moves_a_deposited_stack lib daily resources
 horizon-client game::lan_actions::hub_click::quarantine_tests::provenance_a_hopper_take_from_a_vehicle_records_only_the_stack_it_moves lib daily resources
 horizon-client game::lan_actions::hub_click::quarantine_tests::provenance_a_hopper_merge_from_a_vehicle_ends_the_merged_id lib daily resources
+horizon-client game::lan_actions::hub_click::quarantine_tests::provenance_a_hopper_take_of_a_pickaxe_an_rc11_click_ended_raises_nothing lib daily resources
+horizon-client game::lan_actions::hub_click::quarantine_tests::provenance_a_hopper_partial_take_of_diamonds_an_rc11_click_ended_raises_nothing lib daily resources
 horizon-client game::lan_actions::provenance_fuzz::provenance_fuzz_real_play_keeps_custody_and_raises_no_false_alert lib daily resources
 horizon-client game::lan_actions::provenance_fuzz::provenance_fuzz_repeats_a_seed lib daily resources
 horizon-client game::lan_actions::provenance_fuzz::provenance_fuzz_shrinks_a_failure_to_a_few_steps_that_replay_it lib daily resources

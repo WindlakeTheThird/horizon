@@ -159,6 +159,11 @@ impl ProvenanceHost {
         view
     }
 
+    /// Whether the ledger has `id` live with `at` as its home.
+    pub fn live_at(&self, id: StackId, at: Location) -> bool {
+        self.sink.live_at(id, at)
+    }
+
     pub fn transaction(&self, transaction: &Transaction<'_>) {
         let _ = self.sink.transaction(transaction);
     }

@@ -403,6 +403,12 @@ pub trait Sink: Send + Sync {
         self.query(ticket, query)
     }
 
+    /// Whether the ledger has `id` live with `at` as its home. A sink that keeps no homes says
+    /// no.
+    fn live_at(&self, _id: StackId, _at: Location) -> bool {
+        false
+    }
+
     fn reports(&self, _out: &mut Vec<(u64, Report)>) {}
     /// Drain changes to the held-ID set. The first call supplies saved holds.
     fn standing(&self, _out: &mut Vec<(StackId, bool)>) {}

@@ -1165,14 +1165,8 @@ mod quarantine_tests {
         assert!(loot.has_table("minecraft:chests/abandoned_mineshaft"));
         game.server_loot.set(Some(std::sync::Arc::new(loot)));
         let dir = tempfile::tempdir().unwrap();
-        let Loaded::Active(sink) = horizon_antidupe::load_from_server_toml(
-            &format!("[antidupe]\nenabled=true\nmode='{mode}'\ntrack='{track}'\nlog=''"),
-            dir.path(),
-        ) else {
-            panic!("expected a {mode} ledger")
-        };
+        let sink = install_ledger(game, dir.path(), mode, track);
         let hub = &mut game.lan.as_mut().unwrap().hub;
-        hub.set_provenance(Some(sink.clone()));
         hub.update_guest(12, |guest| {
             guest.loaded = true;
             guest.loading = false;
@@ -1180,6 +1174,24 @@ mod quarantine_tests {
         })
         .unwrap();
         (dir, sink)
+    }
+
+    /// Opens the ledger in `dir` and gives it to the host.
+    fn install_ledger(
+        game: &mut Game<'_>,
+        dir: &std::path::Path,
+        mode: &str,
+        track: &str,
+    ) -> std::sync::Arc<dyn horizon_core::provenance::Sink> {
+        let Loaded::Active(sink) = horizon_antidupe::load_from_server_toml(
+            &format!("[antidupe]\nenabled=true\nmode='{mode}'\ntrack='{track}'\nlog=''"),
+            dir,
+        ) else {
+            panic!("expected a {mode} ledger")
+        };
+        let hub = &mut game.lan.as_mut().unwrap().hub;
+        hub.set_provenance(Some(sink.clone()));
+        sink
     }
 
     fn vehicle_key(id: u32) -> (i32, i32, i32) {
@@ -1680,6 +1692,17 @@ mod quarantine_tests {
                     .any(|l| l.contains(" home=Entity("))
             );
             let hopper = hopper_under(game, vec![Some(kept.clone())]);
+            // The ledger has the hopper's diamonds in their slot, from the chunk's census.
+            let census = game.collect_chunk_provenance([(0, 0)]).unwrap();
+            game.publish_provenance_census(horizon_core::provenance::Pass::Load, &census);
+            let dim = horizon_client::lan::provenance::dimension_id(game.dim.id());
+            let in_hopper = Location::Block {
+                dim,
+                pos: [hopper.0, hopper.1, hopper.2],
+                slot: 0,
+            };
+            assert!(sink.live_at(kept.stack_id, in_hopper));
+            assert!(sink.live_at(single.stack_id, in_cart.at));
             game.world.game_time += 1;
             game.tick_hopper(hopper);
             let merged = game.world.block_entities[&hopper].slots()[0]
@@ -1697,6 +1720,112 @@ mod quarantine_tests {
             );
             let into = trace(&*sink, kept.stack_id);
             assert!(into.iter().any(|l| l.contains(" count=4 ")), "{into:#?}");
+            assert!(sink.live_at(kept.stack_id, in_hopper));
+        });
+    }
+
+    /// An rc11 ledger after a save and a clean reopen, with a stack in a chest minecart whose ID
+    /// it ended: rc11's click that put the stack in the cart left the cart's slot out of its
+    /// after. A hopper's take of that stack, whole or one of it, moves it and raises nothing.
+    fn a_hopper_take_of_a_stack_an_rc11_click_ended(game: &mut Game<'_>, stack: ItemStack) {
+        use horizon_core::provenance::{
+            Cause, Census, Flush, Held, Origin, Pass, Place, Transaction,
+        };
+        let (dir, sink) = vehicle_game(game, "alert");
+        let mut stack = stack;
+        stack.stack_id = StackId::from_raw(sink.reserve(1).start);
+        let player = 12;
+        let carried = Held {
+            at: Location::PlayerSlot { player, slot: 0 },
+            id: stack.stack_id,
+            item: stack.item.clone(),
+            count: stack.count,
+            max: stack.max_stack_size(game.items()),
+            origin: Origin::Kept,
+        };
+        sink.census(&Census {
+            tick: 1,
+            pass: Pass::Load,
+            place: Place::Player(player),
+            held: std::slice::from_ref(&carried),
+        });
+        assert!(sink.live_at(stack.stack_id, carried.at));
+        // rc11's click: the stack leaves the player, and the cart's slot it went to is not in it.
+        let _ = sink.transaction(
+            &Transaction::new(
+                2,
+                Actor::Player {
+                    uuid: player,
+                    creative: false,
+                    op: 0,
+                },
+                Cause::Click { menu: 1, mode: 0 },
+            )
+            .closed(true)
+            .before(std::slice::from_ref(&carried)),
+        );
+        let id = cart_with(game, &[(0, stack.clone())]);
+        let mut alerts = Vec::new();
+        sink.alerts(&mut alerts);
+        assert!(alerts.is_empty(), "{alerts:#?}");
+
+        // Saved and reopened clean.
+        sink.flush(Flush::Shutdown);
+        game.lan.as_mut().unwrap().hub.set_provenance(None);
+        assert_eq!(std::sync::Arc::strong_count(&sink), 1);
+        drop(sink);
+        let sink = install_ledger(game, dir.path(), "alert", "valuables");
+        let status = antidupe_status(&*sink);
+        assert!(
+            !status.iter().any(|l| l.starts_with("unconfirmed at crash")),
+            "{status:#?}"
+        );
+        let ended = trace(&*sink, stack.stack_id);
+        assert!(!ended.iter().any(|l| l.contains(" home=")), "{ended:#?}");
+        let uuid = game.provenance_entity_uuid(id);
+        assert!(!sink.live_at(stack.stack_id, Location::Entity { uuid, slot: 0 }));
+
+        let hopper = hopper_under(game, Vec::new());
+        game.world.game_time += 1;
+        game.tick_hopper(hopper);
+        let taken = game.world.block_entities[&hopper].slots()[0].clone();
+        assert_eq!(
+            taken.as_ref().map(|s| (s.item.to_string(), s.count)),
+            Some((stack.item.to_string(), 1))
+        );
+        let cart = game.carts.iter().find(|c| c.id == id).unwrap();
+        if stack.count == 1 {
+            assert!(taken.is_some_and(|s| s.stack_id.same_id(stack.stack_id)));
+            assert!(cart.items[0].is_none());
+        } else {
+            let left = cart.items[0].as_ref().unwrap();
+            assert_eq!(left.count, stack.count - 1);
+            assert!(left.stack_id.same_id(stack.stack_id));
+        }
+        sink.alerts(&mut alerts);
+        assert!(alerts.is_empty(), "{alerts:#?}");
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn provenance_a_hopper_take_of_a_pickaxe_an_rc11_click_ended_raises_nothing() {
+        with_guests(|game| {
+            a_hopper_take_of_a_stack_an_rc11_click_ended(
+                game,
+                ItemStack::new("minecraft:diamond_pickaxe", 1),
+            )
+        });
+    }
+
+    /// A pickaxe does not split: the partial take is of diamonds, a stack `valuables` tracks.
+    #[test]
+    #[ignore = "daily"]
+    fn provenance_a_hopper_partial_take_of_diamonds_an_rc11_click_ended_raises_nothing() {
+        with_guests(|game| {
+            a_hopper_take_of_a_stack_an_rc11_click_ended(
+                game,
+                ItemStack::new("minecraft:diamond", 3),
+            )
         });
     }
 }

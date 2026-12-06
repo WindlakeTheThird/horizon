@@ -2003,7 +2003,10 @@ impl Game<'_> {
     /// unrecorded, left the ID's home in the vehicle for good, with every later sighting of it,
     /// a copy's too, pending against that home.
     ///
-    /// Only the slots the take changed are in it: an untouched stack is no sighting. It is
+    /// Only the slots the take changed are in it, and of those only the IDs the ledger has live
+    /// in that slot: the take moves what the ledger already placed there and is never the first
+    /// sighting of an ID. An ID it ended, as an rc11 ledger ended some a player put in a vehicle,
+    /// or one it has elsewhere, goes unrecorded, as before takes were recorded at all. It is
     /// closed, so a stack that merged into the hopper's is recorded as merged into it.
     fn record_provenance_take_from_vehicle(
         &mut self,
@@ -2012,8 +2015,9 @@ impl Game<'_> {
         hopper: &View,
     ) {
         use horizon_core::provenance::{Actor, Cause, Held, Transaction};
-        let tracked =
-            |slot: &Option<Held>| slot.as_ref().filter(|held| held.id.is_tracked()).cloned();
+        fn tracked(slot: &Option<Held>) -> Option<&Held> {
+            slot.as_ref().filter(|held| held.id.is_tracked())
+        }
         if before.iter().all(|slot| tracked(slot).is_none()) {
             return;
         }
@@ -2021,34 +2025,40 @@ impl Game<'_> {
         if now.len() != before.len() {
             return;
         }
-        let (mut was, mut is) = (Vec::new(), Vec::new());
-        for (old, new) in before.iter().zip(&now) {
-            let same = match (old, new) {
-                (None, None) => true,
-                (Some(old), Some(new)) => {
-                    old.id.raw() == new.id.raw() && old.item == new.item && old.count == new.count
-                }
-                _ => false,
-            };
-            if !same {
-                was.extend(tracked(old));
-                is.extend(tracked(new));
-            }
-        }
-        if was.is_empty() && is.is_empty() {
-            return;
-        }
         let Some(host) = self.lan.as_ref() else {
             return;
         };
-        if let Some(ledger) = host.hub.provenance_host() {
-            ledger.transaction(
-                &Transaction::new(host.hub.ticks, Actor::Server, Cause::Tick)
-                    .closed(true)
-                    .before(&was)
-                    .after(&is),
-            );
+        let Some(ledger) = host.hub.provenance_host() else {
+            return;
+        };
+        let changed: Vec<_> = (before.iter().zip(&now))
+            .filter(|(old, new)| match (old, new) {
+                (None, None) => false,
+                (Some(old), Some(new)) => {
+                    old.id.raw() != new.id.raw() || old.item != new.item || old.count != new.count
+                }
+                _ => true,
+            })
+            .collect();
+        let was: Vec<Held> = (changed.iter())
+            .filter_map(|(old, _)| tracked(old))
+            .filter(|old| ledger.live_at(old.id, old.at))
+            .cloned()
+            .collect();
+        if was.is_empty() {
+            return;
         }
+        let is: Vec<Held> = (changed.iter())
+            .filter_map(|(_, new)| tracked(new))
+            .filter(|new| was.iter().any(|old| old.id.same_id(new.id)))
+            .cloned()
+            .collect();
+        ledger.transaction(
+            &Transaction::new(host.hub.ticks, Actor::Server, Cause::Tick)
+                .closed(true)
+                .before(&was)
+                .after(&is),
+        );
     }
     /// The item half of `HopperBlockEntity.suckInItems` (`getItemsAtAndAbove`):
     /// adds the item entities that meet the box, until one is taken whole.
