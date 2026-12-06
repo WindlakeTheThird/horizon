@@ -22,6 +22,8 @@ horizon-client game::lan_actions::hub_click::quarantine_tests::provenance_quaran
 horizon-client game::lan_actions::hub_click::quarantine_tests::provenance_quarantine_refuses_clicks_that_split_or_merge_a_held_stack lib daily resources
 horizon-client game::lan_actions::hub_click::quarantine_tests::provenance_quarantine_keeps_a_held_cursor_on_a_shift_click_outside lib daily resources
 horizon-client game::lan_actions::hub_click::quarantine_tests::provenance_vehicle_container_clicks_gain_nothing lib daily resources
+horizon-client game::lan_actions::hub_click::quarantine_tests::provenance_vehicle_container_clicks_hold_nothing_in_quarantine lib daily resources
+horizon-client game::lan_actions::hub_click::quarantine_tests::provenance_a_duplicating_vehicle_click_raises_count_inflation lib daily resources
 horizon-client game::lan_actions::provenance_fuzz::provenance_fuzz_real_play_keeps_custody_and_raises_no_false_alert lib daily resources
 horizon-client game::lan_actions::provenance_fuzz::provenance_fuzz_repeats_a_seed lib daily resources
 horizon-client game::lan_actions::provenance_fuzz::provenance_fuzz_shrinks_a_failure_to_a_few_steps_that_replay_it lib daily resources
