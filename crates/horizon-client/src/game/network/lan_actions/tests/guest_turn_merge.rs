@@ -97,6 +97,7 @@ fn game_of<'a>(
     for &(conn, name, x) in guests {
         let (tx, rx) = mpsc::channel();
         received.push((conn, rx));
+        game.next_entity += 1;
         let mut guest = Guest::new(
             Joined {
                 conn,
@@ -110,7 +111,7 @@ fn game_of<'a>(
                 address: "127.0.0.1:25565".parse().unwrap(),
                 expected: false,
             },
-            conn as i32,
+            game.next_entity as i32,
             [x, 100.0, 8.5],
             0,
         );
