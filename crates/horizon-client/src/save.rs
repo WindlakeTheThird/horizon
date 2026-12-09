@@ -6218,7 +6218,7 @@ fn write_dats_durable_with(
         for k in 1..workers {
             let started = !refuse(k)
                 && (std::thread::Builder::new().name("horizon-player-save".into()))
-                    .spawn_scoped(scope, &work)
+                    .spawn_scoped(scope, work)
                     .is_ok();
             if !started {
                 break;
