@@ -763,12 +763,11 @@ impl Hub {
                         boundary.filter(|_| g.moves_origin.teleport == g.teleport_counter);
                     let at_start = boundary.is_some_and(|id| g.moves_origin.boundary == Some(id))
                         && g.moves.first().is_some_and(|m| m.from == back);
+                    // Replay agrees at the end of a client tick. Several reports can belong to
+                    // that tick, so take its last committed report, including any ground update.
                     let keep = boundary
-                        .and_then(|id| {
-                            g.moves
-                                .iter()
-                                .position(|m| m.boundary == Some(id) && m.to == back)
-                        })
+                        .and_then(|id| g.moves.iter().rposition(|m| m.boundary == Some(id)))
+                        .filter(|&i| g.moves[i].to == back)
                         .map_or(0, |i| i + 1);
                     g.moves.truncate(keep);
                     if let Some(last) = g.moves.last() {

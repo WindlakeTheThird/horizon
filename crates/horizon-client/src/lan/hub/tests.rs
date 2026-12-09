@@ -3690,7 +3690,7 @@ fn blatant_setback_discards_unconsumed_movement() {
             boundary: None,
         });
         g.moves_from_ground = true;
-        g.moves_origin.boundary = Some(crate::lan::prediction::MoveBoundary::Position(1));
+        g.moves_origin.boundary = Some(crate::lan::prediction::MoveBoundary::Report(1));
         g.known_movement = [1.25, 0.0, 0.0];
         g.movement_this_tick = true;
         g.client_is_floating = true;
@@ -3705,7 +3705,7 @@ fn blatant_setback_discards_unconsumed_movement() {
         conn,
         &rejected,
         reported,
-        Some(crate::lan::prediction::MoveBoundary::Position(1)),
+        Some(crate::lan::prediction::MoveBoundary::Report(1)),
         "minecraft:overworld",
         "none",
     );
@@ -3785,7 +3785,7 @@ fn blatant_setback_keeps_the_accepted_prefix() {
         conn,
         &rejected,
         reported,
-        Some(crate::lan::prediction::MoveBoundary::Position(1)),
+        Some(crate::lan::prediction::MoveBoundary::Report(1)),
         "minecraft:overworld",
         "none",
     );
@@ -3847,7 +3847,7 @@ fn blatant_setback_retains_the_second_visit_to_the_anchor() {
         conn,
         &over,
         tail,
-        Some(crate::lan::prediction::MoveBoundary::Position(3)),
+        Some(crate::lan::prediction::MoveBoundary::Report(3)),
         "minecraft:overworld",
         "none",
     );
@@ -3893,7 +3893,7 @@ fn blatant_setback_restores_support_at_the_start_of_the_queue() {
         conn,
         &over,
         tail,
-        Some(crate::lan::prediction::MoveBoundary::Position(1)),
+        Some(crate::lan::prediction::MoveBoundary::Report(1)),
         "minecraft:overworld",
         "none",
     );
@@ -3909,7 +3909,7 @@ fn blatant_setback_restores_support_at_the_start_of_the_queue() {
 fn blatant_setback_does_not_match_an_older_or_missing_boundary_by_position() {
     use crate::lan::prediction::{MoveBoundary, Over};
 
-    for boundary in [None, Some(MoveBoundary::Position(1))] {
+    for boundary in [None, Some(MoveBoundary::Report(1))] {
         let mut hub = setback_hub();
         let mut world = floor_at(0);
         let conn = hub.guests[0].conn;
@@ -3992,6 +3992,109 @@ fn blatant_setback_does_not_reuse_the_queue_across_a_confirmed_resync() {
     assert!(guest.moves.is_empty());
     assert!(!guest.on_ground);
     assert!(!guest.rests_on_ground);
+}
+
+#[test]
+fn blatant_setback_keeps_positionless_landings() {
+    use crate::lan::prediction::Replay;
+    use crate::motion::PlayerMotion;
+    use horizon_core::geometry::Vec3;
+    use horizon_protocol::packets::Empty;
+
+    let Some(fixture) = crate::test_fixtures::vanilla() else {
+        return;
+    };
+    let mut outcomes = Vec::new();
+    for (rotation, coalesced) in [(true, false), (false, false), (true, true), (false, true)] {
+        let mut hub = setback_hub();
+        let mut world = floor_at(0);
+        let conn = hub.guests[0].conn;
+        let [x, y, z] = hub.guests[0].position;
+        let start = [x, y, z];
+        let anchor = [x + 0.125, y, z];
+        let tail = [x + 0.375, y, z];
+        hub.guests.update(0, |g| {
+            g.record.get_or_insert_default().teleported(start, false);
+        });
+        let tick_end = |hub: &mut Hub, world: &mut World| {
+            tick_packet(hub, world, S::ClientTickEnd(Empty));
+        };
+
+        tick_packet(
+            &mut hub,
+            &mut world,
+            S::PlayerInput(play::PlayerInput { flags: 1 }),
+        );
+        tick_guest_move(&mut hub, &mut world, anchor, 0);
+        if !coalesced {
+            tick_end(&mut hub, &mut world);
+        }
+        let landing = if rotation {
+            S::MovePlayerRot(play::MovePlayerRot {
+                yaw: 10.0,
+                pitch: 0.0,
+                flags: 1,
+            })
+        } else {
+            S::MovePlayerStatus(play::MovePlayerStatus { flags: 1 })
+        };
+        if rotation {
+            hub.ticks = 5;
+            hub.moves_listened = true;
+        }
+        tick_packet(&mut hub, &mut world, landing);
+        if rotation {
+            assert!(hub.pending_move_report(conn).is_some());
+            hub.resolve_move(conn, true);
+            hub.moves_listened = false;
+        }
+        tick_end(&mut hub, &mut world);
+        tick_end(&mut hub, &mut world); // A quiet tick must keep the agreed landing boundary.
+        tick_guest_move(&mut hub, &mut world, tail, 0);
+        tick_end(&mut hub, &mut world);
+        assert_eq!(hub.guests[0].moves.len(), 3);
+
+        let body = PlayerMotion::new(&fixture.motion, Vec3::new(x, y, z)).unwrap();
+        let (over, agreed, boundary) = hub.guests.update(0, |g| {
+            let record = g.record.as_deref_mut().unwrap();
+            let restart = record.take_restart().unwrap();
+            let mut replay = Replay::new(&body, &restart);
+            replay.restart(&restart);
+            // A simplified model that agrees at the landing but misses the next ordinary step.
+            let over = replay
+                .catch_up_with(record, &body, f64::INFINITY, 0.25, |body, _, _| {
+                    body.ground.on_ground = true;
+                    body.position.x = anchor[0];
+                    Ok(())
+                })
+                .unwrap();
+            (over, replay.agreed(), replay.blatant_boundary())
+        });
+        assert_eq!(over.gross, 1);
+        assert_eq!(over.gross_from, Some(anchor));
+        hub.anticheat_prediction(conn, &over, agreed, boundary, "minecraft:overworld", "none");
+
+        let guest = &hub.guests[0];
+        assert_eq!(guest.position, anchor);
+        let last = guest.moves.last().map(|m| (m.delta(), m.on_ground));
+        outcomes.push((
+            rotation,
+            coalesced,
+            guest.moves.len(),
+            guest.on_ground,
+            last,
+        ));
+    }
+    let landing = Some(([0.0; 3], true));
+    assert_eq!(
+        outcomes,
+        [
+            (true, false, 2, true, landing),
+            (false, false, 2, true, landing),
+            (true, true, 2, true, landing),
+            (false, true, 2, true, landing),
+        ]
+    );
 }
 
 #[test]

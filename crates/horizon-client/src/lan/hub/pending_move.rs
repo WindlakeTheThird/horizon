@@ -253,13 +253,11 @@ impl Hub {
                 .as_deref()
                 .filter(|_| recording)
                 .and_then(|r| match hearing {
-                    Hearing::Heard if m.has_position => r.position_boundary(to),
+                    Hearing::Heard => r.report_boundary(to, m.has_position),
                     Hearing::Confirmation => Some(MoveBoundary::Teleport(r.ended())),
-                    _ => None,
+                    Hearing::Crossing => None,
                 });
-            if m.has_position || hearing != Hearing::Heard {
-                g.movement_boundary = boundary.map(|boundary| (boundary, to));
-            }
+            g.movement_boundary = boundary.map(|boundary| (boundary, to));
             g.client_is_floating = floating;
             // Entity.move's verticalCollisionBelow, which the check above reads of the last move.
             g.rests_on_ground = stands;

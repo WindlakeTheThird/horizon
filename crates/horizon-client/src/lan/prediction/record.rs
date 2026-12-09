@@ -306,9 +306,16 @@ impl Record {
         self.ended
     }
 
-    /// The current position report's tick, only if the hub committed its exact endpoint.
-    pub(in crate::lan) fn position_boundary(&self, to: [f64; 3]) -> Option<super::MoveBoundary> {
-        (self.current.position == Some(to)).then_some(super::MoveBoundary::Position(self.ended + 1))
+    /// The recorded tick of an accepted report. A positionless report leaves any earlier
+    /// position in this tick intact, so the accepted endpoint must still agree with it.
+    pub(in crate::lan) fn report_boundary(
+        &self,
+        to: [f64; 3],
+        has_position: bool,
+    ) -> Option<super::MoveBoundary> {
+        let matches = self.current.position.map_or(!has_position, |at| at == to);
+        (self.current.flags.is_some() && matches)
+            .then_some(super::MoveBoundary::Report(self.ended + 1))
     }
 
     /// ServerboundUseItemPacket `sequence`: a use of an item the server starts for it starts in the

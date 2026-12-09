@@ -319,7 +319,8 @@ pub struct Replay {
 /// two reports without ending a tick, so confirmation has its own kind of boundary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MoveBoundary {
-    Position(u64),
+    /// The end of the last movement report in this client tick, including positionless reports.
+    Report(u64),
     Teleport(u64),
 }
 
@@ -1059,10 +1060,12 @@ impl Replay {
             Some(p) => {
                 body.position = p;
                 self.said = p;
-                self.boundaries.said = Some(MoveBoundary::Position(self.played));
             }
             None if offset > 0.0 => body.position = self.said,
             None => {}
+        }
+        if tick.flags.is_some() {
+            self.boundaries.said = Some(MoveBoundary::Report(self.played));
         }
         let ground = tick
             .flags
@@ -1551,7 +1554,7 @@ mod tests {
             .unwrap();
         assert_eq!(over.gross, 1);
         assert_eq!(over.gross_from, Some(trusted));
-        assert_eq!(replay.blatant_boundary(), Some(MoveBoundary::Position(1)));
+        assert_eq!(replay.blatant_boundary(), Some(MoveBoundary::Report(1)));
         assert_eq!(replay.agreed(), reported);
     }
 
