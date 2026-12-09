@@ -29,6 +29,7 @@ fn run(distance: f64, expected: usize) {
                 to: landing.position,
                 on_ground: true,
                 rests_on_ground: true,
+                boundary: None,
             });
             let mut motion = PlayerMotion::new(game.motion, Vec3::new(1.5, 64.0, 1.5)).unwrap();
             // The replayed downward move accumulates the fall distance.

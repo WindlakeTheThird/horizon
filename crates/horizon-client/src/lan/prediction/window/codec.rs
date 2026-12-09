@@ -1096,6 +1096,7 @@ pub fn put_replay(w: &mut W, replay: &Replay) {
         held,
         seen_use,
         ticks,
+        ..
     } = replay;
     put_body(w, body);
     w.vec3(*said);
@@ -1199,5 +1200,6 @@ pub fn get_replay(r: &mut R, mut template: PlayerMotion) -> Result<Replay> {
         held,
         seen_use,
         ticks,
+        boundaries: Default::default(),
     })
 }

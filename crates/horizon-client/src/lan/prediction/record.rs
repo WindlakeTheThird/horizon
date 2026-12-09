@@ -306,6 +306,11 @@ impl Record {
         self.ended
     }
 
+    /// The current position report's tick, only if the hub committed its exact endpoint.
+    pub(in crate::lan) fn position_boundary(&self, to: [f64; 3]) -> Option<super::MoveBoundary> {
+        (self.current.position == Some(to)).then_some(super::MoveBoundary::Position(self.ended + 1))
+    }
+
     /// ServerboundUseItemPacket `sequence`: a use of an item the server starts for it starts in the
     /// tick being heard, before its move. What it slows, the game says ([`Self::judged`]).
     pub fn used(&mut self, sequence: i32) {

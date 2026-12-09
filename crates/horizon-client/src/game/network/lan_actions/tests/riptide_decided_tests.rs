@@ -98,6 +98,7 @@ fn launch(case: Case) -> Outcome {
                             to: case.at_use,
                             on_ground: case.on_ground,
                             rests_on_ground: false,
+                            boundary: None,
                         });
                     }
                 })

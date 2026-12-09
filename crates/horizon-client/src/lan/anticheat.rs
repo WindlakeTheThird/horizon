@@ -597,6 +597,7 @@ impl Hub {
         conn: u32,
         over: &super::prediction::Over,
         agreed: [f64; 3],
+        blatant_boundary: Option<super::prediction::MoveBoundary>,
         dimension: &str,
         using: &str,
     ) -> Vec<HostEvent> {
@@ -632,7 +633,7 @@ impl Hub {
                     over.gross as f32,
                     &gdetail,
                     &mut events,
-                    Some(over.gross_from.unwrap_or(agreed)),
+                    Some((over.gross_from.unwrap_or(agreed), blatant_boundary)),
                 );
             }
             if over.ticks > 0 && runs_prediction {
@@ -652,7 +653,7 @@ impl Hub {
                     weight,
                     &detail,
                     &mut events,
-                    Some(agreed),
+                    Some((agreed, None)),
                 );
             }
         }
@@ -667,7 +668,7 @@ impl Hub {
         weight: f32,
         detail: &str,
         events: &mut Vec<HostEvent>,
-        back: Option<[f64; 3]>,
+        back: Option<([f64; 3], Option<super::prediction::MoveBoundary>)>,
     ) -> bool {
         let ticks = self.ticks;
         let Some(ac) = self.anticheat.as_deref_mut() else {
@@ -751,22 +752,24 @@ impl Hub {
             && self.guests[i].awaiting_teleport.is_none()
         {
             if check == Check::Blatant
-                && let Some(back) = back
+                && let Some((back, boundary)) = back
             {
-                // The body still needs the accepted path through the setback point.
-                // Choose the first matching boundary so a return to the same position
-                // does not retain a later path through the rejected position.
+                // Only a boundary proved in the current movement scope can keep queued moves.
                 self.guests.update(i, |g| {
-                    let at_start = g.moves.first().is_some_and(|m| m.from == back);
-                    let stationary = g.moves.is_empty() && g.position == back;
-                    let keep = if at_start {
-                        0
-                    } else {
-                        g.moves
-                            .iter()
-                            .position(|m| m.to == back)
-                            .map_or(0, |i| i + 1)
-                    };
+                    let stationary = g.moves.is_empty()
+                        && g.position == back
+                        && boundary.is_some_and(|id| g.movement_boundary == Some((id, back)));
+                    let boundary =
+                        boundary.filter(|_| g.moves_origin.teleport == g.teleport_counter);
+                    let at_start = boundary.is_some_and(|id| g.moves_origin.boundary == Some(id))
+                        && g.moves.first().is_some_and(|m| m.from == back);
+                    let keep = boundary
+                        .and_then(|id| {
+                            g.moves
+                                .iter()
+                                .position(|m| m.boundary == Some(id) && m.to == back)
+                        })
+                        .map_or(0, |i| i + 1);
                     g.moves.truncate(keep);
                     if let Some(last) = g.moves.last() {
                         g.on_ground = last.on_ground;
@@ -774,14 +777,15 @@ impl Hub {
                         g.known_movement = last.delta();
                     } else {
                         g.on_ground = at_start && g.moves_from_ground || stationary && g.on_ground;
-                        g.rests_on_ground = stationary && g.rests_on_ground;
+                        g.rests_on_ground = at_start && g.moves_origin.rests_on_ground
+                            || stationary && g.rests_on_ground;
                         g.known_movement = [0.0; 3];
                     }
                     g.movement_this_tick = false;
                     g.client_is_floating = false;
                 });
             }
-            self.resend_teleport(i, back);
+            self.resend_teleport(i, back.map(|(at, _)| at));
         }
         v.setback || v.kick
     }

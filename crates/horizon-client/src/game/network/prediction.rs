@@ -257,10 +257,11 @@ impl Game<'_> {
             return;
         }
         let g = host.hub.guest(conn).expect("found above");
-        let agreed = g.replay.as_deref().expect("played above").agreed();
+        let replay = g.replay.as_deref().expect("played above");
+        let (agreed, boundary) = (replay.agreed(), replay.blatant_boundary());
         let events = host
             .hub
-            .anticheat_prediction(conn, &over, agreed, dim, &using);
+            .anticheat_prediction(conn, &over, agreed, boundary, dim, &using);
         for event in events {
             self.lan_log_event(event);
         }

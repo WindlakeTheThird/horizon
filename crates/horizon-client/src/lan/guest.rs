@@ -1,7 +1,10 @@
 //! A remote player: connection, position, chunk and entity views, and the
 //! player state (inventory, health, game mode) that the host's gameplay code
 //! operates on when it acts for them.
-use super::prediction::record::{Change, Record, Worn};
+use super::prediction::{
+    MoveBoundary,
+    record::{Change, Record, Worn},
+};
 use super::{Joined, PlayerSender, entity::Tracker};
 use crate::{
     items::ItemStack,
@@ -170,6 +173,7 @@ pub struct GuestMove {
     pub to: [f64; 3],
     pub on_ground: bool,
     pub rests_on_ground: bool,
+    pub boundary: Option<MoveBoundary>,
 }
 
 impl GuestMove {
@@ -178,8 +182,15 @@ impl GuestMove {
     }
 }
 
+#[derive(Default)]
+pub(super) struct MoveOrigin {
+    pub(super) boundary: Option<MoveBoundary>,
+    pub(super) teleport: i32,
+    pub(super) rests_on_ground: bool,
+}
+
 pub struct Guest {
-    /// Identity generation and journal binding travel with the actual player record.
+    /// Identity generation and journal binding
     pub residency: crate::join_seq::residency::member::Member,
     pub kind: GuestKind,
     pub conn: u32,
@@ -537,6 +548,8 @@ pub struct Guest {
     pub moves: Vec<GuestMove>,
     /// Whether the guest was on the ground before the first of `moves`.
     pub moves_from_ground: bool,
+    pub(super) moves_origin: MoveOrigin,
+    pub(super) movement_boundary: Option<(MoveBoundary, [f64; 3])>,
     /// `ServerPlayer.lastKnownClientMovement`: the last move accepted from
     /// their client, zero after a client tick without one.
     pub known_movement: [f64; 3],
@@ -953,6 +966,8 @@ impl Guest {
             ticks: 0,
             moves: Vec::new(),
             moves_from_ground: false,
+            moves_origin: MoveOrigin::default(),
+            movement_boundary: None,
             known_movement: [0.0; 3],
             dead: false,
             death_canceled: false,
@@ -1161,6 +1176,7 @@ impl Guest {
     }
     /// A new player at `at` (`ChunkMap.addEntity`; the tickets start there).
     pub fn place(&mut self, at: [f64; 3]) {
+        self.movement_boundary = None;
         (
             self.position,
             self.previous_position,

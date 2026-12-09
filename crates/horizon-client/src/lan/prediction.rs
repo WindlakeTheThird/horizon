@@ -307,14 +307,32 @@ pub struct Replay {
     slid: f64,
     /// Client position immediately before the current `Check::Blatant` streak started.
     gross_from: Option<Vec3>,
+    /// Live bookkeeping only. The recorder needs the positions and verdicts, not queue IDs.
+    boundaries: ReplayBoundaries,
     /// Ticks since the last gross ground-speed tick (clears `gross_from` at 20).
     gross_quiet: u8,
     /// The last ticks played, oldest first, at most [`KEPT`].
     pub ticks: VecDeque<Played>,
 }
 
+/// The record counts ended client ticks monotonically. A teleport can be confirmed between
+/// two reports without ending a tick, so confirmation has its own kind of boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MoveBoundary {
+    Position(u64),
+    Teleport(u64),
+}
+
+#[derive(Clone, Debug, Default)]
+struct ReplayBoundaries {
+    said: Option<MoveBoundary>,
+    agreed: Option<MoveBoundary>,
+    gross: Option<MoveBoundary>,
+    reported: Option<MoveBoundary>,
+}
+
 impl Replay {
-    /// A replay that starts at a teleport the client accepted, standing still, with the ticks and
+    /// A replay that starts at a teleport
     /// changes the record heard after it. `server` is the server's own copy of the player.
     pub fn new(server: &PlayerMotion, restart: &Restart) -> Self {
         let mut body = Box::new(server.clone());
@@ -346,6 +364,7 @@ impl Replay {
             fell: 0.0,
             slid: 0.0,
             gross_from: None,
+            boundaries: ReplayBoundaries::default(),
             gross_quiet: 0,
             launch: None,
             held: None,
@@ -417,6 +436,12 @@ impl Replay {
         }
         self.fell = body.fall_distance;
         (self.said, self.agreed, self.drift) = (at, at, 0);
+        let boundary = Some(MoveBoundary::Teleport(restart.ended));
+        self.boundaries = ReplayBoundaries {
+            said: boundary,
+            agreed: boundary,
+            ..ReplayBoundaries::default()
+        };
         (self.played, self.applied, self.fresh) = (restart.ended, restart.changed, true);
         self.steady = STEADY;
         self.gross_from = None;
@@ -505,6 +530,7 @@ impl Replay {
         mut run: impl FnMut(&mut PlayerMotion, Keys, bool) -> crate::Result<()>,
     ) -> Option<Over> {
         let mut over = Over::default();
+        self.boundaries.reported = None;
         // A tick of this catch-up already counted: the client has been displaced by its lie, so a
         // tick that agrees from there must not replace the setback point (#5132).
         let mut counted = false;
@@ -519,6 +545,7 @@ impl Replay {
                 changes.next();
             }
             let agreed_before = self.agreed;
+            let boundary_before = self.boundaries.agreed;
             let before_use = record.before_use(self.played);
             let release_ahead = record.released_at().is_some_and(|at| at > self.played);
             let played = self.play(tick, server, before_use, release_ahead, tolerance, &mut run)?;
@@ -565,7 +592,7 @@ impl Replay {
             let mut exempted = false;
             if offset <= AGREED {
                 if !counted && !met {
-                    self.agreed = self.said;
+                    self.agree();
                 }
                 self.drift = 0;
             } else if unheard {
@@ -573,21 +600,21 @@ impl Replay {
                 exempted = true;
             } else if offset <= tolerance {
                 if !counted && !met {
-                    self.agreed = self.said;
+                    self.agree();
                 }
                 self.drift = self.drift.saturating_sub(1);
                 // What the launch explains the blatant check doesn't count either, whatever the
                 // tolerance (none with the prediction's check off).
                 exempted = launched == Some(true);
             } else if launched == Some(true) {
-                self.agreed = self.said;
+                self.agree();
                 exempted = true;
             } else if !beyond && self.drift == 0 && unseen(self) {
                 self.excuse();
                 exempted = true;
             } else if !beyond && self.drift > 0 {
                 self.drift -= 1;
-                self.agreed = self.said;
+                self.agree();
                 exempted = true;
             } else {
                 counted = true;
@@ -616,7 +643,11 @@ impl Replay {
                 && (gross_ground || gross_air || beyond)
             {
                 // General Prediction may already have advanced the agreement on this tick.
+                if self.gross_from.is_none() {
+                    self.boundaries.gross = boundary_before;
+                }
                 let from = *self.gross_from.get_or_insert(agreed_before);
+                self.boundaries.reported = self.boundaries.gross;
                 self.gross_quiet = 0;
                 over.gross += 1;
                 over.gross_air |= gross_air || beyond;
@@ -646,7 +677,8 @@ impl Replay {
     /// The ticks just caught up landed off for a reason the replay can't play yet: they count for
     /// nothing, and neither do the ones after until the moves agree again (at most [`DRIFT`]).
     pub fn excuse(&mut self) {
-        (self.agreed, self.drift, self.jump_unsure) = (self.said, DRIFT, DRIFT);
+        self.agree();
+        (self.drift, self.jump_unsure) = (DRIFT, DRIFT);
         // The client's fall is as long as its own moves made it, not the ones the replay played
         // instead: where the two differ a landing does too (powder snow holds a fall of more than
         // 2.5 blocks, and lets a shorter one through).
@@ -680,6 +712,16 @@ impl Replay {
     /// The record's ticks played so far.
     pub fn played(&self) -> u64 {
         self.played
+    }
+
+    fn agree(&mut self) {
+        self.agreed = self.said;
+        self.boundaries.agreed = self.boundaries.said;
+    }
+
+    /// The movement boundary at the Blatant anchor returned by the latest catch-up.
+    pub fn blatant_boundary(&self) -> Option<MoveBoundary> {
+        self.boundaries.reported
     }
 
     /// Where the client was when its moves last agreed.
@@ -1017,6 +1059,7 @@ impl Replay {
             Some(p) => {
                 body.position = p;
                 self.said = p;
+                self.boundaries.said = Some(MoveBoundary::Position(self.played));
             }
             None if offset > 0.0 => body.position = self.said,
             None => {}
@@ -1508,6 +1551,7 @@ mod tests {
             .unwrap();
         assert_eq!(over.gross, 1);
         assert_eq!(over.gross_from, Some(trusted));
+        assert_eq!(replay.blatant_boundary(), Some(MoveBoundary::Position(1)));
         assert_eq!(replay.agreed(), reported);
     }
 

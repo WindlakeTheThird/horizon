@@ -119,10 +119,12 @@ fn turn(bench: &mut Bench) -> Option<Over> {
                 .guests
                 .update(0, |g| g.replay.as_deref_mut().unwrap().excuse());
         } else {
-            let agreed = bench.hub.guests[0].replay.as_deref().unwrap().agreed();
-            let _ = bench
-                .hub
-                .anticheat_prediction(conn, &over, agreed, LEVEL.get(), "none");
+            let replay = bench.hub.guests[0].replay.as_deref().unwrap();
+            let (agreed, boundary) = (replay.agreed(), replay.blatant_boundary());
+            let _ =
+                bench
+                    .hub
+                    .anticheat_prediction(conn, &over, agreed, boundary, LEVEL.get(), "none");
         }
     }
     bench.hub.anticheat_ping();
