@@ -3661,6 +3661,102 @@ fn a_moves_turn_still_counts_while_a_teleport_awaits() {
     assert!(hub.guests[0].left_reason.is_empty());
 }
 
+#[test]
+fn blatant_setback_discards_unconsumed_movement() {
+    use crate::lan::prediction::Over;
+
+    let (mut hub, _rx) = hub_with_a_guest();
+    let mut config = horizon_anticheat::Config {
+        log: String::new(),
+        strikes: String::new(),
+        ..horizon_anticheat::Config::default()
+    };
+    config.blatant.setback = 1.0;
+    hub.anticheat = Some(Box::new(crate::lan::anticheat::Anticheat::new(config)));
+
+    let conn = hub.guests[0].conn;
+    let trusted = [0.5, 65.0, 0.5];
+    let reported = [1.75, 65.0, 0.5];
+    hub.guests.update(0, |g| {
+        g.load_timeout = 0;
+        g.position = reported;
+        g.previous_position = trusted;
+        g.first_good = trusted;
+        g.moves.push(([1.25, 0.0, 0.0], false));
+        g.moves_from_ground = true;
+        g.known_movement = [1.25, 0.0, 0.0];
+        g.movement_this_tick = true;
+        g.client_is_floating = true;
+    });
+
+    let rejected = Over {
+        gross: 1,
+        gross_from: Some(trusted),
+        ..Over::default()
+    };
+    hub.anticheat_prediction(conn, &rejected, reported, "minecraft:overworld", "none");
+
+    let guest = &hub.guests[0];
+    assert_eq!(guest.position, trusted);
+    assert_eq!(guest.awaiting_teleport.map(|(_, at)| at), Some(trusted));
+    assert!(
+        guest.moves.is_empty(),
+        "the body must not consume the discarded move"
+    );
+    assert_eq!(guest.known_movement, [0.0; 3]);
+    assert!(!guest.movement_this_tick);
+    assert!(guest.on_ground);
+    assert!(!guest.client_is_floating);
+
+    let (id, _) = guest.awaiting_teleport.unwrap();
+    let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+    tick_packet(
+        &mut hub,
+        &mut world,
+        S::AcceptTeleportation(play::AcceptTeleportation {
+            id,
+            x: trusted[0],
+            y: trusted[1],
+            z: trusted[2],
+            yaw: 0.0,
+            pitch: 0.0,
+        }),
+    );
+    let next = [trusted[0] + 0.125, trusted[1], trusted[2]];
+    tick_guest_move(&mut hub, &mut world, next, 1);
+    assert_eq!(hub.guests[0].position, next);
+    assert!(hub.guests[0].awaiting_teleport.is_none());
+}
+
+#[test]
+fn blatant_setback_keeps_a_command_teleport_pending() {
+    use crate::lan::prediction::Over;
+
+    let (mut hub, _rx) = hub_with_a_guest();
+    let mut config = horizon_anticheat::Config {
+        log: String::new(),
+        strikes: String::new(),
+        ..horizon_anticheat::Config::default()
+    };
+    config.blatant.setback = 1.0;
+    hub.anticheat = Some(Box::new(crate::lan::anticheat::Anticheat::new(config)));
+
+    let conn = hub.guests[0].conn;
+    let before = hub.guests[0].position;
+    let destination = [1000.5, 64.0, 1000.5];
+    hub.teleport_command(0, destination, [false; 3]);
+    let pending = hub.guests[0].awaiting_teleport;
+
+    let rejected = Over {
+        gross: 1,
+        gross_from: Some(before),
+        ..Over::default()
+    };
+    hub.anticheat_prediction(conn, &rejected, before, "minecraft:overworld", "none");
+
+    assert_eq!(hub.guests[0].position, destination);
+    assert_eq!(hub.guests[0].awaiting_teleport, pending);
+}
 
 #[test]
 fn teleport_clears_floating_and_pauses_ticks_while_awaiting_confirm() {

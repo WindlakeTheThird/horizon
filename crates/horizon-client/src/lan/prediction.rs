@@ -518,6 +518,7 @@ impl Replay {
                 self.applied += 1;
                 changes.next();
             }
+            let agreed_before = self.agreed;
             let before_use = record.before_use(self.played);
             let release_ahead = record.released_at().is_some_and(|at| at > self.played);
             let played = self.play(tick, server, before_use, release_ahead, tolerance, &mut run)?;
@@ -606,24 +607,15 @@ impl Replay {
             let gross_ground = blatant_speed.is_finite()
                 && is_gross_ground_speed(&played, blatant_speed)
                 && !is_slide(&played, &mut self.slid);
-            let gross_air =
-                !gross_ground && blatant_speed.is_finite() && is_gross_air_fly(&played, blatant_speed);
+            let gross_air = !gross_ground
+                && blatant_speed.is_finite()
+                && is_gross_air_fly(&played, blatant_speed);
             if !exempted
                 && self.drift == 0
                 && tick.position.is_some()
                 && (gross_ground || gross_air || beyond)
             {
-                if self.gross_from.is_none() {
-                    self.gross_from = Some(self.agreed);
-                }
-                self.gross_quiet = 0;
-                over.gross += 1;
-                over.gross_air |= gross_air || beyond;
-                over.moved = true;
-                over.gross_from = self.gross_from.map(|v| [v.x, v.y, v.z]);
-                if over.gross_worst.is_none_or(|w| offset > w.offset) {
-                    over.gross_worst = Some(played);
-                }
+                self.count_gross(&mut over, played, gross_air || beyond, agreed_before);
             } else {
                 self.gross_quiet = self.gross_quiet.saturating_add(1);
                 if self.gross_quiet >= 20 {
@@ -640,6 +632,22 @@ impl Replay {
             };
         }
         Some(over)
+    }
+
+    fn count_gross(&mut self, over: &mut Over, played: Played, air: bool, agreed_before: Vec3) {
+        // The general tolerance may have advanced the agreement on this same tick.
+        let from = *self.gross_from.get_or_insert(agreed_before);
+        self.gross_quiet = 0;
+        over.gross += 1;
+        over.gross_air |= air;
+        over.moved = true;
+        over.gross_from = Some([from.x, from.y, from.z]);
+        if over
+            .gross_worst
+            .is_none_or(|worst| played.offset > worst.offset)
+        {
+            over.gross_worst = Some(played);
+        }
     }
 
     /// The ticks just caught up landed off for a reason the replay can't play yet: they count for
@@ -1475,6 +1483,41 @@ mod tests {
             });
         }
         Some(played)
+    }
+
+    #[test]
+    fn blatant_setback_keeps_the_position_before_the_flagged_tick() {
+        let Some(fixture) = crate::test_fixtures::vanilla() else {
+            return;
+        };
+        let trusted = Vec3::new(20.5, 5.0, 20.5);
+        let body = PlayerMotion::new(&fixture.motion, trusted).unwrap();
+        let restart = Restart {
+            at: [trusted.x, trusted.y, trusted.z],
+            kept_motion: false,
+            ended: 0,
+            changed: 0,
+        };
+        let mut replay = Replay::new(&body, &restart);
+        // The general prediction tolerance may consider a tick in bounds, while
+        // the independent Blatant check has classified it as gross.
+        replay.agreed.x += 1.25;
+        let mut over = Over::default();
+        let played = Played {
+            offset: 1.25,
+            candidate: 0,
+            ground: true,
+            off: [1.25, 0.0, 0.0],
+            moved: 1.25,
+            client: [1.25, 0.0, 0.0],
+            state: Played::GROUND,
+            input: 0,
+            at: [replay.agreed.x, trusted.y, trusted.z],
+            velocity: [0.0; 3],
+        };
+        replay.count_gross(&mut over, played, false, trusted);
+        assert_eq!(over.gross_from, Some(restart.at));
+        assert_eq!(replay.agreed(), played.at);
     }
 
     /// A stone floor with its top at y 5 and air over it.

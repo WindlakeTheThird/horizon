@@ -750,8 +750,24 @@ impl Hub {
             && !matches!(check, Check::Combat | Check::Ground)
             && self.guests[i].awaiting_teleport.is_none()
         {
-            // A combat setback drops the attack (`anticheat_attack`), a ground one the claim
-            // (`anticheat_ground`); the others send the player back.
+            if check == Check::Blatant
+                && let Some(back) = back
+            {
+                // Replay runs before the body consumes its moves. Its rejected path must
+                // not drive fall damage, exhaustion or section walks from the corrected position.
+                self.guests.update(i, |g| {
+                    g.on_ground = if g.moves.is_empty() {
+                        back == g.position && g.on_ground
+                    } else {
+                        back == g.first_good && g.moves_from_ground
+                    };
+                    g.moves.clear();
+                    g.known_movement = [0.0; 3];
+                    g.movement_this_tick = false;
+                    g.rests_on_ground = false;
+                    g.client_is_floating = false;
+                });
+            }
             self.resend_teleport(i, back);
         }
         v.setback || v.kick
