@@ -298,8 +298,8 @@ fn a_live_log_played_through_the_blatant_rules() {
                 entry.2.push(p.offset);
                 // The log holds the ticks that landed off, not the ones between them: what came
                 // back of a slide is counted by the seconds between two lines.
-                let since_slide = (l.seconds - row.slid_at.replace(l.seconds).unwrap_or(l.seconds))
-                    .max(0) as f64;
+                let since_slide =
+                    (l.seconds - row.slid_at.replace(l.seconds).unwrap_or(l.seconds)).max(0) as f64;
                 row.slid = (row.slid - since_slide * 20.0 * SLIDE_BACK).max(0.0);
                 let ground = is_gross_ground_speed(&p, speed) && !is_slide(&p, &mut row.slid);
                 let air = !ground && is_gross_air_fly(&p, speed);

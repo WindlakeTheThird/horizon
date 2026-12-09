@@ -241,7 +241,11 @@ fn scene(f: &Vanilla, yard: Yard, rng: &mut Rng) -> World {
                         && let Some(wet) = state(f, rng.pick(&WET), true)
                     {
                         // On the pool's floor, or just under its surface.
-                        let y = if rng.chance(0.5) { FLOOR - deep } else { FLOOR - 1 };
+                        let y = if rng.chance(0.5) {
+                            FLOOR - deep
+                        } else {
+                            FLOOR - 1
+                        };
                         world.set(x, y, z, wet).unwrap();
                     } else if rng.chance(0.04) {
                         world.set(x, FLOOR, z, block("minecraft:lily_pad")).unwrap();
@@ -676,9 +680,11 @@ impl<'a> Bench<'a> {
     fn around(&self) -> String {
         let p = self.client.position;
         let name = |dy: i32| {
-            let id = self
-                .world
-                .block(p.x.floor() as i32, p.y.floor() as i32 + dy, p.z.floor() as i32);
+            let id = self.world.block(
+                p.x.floor() as i32,
+                p.y.floor() as i32 + dy,
+                p.z.floor() as i32,
+            );
             self.f
                 .assets
                 .registry
@@ -884,7 +890,12 @@ fn a_claim_of_the_ground_in_a_fall_never_stands() {
         failures.is_empty(),
         "{} of {flights} no-falls had a claim stand\n{}",
         failures.len(),
-        failures.iter().take(8).cloned().collect::<Vec<_>>().join("\n")
+        failures
+            .iter()
+            .take(8)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
     );
 }
 
@@ -1032,7 +1043,10 @@ fn no_stream_of_packets_does_worse_than_get_its_sender_kicked() {
                     break;
                 }
                 bench.replay();
-                assert!(began.elapsed().as_secs() < 20, "{at}: the tick took too long");
+                assert!(
+                    began.elapsed().as_secs() < 20,
+                    "{at}: the tick took too long"
+                );
                 let g = &bench.hub.guests[0];
                 assert!(
                     g.position.iter().all(|v| v.is_finite() && v.abs() <= 3.0e7)
@@ -1043,7 +1057,12 @@ fn no_stream_of_packets_does_worse_than_get_its_sender_kicked() {
                     g.yaw,
                     g.pitch
                 );
-                for check in [Check::Ground, Check::Blatant, Check::Prediction, Check::Combat] {
+                for check in [
+                    Check::Ground,
+                    Check::Blatant,
+                    Check::Prediction,
+                    Check::Combat,
+                ] {
                     let level = bench.level(check);
                     // A level never passes 200.
                     assert!(
@@ -1169,7 +1188,8 @@ fn attacks_no_vanilla_client_sends_are_flagged_and_then_dropped() {
             };
             stream.extend(packets);
             bench.hub.guests.update(0, |g| {
-                g.inbox.extend(stream.into_iter().map(InboxItem::uncredited))
+                g.inbox
+                    .extend(stream.into_iter().map(InboxItem::uncredited))
             });
             // The attacks the hub hands to the game are the ones that land.
             bench.hub.ticks += 1;
@@ -1188,7 +1208,10 @@ fn attacks_no_vanilla_client_sends_are_flagged_and_then_dropped() {
             "{aura}: flagged by tick {flagged_by:?}, {hits} attacks landed, level {level}, kicked {:?}",
             bench.kicked()
         );
-        assert!(flagged_by.is_some_and(|tick| tick <= 1), "{aura}: {flagged_by:?}");
+        assert!(
+            flagged_by.is_some_and(|tick| tick <= 1),
+            "{aura}: {flagged_by:?}"
+        );
         assert!(bench.kicked().is_some(), "{aura}: level {level}");
         assert!(hits <= 6, "{aura}: {hits} attacks landed");
     }

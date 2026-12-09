@@ -1709,7 +1709,10 @@ mod tests {
         }
         assert_eq!(places.len(), PROFILES as usize, "every profile got in");
         let twice: Vec<_> = places.iter().filter(|(_, n)| **n > 1).collect();
-        assert!(twice.is_empty(), "profiles admitted more than once: {twice:?}");
+        assert!(
+            twice.is_empty(),
+            "profiles admitted more than once: {twice:?}"
+        );
         assert_eq!(lan.shared.online(), PROFILES as usize);
     }
 
@@ -2633,8 +2636,8 @@ mod tests {
         let lan = Lan::start_with(Arc::new(data::SyncData::empty()), config).unwrap();
         let shared = &lan.shared;
         let (client, server) = socket_pair();
-        let thread = admit(shared, server, SocketAddr::new(ip("198.51.100.42"), 40000))
-            .expect("served");
+        let thread =
+            admit(shared, server, SocketAddr::new(ip("198.51.100.42"), 40000)).expect("served");
         let most = shared.max_players() + SPARE_CONNECTIONS;
         let rest: Vec<Counted> = (1..most)
             .map(|_| shared.count(ip("127.0.0.1")).unwrap())
@@ -2717,8 +2720,8 @@ mod tests {
         shared.configuration_limits.lock().unwrap().automatic = Duration::from_millis(500);
         let (client, server) = socket_pair();
         let mut raw = client.try_clone().unwrap();
-        let thread = admit(shared, server, SocketAddr::new(ip("198.51.100.43"), 40000))
-            .expect("served");
+        let thread =
+            admit(shared, server, SocketAddr::new(ip("198.51.100.43"), 40000)).expect("served");
         let mut c = Connection::from_stream(client).unwrap();
         c.reader
             .set_read_timeout(Some(Duration::from_secs(10)))
@@ -2751,7 +2754,9 @@ mod tests {
             .unwrap();
         loop {
             let (id, body) = c.recv().unwrap();
-            if let cfg::Clientbound::SelectKnownPacks(_) = cfg::Clientbound::decode(id, &body).unwrap() {
+            if let cfg::Clientbound::SelectKnownPacks(_) =
+                cfg::Clientbound::decode(id, &body).unwrap()
+            {
                 break;
             }
         }
@@ -2770,8 +2775,17 @@ mod tests {
         while shared.online() > 0 && start.elapsed() < Duration::from_secs(5) {
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert_eq!(shared.online(), 0, "the place is still held after {:?}", start.elapsed());
-        assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
+        assert_eq!(
+            shared.online(),
+            0,
+            "the place is still held after {:?}",
+            start.elapsed()
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            start.elapsed()
+        );
         thread.join().unwrap();
         drop(c);
         trickle.join().unwrap();
@@ -2821,8 +2835,8 @@ mod tests {
         socket2::SockRef::from(&server)
             .set_send_buffer_size(4096)
             .unwrap();
-        let thread = admit(shared, server, SocketAddr::new(ip("198.51.100.45"), 40000))
-            .expect("served");
+        let thread =
+            admit(shared, server, SocketAddr::new(ip("198.51.100.45"), 40000)).expect("served");
         let mut c = Connection::from_stream(client).unwrap();
         c.reader
             .set_read_timeout(Some(Duration::from_secs(10)))
@@ -2917,8 +2931,12 @@ mod tests {
             };
             let lan = Lan::start_with(sync.clone(), config).unwrap();
             let (client, server) = socket_pair();
-            let thread = admit(&lan.shared, server, SocketAddr::new(ip("198.51.100.46"), 40000))
-                .expect("served");
+            let thread = admit(
+                &lan.shared,
+                server,
+                SocketAddr::new(ip("198.51.100.46"), 40000),
+            )
+            .expect("served");
             let mut c = Connection::from_stream(client).unwrap();
             c.reader
                 .set_read_timeout(Some(Duration::from_secs(30)))
@@ -2951,7 +2969,11 @@ mod tests {
             }
             c.send(&login::Serverbound::LoginAcknowledged(Empty).encode())
                 .unwrap();
-            let wire = c.reader.counters.bytes_in.load(std::sync::atomic::Ordering::Relaxed);
+            let wire = c
+                .reader
+                .counters
+                .bytes_in
+                .load(std::sync::atomic::Ordering::Relaxed);
             let (mut plain, mut packets, started) = (0usize, 0usize, Instant::now());
             loop {
                 let (id, body) = c.recv().unwrap();
@@ -2970,11 +2992,20 @@ mod tests {
                     _ => {}
                 }
             }
-            let wire = c.reader.counters.bytes_in.load(std::sync::atomic::Ordering::Relaxed) - wire;
+            let wire = c
+                .reader
+                .counters
+                .bytes_in
+                .load(std::sync::atomic::Ordering::Relaxed)
+                - wire;
             println!(
                 "configuration payload ({}): {wire} bytes on the wire, {plain} before compression, \
                  {packets} packets, {:?} on loopback",
-                if known { "core pack known" } else { "no pack known" },
+                if known {
+                    "core pack known"
+                } else {
+                    "no pack known"
+                },
                 started.elapsed()
             );
             assert!(wire < 16 << 20);
@@ -3004,8 +3035,8 @@ mod tests {
         shared.configuration_limits.lock().unwrap().automatic = Duration::from_millis(500);
         let (client, server) = socket_pair();
         let mut raw = client.try_clone().unwrap();
-        let thread = admit(shared, server, SocketAddr::new(ip("198.51.100.44"), 40000))
-            .expect("served");
+        let thread =
+            admit(shared, server, SocketAddr::new(ip("198.51.100.44"), 40000)).expect("served");
         let mut c = Connection::from_stream(client).unwrap();
         c.reader
             .set_read_timeout(Some(Duration::from_secs(10)))
@@ -3049,8 +3080,17 @@ mod tests {
         while shared.online() > 0 && start.elapsed() < Duration::from_secs(5) {
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert_eq!(shared.online(), 0, "the place is still held after {:?}", start.elapsed());
-        assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
+        assert_eq!(
+            shared.online(),
+            0,
+            "the place is still held after {:?}",
+            start.elapsed()
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            start.elapsed()
+        );
         thread.join().unwrap();
         drop(c);
         trickle.join().unwrap();
@@ -3075,7 +3115,10 @@ mod tests {
         let address = SocketAddr::new(local, 40000);
         shared.wait(&held[0], &server);
         shared.waiting.lock().unwrap()[0].since -= MAKE_ROOM_AFTER * 2;
-        assert!(shared.make_room(), "the oldest waiting connection is closed");
+        assert!(
+            shared.make_room(),
+            "the oldest waiting connection is closed"
+        );
         assert!(
             shared
                 .try_admit_counted(address, 7, "Closed", Some(&held[0]))

@@ -144,7 +144,11 @@ fn what_each_cheat_comes_to() {
     }
     for times in [1.03, 1.05, 1.10, 1.15, 1.3] {
         for jumping in [false, true] {
-            let how = if jumping { "sprint-jumping" } else { "sprinting" };
+            let how = if jumping {
+                "sprint-jumping"
+            } else {
+                "sprinting"
+            };
             add(
                 format!("{how} {times} times as fast"),
                 Cheat::Boost(times, jumping),

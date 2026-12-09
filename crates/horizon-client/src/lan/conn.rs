@@ -147,7 +147,9 @@ impl ConfigurationWatch {
                         }
                         Some(at) => {
                             let left = at.saturating_duration_since(Instant::now());
-                            wake.wait_timeout(s, left).unwrap_or_else(|e| e.into_inner()).0
+                            wake.wait_timeout(s, left)
+                                .unwrap_or_else(|e| e.into_inner())
+                                .0
                         }
                         None => wake.wait(s).unwrap_or_else(|e| e.into_inner()),
                     };
@@ -1706,7 +1708,14 @@ fn login_and_configure(
     // The place is taken already (`try_admit`): from here each step runs to a deadline, its
     // writes included, and the watch closes the connection when one passes.
     let mut watch = ConfigurationWatch::start(c, limits.automatic)?;
-    let result = configure(c, shared, (uuid, name, user), properties, limits, &mut watch);
+    let result = configure(
+        c,
+        shared,
+        (uuid, name, user),
+        properties,
+        limits,
+        &mut watch,
+    );
     if watch.finish() {
         return Err(horizon_protocol::Error::timed_out().to_string());
     }
@@ -2161,10 +2170,7 @@ fn configure(
 /// The login acknowledgment, its wait taken from `left` as [`recv_within`] takes it: the reader's
 /// deadline ends the wait however slowly the frame's bytes come. A plain read timeout would
 /// restart with every byte while the login holds its place.
-fn recv_acknowledgment(
-    c: &mut Connection,
-    left: &mut Duration,
-) -> Result<(i32, Vec<u8>), String> {
+fn recv_acknowledgment(c: &mut Connection, left: &mut Duration) -> Result<(i32, Vec<u8>), String> {
     let e = |e: horizon_protocol::Error| e.to_string();
     if c.is_memory() {
         return c.recv().map_err(e);
@@ -2407,29 +2413,41 @@ fn offer_pack(
         .map_err(e)?;
     // The player's answer within the prompt's limit: a final one (declined, failed, loaded), or
     // the client's first progress (accepted, downloaded).
-    let answer = wait_alive(c, transport, negotiation, limits.prompt, |packet| match packet {
-        Ok(cfg::Serverbound::ResourcePack(r)) if matches!(r.action, 3 | 4) => Some(Ok(None)),
-        Ok(cfg::Serverbound::ResourcePack(r)) => Some(Ok(Some(r))),
-        Ok(cfg::Serverbound::ClientInformation(i)) => {
-            *info = i;
-            None
-        }
-        Ok(_) => None,
-        Err(err) => Some(Err(err)),
-    })?;
-    // Then the download and load, within their own limit from that first report: a later
-    // progress report doesn't renew it.
-    let last = match answer {
-        Some(last) => last,
-        None => wait_alive(c, transport, negotiation, limits.pack_load, |packet| match packet {
-            Ok(cfg::Serverbound::ResourcePack(r)) if !matches!(r.action, 3 | 4) => Some(Ok(r)),
+    let answer = wait_alive(
+        c,
+        transport,
+        negotiation,
+        limits.prompt,
+        |packet| match packet {
+            Ok(cfg::Serverbound::ResourcePack(r)) if matches!(r.action, 3 | 4) => Some(Ok(None)),
+            Ok(cfg::Serverbound::ResourcePack(r)) => Some(Ok(Some(r))),
             Ok(cfg::Serverbound::ClientInformation(i)) => {
                 *info = i;
                 None
             }
             Ok(_) => None,
             Err(err) => Some(Err(err)),
-        })?,
+        },
+    )?;
+    // Then the download and load, within their own limit from that first report: a later
+    // progress report doesn't renew it.
+    let last = match answer {
+        Some(last) => last,
+        None => wait_alive(
+            c,
+            transport,
+            negotiation,
+            limits.pack_load,
+            |packet| match packet {
+                Ok(cfg::Serverbound::ResourcePack(r)) if !matches!(r.action, 3 | 4) => Some(Ok(r)),
+                Ok(cfg::Serverbound::ClientInformation(i)) => {
+                    *info = i;
+                    None
+                }
+                Ok(_) => None,
+                Err(err) => Some(Err(err)),
+            },
+        )?,
     };
     let rejected = last.action == PACK_DECLINED && pack.required;
     Ok(rejected.then_some(last.id))
@@ -3643,8 +3661,14 @@ mod tests {
             std::thread::scope(|scope| {
                 scope.spawn(|| {
                     let start = Instant::now();
-                    let answer =
-                        offer_pack(&mut io, &pack, &mut info, &transport, &mut negotiation, limits);
+                    let answer = offer_pack(
+                        &mut io,
+                        &pack,
+                        &mut info,
+                        &transport,
+                        &mut negotiation,
+                        limits,
+                    );
                     let _ = done.send((answer, start.elapsed()));
                 });
                 let (answer, took) = result
@@ -3660,7 +3684,10 @@ mod tests {
                         "the download's own limit, from the first report: {took:?}"
                     );
                 } else {
-                    assert!(took < Duration::from_millis(800), "the answer's limit: {took:?}");
+                    assert!(
+                        took < Duration::from_millis(800),
+                        "the answer's limit: {took:?}"
+                    );
                 }
             });
         }

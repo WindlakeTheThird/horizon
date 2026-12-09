@@ -8,7 +8,12 @@ impl Hub {
     /// kicked.
     pub(super) fn tick_floating(&mut self, i: usize, events: &mut Vec<HostEvent>) {
         let kick = self.guests.update(i, |g| {
-            if g.client_is_floating && !g.sleeping && g.vehicle.is_none() && !g.dead && g.awaiting_teleport.is_none() {
+            if g.client_is_floating
+                && !g.sleeping
+                && g.vehicle.is_none()
+                && !g.dead
+                && g.awaiting_teleport.is_none()
+            {
                 g.above_ground_ticks += 1;
                 if g.above_ground_ticks > maximum_flying_ticks(PLAYER_GRAVITY) {
                     events.push(HostEvent::Warn(format!(

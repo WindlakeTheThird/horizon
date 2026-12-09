@@ -675,7 +675,9 @@ fn sealed_binding(dir: &Path, sealed: Option<u64>) -> io::Result<Binding> {
             .take(marker.len() as u64)
             .read_to_end(&mut head)?;
         if head != marker {
-            return Err(invalid("anti-dupe WAL doesn't start with its generation's marker"));
+            return Err(invalid(
+                "anti-dupe WAL doesn't start with its generation's marker",
+            ));
         }
         found.0[1] = Some(digest_bytes(&marker));
     }
@@ -728,7 +730,11 @@ impl Queued {
     pub(crate) fn bytes(&self) -> usize {
         std::mem::size_of::<Self>()
             + self.records.capacity() * std::mem::size_of::<RecordKind>()
-            + self.records.iter().map(RecordKind::heap_bytes).sum::<usize>()
+            + self
+                .records
+                .iter()
+                .map(RecordKind::heap_bytes)
+                .sum::<usize>()
     }
 
     pub(crate) fn now(batch: Batch, records: Vec<RecordKind>) -> Self {
@@ -915,7 +921,10 @@ impl Writer {
             Ok(()) => self.mark_peak(counted),
             Err(err) => {
                 self.count_out(bytes);
-                self.health.lock().unwrap().fail(&self.dir, "WAL enqueue", &err);
+                self.health
+                    .lock()
+                    .unwrap()
+                    .fail(&self.dir, "WAL enqueue", &err);
             }
         }
         None
@@ -1354,7 +1363,8 @@ fn run_writer(
                     report("WAL sync", &err);
                     degraded = true;
                 }
-                let prepared = codec::snapshot(&state).and_then(|data| snapshot_file(generation, &data));
+                let prepared =
+                    codec::snapshot(&state).and_then(|data| snapshot_file(generation, &data));
                 let result = prepared.and_then(|(next, bytes)| {
                     kill_point(&dir, "start");
                     // The crash state first, durably: a checkpoint without it waits.

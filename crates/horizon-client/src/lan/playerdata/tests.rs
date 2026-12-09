@@ -47,12 +47,19 @@ fn a_player_whose_file_fails_in_a_batch_gets_no_seal() {
         dir.path(),
         |g, census| sealed.push((g.uuid, census)),
     );
-    assert_eq!(sealed, vec![(100, 1000), (101, 1010), (103, 1030), (104, 1040)]);
+    assert_eq!(
+        sealed,
+        vec![(100, 1000), (101, 1010), (103, 1030), (104, 1040)]
+    );
     for n in [100, 101, 103, 104] {
         assert!(path(dir.path(), n).exists(), "{n} is on the disk");
     }
     assert!(!path(dir.path(), 102).exists());
-    assert!(autosaves.error.as_deref().is_some_and(|e| e.contains("P2")), "{:?}", autosaves.error);
+    assert!(
+        autosaves.error.as_deref().is_some_and(|e| e.contains("P2")),
+        "{:?}",
+        autosaves.error
+    );
 }
 
 /// A player whose latest write failed, in a batch or at logout, leaves the files unsaved until
@@ -72,7 +79,11 @@ fn a_failed_player_write_stays_unsaved_until_one_of_theirs_lands() {
     std::fs::create_dir_all(blocked.join("x")).unwrap();
     let mut autosaves = Autosaves::default();
     assert!(!autosaves.unsaved_players());
-    autosaves.save_disk_sealed(players.iter().map(|g| (g, ())).collect(), dir.path(), |_, ()| {});
+    autosaves.save_disk_sealed(
+        players.iter().map(|g| (g, ())).collect(),
+        dir.path(),
+        |_, ()| {},
+    );
     assert!(autosaves.unsaved_players(), "a batch left 201 unsaved");
     // Another player's logout landing doesn't change it.
     assert!(autosaves.save_after_disk(&players[0], dir.path(), true).1);

@@ -464,7 +464,10 @@ impl Ledger {
     /// The records held back for the writer, and the bytes held back and queued.
     pub(crate) fn pending(&self) -> (usize, usize) {
         let inner = self.inner.lock().unwrap();
-        (inner.unsent_records, inner.unsent_bytes + inner.writer.queued_bytes())
+        (
+            inner.unsent_records,
+            inner.unsent_bytes + inner.writer.queued_bytes(),
+        )
     }
 
     /// Sets the bound on what waits for the writer.
@@ -1392,7 +1395,10 @@ impl Inner {
         // A checkpoint makes the crash's doubt durable before it replaces the store, on the
         // writer's thread: see `wal::bind_checkpoint`.
         let doubt = self.crash_doubt();
-        match self.writer.save_with(&mut self.state, shutdown, Some(doubt)) {
+        match self
+            .writer
+            .save_with(&mut self.state, shutdown, Some(doubt))
+        {
             // The shutdown's checkpoint wrote the crash's doubt before it answered: a shutdown
             // marked clean without it would forget it, while one left unclean (the checkpoint
             // failed) recomputes it on the next start.

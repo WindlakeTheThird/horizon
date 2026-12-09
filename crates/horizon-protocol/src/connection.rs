@@ -841,9 +841,17 @@ mod deadline_tests {
             .reader
             .set_deadline(Some(start + Duration::from_millis(300)), read)
             .unwrap();
-        let err = connection.reader.recv().err().expect("no frame within the deadline");
+        let err = connection
+            .reader
+            .recv()
+            .err()
+            .expect("no frame within the deadline");
         assert_eq!(err.to_string(), Error::timed_out().to_string());
-        assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            start.elapsed()
+        );
         connection.reader.set_deadline(None, read).unwrap();
         drop(connection);
         sender.join().unwrap();

@@ -528,7 +528,15 @@ fn a_slightly_sped_up_client_is_sent_back_within_seconds_and_kicked_within_minut
         );
         let (at, sent_back) = first.expect("counted");
         let due = (config.timer.tolerance_ms + 50.0) / (factor - 1.0) / 1000.0;
-        assert!(sent_back && seconds(at) <= due + 1.0, "{factor}: {} s", seconds(at));
-        assert_eq!(kicked.is_some_and(|tick| seconds(tick) <= 480.0), factor >= 1.03, "{factor}");
+        assert!(
+            sent_back && seconds(at) <= due + 1.0,
+            "{factor}: {} s",
+            seconds(at)
+        );
+        assert_eq!(
+            kicked.is_some_and(|tick| seconds(tick) <= 480.0),
+            factor >= 1.03,
+            "{factor}"
+        );
     }
 }

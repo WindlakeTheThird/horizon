@@ -348,15 +348,15 @@ impl Hub {
                 .guests
                 .update(i, |g| g.anticheat.timer.take_flag_window())
             {
-            self.flag(
-                i,
-                Check::Timer,
+                self.flag(
+                    i,
+                    Check::Timer,
                     2.0,
-                &format!("{ahead:.0} ms ahead"),
-                events,
-            );
+                    &format!("{ahead:.0} ms ahead"),
+                    events,
+                );
+            }
         }
-    }
     }
 
     /// ServerboundAttackPacket on entity `target`: `combat`. Returns whether the attack is dropped:
@@ -636,25 +636,25 @@ impl Hub {
                 );
             }
             if over.ticks > 0 && runs_prediction {
-            let ticks = if over.ticks == 1 { "tick" } else { "ticks" };
-            // The worst tick as played, so the log tells a lag, a glide or a ladder from a cheat.
+                let ticks = if over.ticks == 1 { "tick" } else { "ticks" };
+                // The worst tick as played, so the log tells a lag, a glide or a ladder from a cheat.
                 let worst = over.at_worst.map_or(String::new(), |p| {
                     format!("; {}, dim {dimension}", p.describe())
                 });
-            let detail = format!(
-                "moved up to {:.3} blocks off what its keys allow ({} {ticks}{worst})",
-                over.worst, over.ticks
-            );
-            let weight = over.weight;
-            self.flag_to(
-                i,
-                Check::Prediction,
-                weight,
-                &detail,
-                &mut events,
-                Some(agreed),
-            );
-        }
+                let detail = format!(
+                    "moved up to {:.3} blocks off what its keys allow ({} {ticks}{worst})",
+                    over.worst, over.ticks
+                );
+                let weight = over.weight;
+                self.flag_to(
+                    i,
+                    Check::Prediction,
+                    weight,
+                    &detail,
+                    &mut events,
+                    Some(agreed),
+                );
+            }
         }
         events
     }
@@ -694,7 +694,7 @@ impl Hub {
             let (k, b) = ac.strike(uuid, check);
             let wait = if b {
                 Duration::ZERO
-        } else {
+            } else {
                 ac.record_kick_cooldown(uuid, Instant::now())
             };
             (k, b, wait)
@@ -1131,8 +1131,14 @@ mod tests {
         // 2nd, 3rd, 4th kicks within 30m escalate: 60s -> 300s -> 900s.
         let t1 = t0 + Duration::from_secs(10);
         assert_eq!(ac.record_kick_cooldown(42, t1), Duration::from_secs(60));
-        assert!(ac.reconnect_wait(42, t1 + Duration::from_secs(30)).is_some());
-        assert!(ac.reconnect_wait(42, t1 + Duration::from_secs(61)).is_none());
+        assert!(
+            ac.reconnect_wait(42, t1 + Duration::from_secs(30))
+                .is_some()
+        );
+        assert!(
+            ac.reconnect_wait(42, t1 + Duration::from_secs(61))
+                .is_none()
+        );
 
         let t2 = t1 + Duration::from_secs(70);
         assert_eq!(ac.record_kick_cooldown(42, t2), Duration::from_secs(300));
@@ -1146,7 +1152,13 @@ mod tests {
 
     #[test]
     fn moving_piston_near_player_excuses_ground_claim() {
-        assert!(near_moving_piston(&[([10, 70, -5], ())], [10.5, 71.8, -4.5]));
-        assert!(!near_moving_piston(&[([10, 70, -5], ())], [20.5, 71.8, -4.5]));
+        assert!(near_moving_piston(
+            &[([10, 70, -5], ())],
+            [10.5, 71.8, -4.5]
+        ));
+        assert!(!near_moving_piston(
+            &[([10, 70, -5], ())],
+            [20.5, 71.8, -4.5]
+        ));
     }
 }

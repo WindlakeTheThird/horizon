@@ -313,7 +313,11 @@ pub(super) struct Sim<'a> {
 }
 
 impl Sim<'_> {
-    pub(super) fn tick<R>(&mut self, player: &mut PlayerMotion, f: impl FnOnce(&mut MotionWorld) -> R) -> R {
+    pub(super) fn tick<R>(
+        &mut self,
+        player: &mut PlayerMotion,
+        f: impl FnOnce(&mut MotionWorld) -> R,
+    ) -> R {
         let fixture = self.f;
         let resources = &fixture.motion;
         f(&mut MotionWorld {
@@ -597,7 +601,13 @@ impl Kit {
             ),
         ] {
             player
-                .set_modifier(attribute, id, amount * f64::from(level), operation, level > 0)
+                .set_modifier(
+                    attribute,
+                    id,
+                    amount * f64::from(level),
+                    operation,
+                    level > 0,
+                )
                 .unwrap();
         }
     }
@@ -1136,9 +1146,7 @@ pub(super) fn fly(sim: &mut Sim<'_>, rng: &mut Rng, flight: &Flight) -> Flown {
             (None, Some(Cheat::Sprint(_))) => input & !SPRINT,
             (None, _) => input,
         };
-        flown.across = flown
-            .across
-            .max((p.x - start.x).hypot(p.z - start.z));
+        flown.across = flown.across.max((p.x - start.x).hypot(p.z - start.z));
         flown.up = flown.up.max(p.y - start.y);
         server.record.tick_end(said, sprinting);
         unplayed += 1;
@@ -1513,9 +1521,21 @@ fn a_lying_client_is_sent_back_then_kicked() {
             // are faster than the rules once counted (1.5 on the ground, 3.5 in the air).
             let fast = trial % 2 == 1;
             let cheats = [
-                Cheat::Speed(if fast { rng.range(1.5, 9.5) } else { rng.range(0.5, 1.5) }),
-                Cheat::Fly(if fast { rng.range(3.5, 9.5) } else { rng.range(0.95, 3.5) }),
-                Cheat::Rise(if fast { rng.range(3.5, 7.9) } else { rng.range(0.7, 3.5) }),
+                Cheat::Speed(if fast {
+                    rng.range(1.5, 9.5)
+                } else {
+                    rng.range(0.5, 1.5)
+                }),
+                Cheat::Fly(if fast {
+                    rng.range(3.5, 9.5)
+                } else {
+                    rng.range(0.95, 3.5)
+                }),
+                Cheat::Rise(if fast {
+                    rng.range(3.5, 7.9)
+                } else {
+                    rng.range(0.7, 3.5)
+                }),
                 Cheat::Hop,
             ];
             for cheat in cheats {

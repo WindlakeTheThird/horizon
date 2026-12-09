@@ -2126,7 +2126,10 @@ fn a_writer_stalled_for_more_ticks_than_its_queue_holds_loses_nothing() {
         held = next;
     }
     let alerts = drain(&ledger);
-    assert!(alerts.is_empty(), "the stall degraded the ledger: {alerts:?}");
+    assert!(
+        alerts.is_empty(),
+        "the stall degraded the ledger: {alerts:?}"
+    );
     resume.send(()).unwrap();
     ledger.flush(Flush::Save);
     assert!(drain(&ledger).is_empty());
@@ -2704,13 +2707,19 @@ fn status_counts_ids_unconfirmed_at_a_crash_apart_from_missing() {
     let status = after.query(0, &Query::Status).lines;
     assert!(status[0].starts_with("active=1 missing=1 "), "{status:?}");
     assert!(
-        status.iter().any(|line| line.starts_with("unconfirmed at crash: 1 ")),
+        status
+            .iter()
+            .any(|line| line.starts_with("unconfirmed at crash: 1 ")),
         "{status:?}"
     );
     let per_item: Vec<_> = (status.iter())
         .filter(|line| line.starts_with("missing minecraft:"))
         .collect();
-    assert_eq!(per_item, ["missing minecraft:totem_of_undying: 1"], "{status:?}");
+    assert_eq!(
+        per_item,
+        ["missing minecraft:totem_of_undying: 1"],
+        "{status:?}"
+    );
 }
 
 /// A crash leaves the places it may have rolled back in doubt until each loads once. A clean
@@ -2764,12 +2773,18 @@ fn a_crash_stays_in_doubt_across_a_clean_restart() {
         }
         census(&after, 3, Pass::Load, 19);
         let alert = assert_alert(&after, 0, AlertKind::CountInflation);
-        assert!(alert.post_crash, "restart between: {restart_between}: {alert:?}");
+        assert!(
+            alert.post_crash,
+            "restart between: {restart_between}: {alert:?}"
+        );
         // Once loaded, the chunk is past the crash: a later inflation there is no crash's.
         census(&after, 4, Pass::Unload, 19);
         census(&after, 5, Pass::Load, 20);
         let alert = assert_alert(&after, 0, AlertKind::CountInflation);
-        assert!(!alert.post_crash, "restart between: {restart_between}: {alert:?}");
+        assert!(
+            !alert.post_crash,
+            "restart between: {restart_between}: {alert:?}"
+        );
     }
 }
 
@@ -2816,7 +2831,10 @@ fn a_ledger_dropped_without_a_shutdown_opens_as_after_a_crash() {
         let after = open();
         census(&after, 4, Pass::Load, 19);
         let alert = assert_alert(&after, 0, AlertKind::CountInflation);
-        assert_eq!(alert.post_crash, !shut_down, "shut down: {shut_down}: {alert:?}");
+        assert_eq!(
+            alert.post_crash, !shut_down,
+            "shut down: {shut_down}: {alert:?}"
+        );
         after.flush(Flush::Shutdown);
     }
 }
@@ -2960,9 +2978,8 @@ fn a_dirty_open_drops_a_crash_state_of_another_store() {
     };
     // Ours: a crash, then a clean stop that keeps chunk 31 in doubt.
     let ours = Scratch::new();
-    let open = |scratch: &Scratch| {
-        crate::ledger::Ledger::open(config.clone(), &scratch.world()).unwrap()
-    };
+    let open =
+        |scratch: &Scratch| crate::ledger::Ledger::open(config.clone(), &scratch.world()).unwrap();
     let ledger = open(&ours);
     census(&ledger, 1, Pass::Load, 31);
     census(&ledger, 2, Pass::Save, 31);
@@ -2983,7 +3000,11 @@ fn a_dirty_open_drops_a_crash_state_of_another_store() {
     )
     .unwrap();
     let recovered = open(&other);
-    assert_eq!(recovered.places_to_restore(), 1, "only the other store's own chunk");
+    assert_eq!(
+        recovered.places_to_restore(),
+        1,
+        "only the other store's own chunk"
+    );
     recovered.flush(Flush::Shutdown);
 }
 
@@ -3082,7 +3103,8 @@ fn a_kill_anywhere_in_a_checkpoint_keeps_the_crash_state() {
         })
     };
     let ours = Scratch::new();
-    let open = |world: &std::path::Path| crate::ledger::Ledger::open(config.clone(), world).unwrap();
+    let open =
+        |world: &std::path::Path| crate::ledger::Ledger::open(config.clone(), world).unwrap();
     // A crash, then a clean stop that keeps chunk 31 in doubt.
     let ledger = open(&ours.world());
     census(&ledger, 1, Pass::Load, 31);
@@ -3135,7 +3157,9 @@ fn crash_state_with_a_place_of_its_own(config: &Config) -> (Scratch, crate::ledg
     after.flush(Flush::Shutdown);
     drop(after);
     let own = crate::ledger::PlaceKey::Chunk(0, 99, 99);
-    let mut doubt = crate::wal::read_crash_doubt(&scratch.storage()).unwrap().unwrap();
+    let mut doubt = crate::wal::read_crash_doubt(&scratch.storage())
+        .unwrap()
+        .unwrap();
     doubt.places.insert(own.clone());
     crate::wal::craft_crash_doubt(&scratch.storage(), &doubt).unwrap();
     (scratch, own)
@@ -3183,7 +3207,8 @@ fn a_rebind_during_a_checkpoint_never_replaces_its_crash_state() {
     };
     let (ours, own) = crash_state_with_a_place_of_its_own(&config);
     let store = ours.storage();
-    let open = |world: &std::path::Path| crate::ledger::Ledger::open(config.clone(), world).unwrap();
+    let open =
+        |world: &std::path::Path| crate::ledger::Ledger::open(config.clone(), world).unwrap();
     let clean = open(&ours.world());
     assert!(clean.restores(&own));
     census_chunk(&clean, 4, Pass::Load, 33);
@@ -3193,7 +3218,11 @@ fn a_rebind_during_a_checkpoint_never_replaces_its_crash_state() {
     fs::write(store.join("test-pause-log"), b"").unwrap();
     clean.flush(Flush::Save);
     let first = wait_for(&store.join("paused-log"), Duration::from_secs(10));
-    for name in ["test-kill-points", "test-pause-sidecar", "test-pause-rebind"] {
+    for name in [
+        "test-kill-points",
+        "test-pause-sidecar",
+        "test-pause-rebind",
+    ] {
         fs::write(store.join(name), b"").unwrap();
     }
     fs::remove_file(store.join("test-pause-log")).unwrap();
@@ -3221,7 +3250,10 @@ fn a_rebind_during_a_checkpoint_never_replaces_its_crash_state() {
         let _ = fs::remove_file(store.join("test-pause-bind-sent"));
         early = answered.try_recv().is_ok();
         let _ = fs::remove_file(store.join("test-pause-sidecar"));
-        bound = answered.recv_timeout(Duration::from_secs(10)).ok().map(|r| r.is_ok());
+        bound = answered
+            .recv_timeout(Duration::from_secs(10))
+            .ok()
+            .map(|r| r.is_ok());
     });
     let logged = wait_for(&ours.world().join("kill-log"), Duration::from_secs(10));
     fs::remove_file(store.join("test-kill-points")).unwrap();
@@ -3285,7 +3317,8 @@ fn a_checkpoint_that_cannot_keep_its_crash_state_waits() {
 fn a_torn_log_marker_keeps_the_crash_state_across_two_interrupted_opens() {
     let (config, _) = crash_chunk();
     let (ours, own) = crash_state_with_a_place_of_its_own(&config);
-    let open = |world: &std::path::Path| crate::ledger::Ledger::open(config.clone(), world).unwrap();
+    let open =
+        |world: &std::path::Path| crate::ledger::Ledger::open(config.clone(), world).unwrap();
     let clean = open(&ours.world());
     assert!(clean.restores(&own));
     census_chunk(&clean, 4, Pass::Load, 33);
@@ -3300,19 +3333,35 @@ fn a_torn_log_marker_keeps_the_crash_state_across_two_interrupted_opens() {
     let crashed = Scratch::new();
     copy_store(&played.storage(), &crashed.storage());
     drop(dirty);
-    let named = crate::wal::read_crash_doubt(&crashed.storage()).unwrap().unwrap();
+    let named = crate::wal::read_crash_doubt(&crashed.storage())
+        .unwrap()
+        .unwrap();
     let named = named.bindings[0].0[1].unwrap().0;
-    assert!(named > 64, "the crash state names a log of {named} bytes, no play in it");
+    assert!(
+        named > 64,
+        "the crash state names a log of {named} bytes, no play in it"
+    );
     let log = crashed.storage().join("wal.log");
-    fs::OpenOptions::new().write(true).open(&log).unwrap().set_len(3).unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&log)
+        .unwrap()
+        .set_len(3)
+        .unwrap();
     fs::write(crashed.storage().join("test-kill-points"), b"").unwrap();
     let first = open(&crashed.world());
-    assert!(first.restores(&own), "the first open lost the crash state's own place");
+    assert!(
+        first.restores(&own),
+        "the first open lost the crash state's own place"
+    );
     drop(first);
     let interrupted = crashed.world().join("kill-open");
     assert!(interrupted.join("horizon-antidupe/post_crash.bin").exists());
     let second = open(&interrupted);
-    assert!(second.restores(&own), "the second open lost the crash state's own place");
+    assert!(
+        second.restores(&own),
+        "the second open lost the crash state's own place"
+    );
     drop(second);
 }
 
@@ -3325,7 +3374,11 @@ fn an_rc8_crash_state_is_kept_and_written_anew() {
     let file = scratch.storage().join("post_crash.bin");
     let bytes = fs::read(&file).unwrap();
     let body = &bytes[..bytes.len() - 4];
-    assert_eq!((body[0], body[9]), (4, 1), "a version 4 file with one binding");
+    assert_eq!(
+        (body[0], body[9]),
+        (4, 1),
+        "a version 4 file with one binding"
+    );
     let mut old = vec![3];
     old.extend_from_slice(&body[1..9]);
     old.extend_from_slice(&body[10..]);
@@ -3333,7 +3386,9 @@ fn an_rc8_crash_state_is_kept_and_written_anew() {
     fs::write(&file, old).unwrap();
     let (config, _) = crash_chunk();
     let ledger = crate::ledger::Ledger::open(config, &scratch.world()).unwrap();
-    let version = fs::read(&file).ok().and_then(|bytes| bytes.first().copied());
+    let version = fs::read(&file)
+        .ok()
+        .and_then(|bytes| bytes.first().copied());
     ledger.flush(Flush::Shutdown);
     drop(ledger);
     assert_eq!(version, Some(4), "the open didn't keep the rc8 crash state");
@@ -3435,7 +3490,8 @@ fn a_checkpoint_after_a_failed_log_sync_keeps_the_crash_state_through_a_power_lo
     };
     let (ours, own) = crash_state_with_a_place_of_its_own(&config);
     let store = ours.storage();
-    let open = |world: &std::path::Path| crate::ledger::Ledger::open(config.clone(), world).unwrap();
+    let open =
+        |world: &std::path::Path| crate::ledger::Ledger::open(config.clone(), world).unwrap();
     let clean = open(&ours.world());
     census_chunk(&clean, 4, Pass::Load, 34);
     census_chunk(&clean, 5, Pass::Save, 34);
@@ -3464,7 +3520,12 @@ fn a_checkpoint_after_a_failed_log_sync_keeps_the_crash_state_through_a_power_lo
         let written = fs::metadata(&log).unwrap().len();
         assert!(written > synced, "{step}: nothing unsynced to lose");
         // The power loss: the old log as far as a sync confirmed it.
-        fs::OpenOptions::new().write(true).open(&log).unwrap().set_len(synced).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&log)
+            .unwrap()
+            .set_len(synced)
+            .unwrap();
         let recovered = open(&world);
         assert!(
             recovered.restores(&own),
@@ -3535,7 +3596,11 @@ fn a_crash_state_restored_apart_from_its_store_is_dropped() {
     later.census(&Census {
         tick: 20,
         pass: Pass::Save,
-        place: Place::Chunk { dim: 0, cx: -2, cz: 4 },
+        place: Place::Chunk {
+            dim: 0,
+            cx: -2,
+            cz: 4,
+        },
         held: &[diamond(
             5,
             Location::Block {
@@ -3806,7 +3871,11 @@ fn two_live_copies_of_a_stack_the_crash_gave_back_are_the_crash() {
             alerts.iter().all(|alert| alert.post_crash != saved_first),
             "saved first: {saved_first}: {alerts:?}"
         );
-        assert_eq!(standing(&*after), [(id, true)], "saved first: {saved_first}");
+        assert_eq!(
+            standing(&*after),
+            [(id, true)],
+            "saved first: {saved_first}"
+        );
         after.flush(Flush::Shutdown);
     }
 }

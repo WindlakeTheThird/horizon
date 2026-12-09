@@ -6232,11 +6232,13 @@ fn write_dats_durable_with(
     let mut folders: Vec<(PathBuf, Vec<usize>)> = Vec::new();
     for (i, entry) in staged.into_iter().enumerate() {
         let (path, temporary) = entry.expect("every file is staged");
-        let placed = temporary.and_then(|temporary| {
-            put_in_place(&path, &temporary).map_err(|e| e.to_string())
-        });
+        let placed = temporary
+            .and_then(|temporary| put_in_place(&path, &temporary).map_err(|e| e.to_string()));
         if placed.is_ok() {
-            match folders.iter_mut().find(|(sample, _)| sample.parent() == path.parent()) {
+            match folders
+                .iter_mut()
+                .find(|(sample, _)| sample.parent() == path.parent())
+            {
                 Some((_, members)) => members.push(i),
                 None => folders.push((path.clone(), vec![i])),
             }
@@ -6293,7 +6295,9 @@ mod durable_batch_tests {
     /// thread limit) leave their files to the calling thread: every file still lands, no panic.
     #[test]
     fn a_batch_lands_whole_when_its_helpers_cannot_start() {
-        assert!(write_dats_durable_with(Vec::new(), |_| panic!("no helper for nothing")).is_empty());
+        assert!(
+            write_dats_durable_with(Vec::new(), |_| panic!("no helper for nothing")).is_empty()
+        );
         let dir = std::env::temp_dir().join(format!("durable-refused-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
