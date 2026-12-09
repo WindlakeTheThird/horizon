@@ -120,7 +120,7 @@ impl Game<'_> {
                     }
                 }
             });
-            if let Some(provenance) = provenance.as_deref_mut() {
+            if let Some(provenance) = provenance {
                 let players: Vec<_> = (sealed.into_iter())
                     .filter_map(|(conn, held)| {
                         guests.iter().find(|g| g.conn == conn).map(|g| (g, held))
