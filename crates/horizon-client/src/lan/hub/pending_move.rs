@@ -15,6 +15,7 @@
 //! correction a veto sends is not heard either.
 
 use super::{HostEvent, Hub};
+use crate::lan::guest::GuestMove;
 
 /// How many ticks a report may stay pending, the tick it was held at the first of them: it can be
 /// ruled on up to the 20th tick, and the 21st finds it out of time, dropped with the correction and
@@ -244,7 +245,12 @@ impl Hub {
                     yaw: g.yaw,
                 });
             }
-            g.moves.push((moved, on_ground));
+            g.moves.push(GuestMove {
+                from: g.previous_position,
+                to,
+                on_ground,
+                rests_on_ground: stands,
+            });
             g.known_movement = moved;
             g.movement_this_tick = true;
             g.yaw = yaw;

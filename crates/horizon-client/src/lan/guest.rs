@@ -163,6 +163,21 @@ impl InboxItem {
     }
 }
 
+/// A committed move still waiting for the guest body tick. The exact endpoints let an
+/// anticheat correction retain the part of the queue that ends at its trusted position.
+pub struct GuestMove {
+    pub from: [f64; 3],
+    pub to: [f64; 3],
+    pub on_ground: bool,
+    pub rests_on_ground: bool,
+}
+
+impl GuestMove {
+    pub fn delta(&self) -> [f64; 3] {
+        std::array::from_fn(|axis| self.to[axis] - self.from[axis])
+    }
+}
+
 pub struct Guest {
     /// Identity generation and journal binding travel with the actual player record.
     pub residency: crate::join_seq::residency::member::Member,
@@ -518,9 +533,8 @@ pub struct Guest {
     pub inbox: VecDeque<InboxItem>,
     pub joined_tick: u64,
     pub ticks: u64,
-    /// The moves accepted since the game last looked (movement, on ground),
-    /// for ServerPlayer.doCheckFallDamage.
-    pub moves: Vec<([f64; 3], bool)>,
+    /// The moves accepted since the game last looked, for ServerPlayer.doCheckFallDamage.
+    pub moves: Vec<GuestMove>,
     /// Whether the guest was on the ground before the first of `moves`.
     pub moves_from_ground: bool,
     /// `ServerPlayer.lastKnownClientMovement`: the last move accepted from

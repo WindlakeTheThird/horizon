@@ -93,7 +93,12 @@ fn launch(case: Case) -> Outcome {
                     g.position = case.at_use;
                     if moved != [0.0; 3] {
                         g.moves_from_ground = g.on_ground;
-                        g.moves.push((moved, case.on_ground));
+                        g.moves.push(horizon_client::lan::guest::GuestMove {
+                            from: case.before,
+                            to: case.at_use,
+                            on_ground: case.on_ground,
+                            rests_on_ground: false,
+                        });
                     }
                 })
                 .unwrap();

@@ -3682,7 +3682,12 @@ fn blatant_setback_discards_unconsumed_movement() {
         g.position = reported;
         g.previous_position = trusted;
         g.first_good = trusted;
-        g.moves.push(([1.25, 0.0, 0.0], false));
+        g.moves.push(crate::lan::guest::GuestMove {
+            from: trusted,
+            to: reported,
+            on_ground: false,
+            rests_on_ground: false,
+        });
         g.moves_from_ground = true;
         g.known_movement = [1.25, 0.0, 0.0];
         g.movement_this_tick = true;
@@ -3726,6 +3731,62 @@ fn blatant_setback_discards_unconsumed_movement() {
     tick_guest_move(&mut hub, &mut world, next, 1);
     assert_eq!(hub.guests[0].position, next);
     assert!(hub.guests[0].awaiting_teleport.is_none());
+}
+
+#[test]
+fn blatant_setback_keeps_the_accepted_prefix() {
+    use crate::lan::prediction::Over;
+
+    let (mut hub, _rx) = hub_with_a_guest();
+    let mut config = horizon_anticheat::Config {
+        log: String::new(),
+        strikes: String::new(),
+        ..horizon_anticheat::Config::default()
+    };
+    config.blatant.setback = 1.0;
+    hub.anticheat = Some(Box::new(crate::lan::anticheat::Anticheat::new(config)));
+    hub.guests.update(0, |g| g.load_timeout = 0);
+
+    let conn = hub.guests[0].conn;
+    let [x, y, z] = hub.guests[0].position;
+    let anchor = [x + 0.125, y, z];
+    let reported = [x + 0.25, y, z];
+    let mut world = floor_at(0);
+    hub.guests.inbox_mut(0).unwrap().extend([
+        crate::lan::guest::InboxItem::uncredited(S::MovePlayerPos(play::MovePlayerPos {
+            x: anchor[0],
+            y,
+            z,
+            flags: 1,
+        })),
+        crate::lan::guest::InboxItem::uncredited(S::ClientTickEnd(
+            horizon_protocol::packets::Empty,
+        )),
+    ]);
+    tick_guest_move(&mut hub, &mut world, reported, 0);
+    assert_eq!(hub.guests[0].position, reported);
+    assert_eq!(hub.guests[0].moves.len(), 2);
+
+    let rejected = Over {
+        gross: 1,
+        gross_from: Some(anchor),
+        ..Over::default()
+    };
+    hub.anticheat_prediction(conn, &rejected, reported, "minecraft:overworld", "none");
+
+    let guest = &hub.guests[0];
+    assert_eq!(guest.position, anchor);
+    let [accepted] = guest.moves.as_slice() else {
+        panic!("expected exactly the accepted prefix");
+    };
+    assert_eq!(accepted.from, [x, y, z]);
+    assert_eq!(accepted.to, anchor);
+    assert_eq!(accepted.delta(), [0.125, 0.0, 0.0]);
+    assert!(accepted.on_ground);
+    assert!(!guest.moves_from_ground);
+    assert!(guest.on_ground);
+    assert_eq!(guest.known_movement, [0.125, 0.0, 0.0]);
+    assert!(!guest.movement_this_tick);
 }
 
 #[test]

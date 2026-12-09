@@ -615,7 +615,16 @@ impl Replay {
                 && tick.position.is_some()
                 && (gross_ground || gross_air || beyond)
             {
-                self.count_gross(&mut over, played, gross_air || beyond, agreed_before);
+                // General Prediction may already have advanced the agreement on this tick.
+                let from = *self.gross_from.get_or_insert(agreed_before);
+                self.gross_quiet = 0;
+                over.gross += 1;
+                over.gross_air |= gross_air || beyond;
+                over.moved = true;
+                over.gross_from = Some([from.x, from.y, from.z]);
+                if over.gross_worst.is_none_or(|worst| offset > worst.offset) {
+                    over.gross_worst = Some(played);
+                }
             } else {
                 self.gross_quiet = self.gross_quiet.saturating_add(1);
                 if self.gross_quiet >= 20 {
@@ -632,22 +641,6 @@ impl Replay {
             };
         }
         Some(over)
-    }
-
-    fn count_gross(&mut self, over: &mut Over, played: Played, air: bool, agreed_before: Vec3) {
-        // The general tolerance may have advanced the agreement on this same tick.
-        let from = *self.gross_from.get_or_insert(agreed_before);
-        self.gross_quiet = 0;
-        over.gross += 1;
-        over.gross_air |= air;
-        over.moved = true;
-        over.gross_from = Some([from.x, from.y, from.z]);
-        if over
-            .gross_worst
-            .is_none_or(|worst| played.offset > worst.offset)
-        {
-            over.gross_worst = Some(played);
-        }
     }
 
     /// The ticks just caught up landed off for a reason the replay can't play yet: they count for
@@ -1490,34 +1483,32 @@ mod tests {
         let Some(fixture) = crate::test_fixtures::vanilla() else {
             return;
         };
-        let trusted = Vec3::new(20.5, 5.0, 20.5);
-        let body = PlayerMotion::new(&fixture.motion, trusted).unwrap();
-        let restart = Restart {
-            at: [trusted.x, trusted.y, trusted.z],
-            kept_motion: false,
-            ended: 0,
-            changed: 0,
-        };
+        let start = [20.5, 5.0, 20.5];
+        let trusted = [20.625, 5.0, 20.5];
+        let reported = [20.875, 5.0, 20.5];
+        let body =
+            PlayerMotion::new(&fixture.motion, Vec3::new(start[0], start[1], start[2])).unwrap();
+        let mut record = Record::default();
+        record.teleported(start, false);
+        let restart = record.take_restart().unwrap();
         let mut replay = Replay::new(&body, &restart);
-        // The general prediction tolerance may consider a tick in bounds, while
-        // the independent Blatant check has classified it as gross.
-        replay.agreed.x += 1.25;
-        let mut over = Over::default();
-        let played = Played {
-            offset: 1.25,
-            candidate: 0,
-            ground: true,
-            off: [1.25, 0.0, 0.0],
-            moved: 1.25,
-            client: [1.25, 0.0, 0.0],
-            state: Played::GROUND,
-            input: 0,
-            at: [replay.agreed.x, trusted.y, trusted.z],
-            velocity: [0.0; 3],
-        };
-        replay.count_gross(&mut over, played, false, trusted);
-        assert_eq!(over.gross_from, Some(restart.at));
-        assert_eq!(replay.agreed(), played.at);
+        record.moved(Some(trusted), None, 1);
+        record.tick_end(1, false);
+        record.moved(Some(reported), None, 1);
+        record.tick_end(1, false);
+
+        // A simplified model that agrees with the first normal step but misses the second.
+        // General Prediction is off, and Blatant still needs its own pre-flag position.
+        let over = replay
+            .catch_up_with(&record, &body, f64::INFINITY, 0.25, |body, _, _| {
+                body.ground.on_ground = true;
+                body.position.x = trusted[0];
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(over.gross, 1);
+        assert_eq!(over.gross_from, Some(trusted));
+        assert_eq!(replay.agreed(), reported);
     }
 
     /// A stone floor with its top at y 5 and air over it.

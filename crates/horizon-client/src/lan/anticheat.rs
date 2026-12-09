@@ -503,7 +503,7 @@ impl Hub {
         let g = &self.guests[i];
         !g.on_ground
             && (g.motion.as_ref().is_some_and(|m| m.fall_distance > 0.0)
-                || g.moves.iter().any(|(moved, _)| moved[1] < 0.0))
+                || g.moves.iter().any(|m| m.to[1] < m.from[1]))
     }
 
     /// Whether something at `to` can hold guest `i` up; None: not judged. Only blocks that can't hold
@@ -753,18 +753,31 @@ impl Hub {
             if check == Check::Blatant
                 && let Some(back) = back
             {
-                // Replay runs before the body consumes its moves. Its rejected path must
-                // not drive fall damage, exhaustion or section walks from the corrected position.
+                // The body still needs the accepted path through the setback point.
+                // Choose the first matching boundary so a return to the same position
+                // does not retain a later path through the rejected position.
                 self.guests.update(i, |g| {
-                    g.on_ground = if g.moves.is_empty() {
-                        back == g.position && g.on_ground
+                    let at_start = g.moves.first().is_some_and(|m| m.from == back);
+                    let stationary = g.moves.is_empty() && g.position == back;
+                    let keep = if at_start {
+                        0
                     } else {
-                        back == g.first_good && g.moves_from_ground
+                        g.moves
+                            .iter()
+                            .position(|m| m.to == back)
+                            .map_or(0, |i| i + 1)
                     };
-                    g.moves.clear();
-                    g.known_movement = [0.0; 3];
+                    g.moves.truncate(keep);
+                    if let Some(last) = g.moves.last() {
+                        g.on_ground = last.on_ground;
+                        g.rests_on_ground = last.rests_on_ground;
+                        g.known_movement = last.delta();
+                    } else {
+                        g.on_ground = at_start && g.moves_from_ground || stationary && g.on_ground;
+                        g.rests_on_ground = stationary && g.rests_on_ground;
+                        g.known_movement = [0.0; 3];
+                    }
                     g.movement_this_tick = false;
-                    g.rests_on_ground = false;
                     g.client_is_floating = false;
                 });
             }
