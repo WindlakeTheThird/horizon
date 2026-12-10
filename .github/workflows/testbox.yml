@@ -68,8 +68,13 @@ jobs:
           key: ${{ github.repository }}-verify-test-own
           path: ~/horizon-target
           commit: false
+      # The CLI's sync then runs `git reset --hard` on the checkout, which rewrites (and so dates now) every file whose
+      # dates differ from Git's index: refreshing the index after source_mtimes.py keeps main's dates on unchanged
+      # files, which otherwise all look edited and the session rebuilds every workspace crate (454 s on 2026-12-10).
       - name: Build in it, rebuilding only what changed
-        run: tools/ci/build_folder.sh ~/horizon-target
+        run: |
+          tools/ci/build_folder.sh ~/horizon-target
+          git update-index -q --refresh
       # Commands arrive over SSH: they see neither GITHUB_ENV (later steps only) nor ~/.bashrc (interactive shells
       # only), but Cargo reads $CARGO_HOME/config.toml in any shell. The repository's .cargo/config.toml wins for keys
       # both set; it sets neither target-dir nor these [env] keys, and its build.rustflags is replaced (not joined) by
