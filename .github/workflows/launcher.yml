@@ -88,7 +88,9 @@ on:
         type: boolean
         default: false
       macos_on_intel:
-        description: With hosted_macos, build both macOS launchers on hosted Intel Macs (Apple Silicon cross-compiled, not run)
+        description: >-
+          With hosted_macos, build both macOS launchers on hosted Intel Macs (Apple Silicon cross-compiled, not run)
+          and release this commit without waiting for its checks: confirm they passed but for macOS first
         type: boolean
         default: false
 
