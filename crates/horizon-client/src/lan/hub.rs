@@ -433,6 +433,7 @@ pub struct Hub {
     pub entity_colliders: Vec<horizon_core::geometry::Aabb>,
     /// The anticheat, when `server.toml` turns it on (dedicated servers).
     pub anticheat: Option<Box<super::anticheat::Anticheat>>,
+    pub(super) provenance: Option<Box<super::provenance::ProvenanceHost>>,
     /// The chat filter, when `server.toml` turns it on (dedicated servers).
     pub chat_filter: Option<Box<dyn horizon_server_files::chat_guard::ChatGuard>>,
     /// The far ring, when `server.toml`'s `max_view_distance` turns it on (dedicated servers).
@@ -868,6 +869,7 @@ impl Hub {
             movement_checks: (true, true),
             entity_colliders: Vec::new(),
             anticheat: None,
+            provenance: None,
             chat_filter: None,
             far: None,
             singleplayer_owner: None,
@@ -2239,6 +2241,7 @@ impl Hub {
     /// Whether vanilla's command tree has a command of this name.
     pub fn vanilla_command(&self, name: &str) -> bool {
         self.sync.commands.as_ref().is_some_and(|t| t.has(name))
+            || (name == "antidupe" && self.provenance_on())
     }
 
     /// The key [`Hub::set_mod_commands`] last had: the game compares it
@@ -2272,11 +2275,19 @@ impl Hub {
         match &self.sync.commands {
             Some(tree) => {
                 let dedicated = !self.config.integrated;
+                let mut extra = super::commands::with_session_tools(&self.mod_commands.0);
+                if let Some(sink) = self.provenance() {
+                    super::commands::with_provenance_tools(
+                        &mut extra,
+                        sink.alert_level().max(1),
+                        self.quarantine_enabled(),
+                    );
+                }
                 tree.packet_with_features(
                     permission,
                     dedicated,
                     &self.sync.builtin,
-                    &super::commands::with_session_tools(&self.mod_commands.0),
+                    &extra,
                     &self.sync.features,
                     &self.rule_registry,
                 )
@@ -2370,11 +2381,15 @@ impl Hub {
             g.teleport_tick = ticks;
             g.held_ticket_chunk = Some(g.ticket_chunk()); // teleport has no move
             g.pending_move = None;
+            g.movement_boundary = None;
             if let Some(p) = position {
                 g.position = p;
                 (g.previous_position, g.first_good) = (p, p); // connection.resetPosition
             }
             g.last_reported = (g.position, [g.yaw, g.pitch]);
+            // A launch's path starts where its release found the player: after a teleport the
+            // hub has none to follow (the replay judges what is left of the spin).
+            g.riptide_launch = None;
             g.teleport_counter = (g.teleport_counter + 1) & 0x7FFF_FFFF;
             let id = g.teleport_counter;
             g.awaiting_teleport = Some((id, g.position));
@@ -4842,14 +4857,58 @@ impl Hub {
                 // (lunge_motion, every jump phase).
                 S::PlayerAction(p) => {
                     let stab = p.action == 8;
+                    // RELEASE_USE_ITEM, for the prediction's record: in the tick being heard.
+                    // SWAP_ITEM_WITH_OFFHAND gives the hand in use the other's item, and the client
+                    // goes on using only the same item (`LivingEntity.updatingUsingItem`).
+                    let swapped = |g: &Guest| {
+                        let main = g.inventory.get(g.selected).and_then(Option::as_ref);
+                        main.map(|s| &s.item) != g.offhand.as_ref().map(|s| &s.item)
+                    };
+                    self.guests.update(i, |g| {
+                        let stops = p.action == 6 || (p.action == 7 && swapped(g));
+                        if g.heard_use.is_some() && stops {
+                            g.heard_use = None;
+                            if let Some(record) = g.record.as_mut() {
+                                record.released();
+                            }
+                        }
+                    });
                     events.push(HostEvent::Packet(conn, Box::new(S::PlayerAction(p))));
                     *held = !stab && self.move_queued(i);
                 }
                 // handleUseItem uses the player's position and known movement now:
                 // a later move must not overtake a throw before the game runs it.
                 S::UseItem(p) => {
+                    let (off_hand, sequence) = (p.hand == 1, p.sequence);
                     events.push(HostEvent::Packet(conn, Box::new(S::UseItem(p))));
+                    self.guests.update(i, |g| {
+                        g.heard_use = Some(off_hand);
+                        if let Some(record) = g.record.as_mut() {
+                            record.used(sequence);
+                        }
+                    });
                     *held = self.move_queued(i);
+                }
+                // handleSetCarriedItem is the game's. For the prediction's record: a main-hand use
+                // stops on the client where the new slot holds another item, in the tick being
+                // heard.
+                S::SetCarriedItem(p) => {
+                    self.guests.update(i, |g| {
+                        let item = |slot: usize| {
+                            let stack = g.inventory.get(slot).and_then(Option::as_ref);
+                            stack.map(|s| s.item.clone())
+                        };
+                        let to = usize::try_from(p.slot).ok();
+                        if g.heard_use == Some(false)
+                            && to.is_some_and(|to| item(to) != item(g.selected))
+                        {
+                            g.heard_use = None;
+                            if let Some(record) = g.record.as_mut() {
+                                record.released();
+                            }
+                        }
+                    });
+                    events.push(HostEvent::Packet(conn, Box::new(S::SetCarriedItem(p))));
                 }
                 // handleUseItemOn is the game's too, and BlockItem.canPlace checks
                 // the player's box where they clicked from (Level.isUnobstructed), as
@@ -5005,16 +5064,23 @@ impl Hub {
             if g.vehicle.is_some() {
                 (g.yaw, g.pitch) = (yaw, pitch);
                 g.release_tickets();
-                return std::ops::ControlFlow::Break(false);
+                return std::ops::ControlFlow::Break((false, None));
             }
             let d = [0, 1, 2].map(|k| to[k] - g.first_good[k]);
             let moved = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+            // A launch's look is the one its own move, the first after the release, came with, as
+            // the replay takes it.
+            if let Some(launch) = g.riptide_launch.as_mut()
+                && launch.look.is_none()
+            {
+                launch.look = Some(crate::lan::prediction::launch::view(yaw, pitch));
+            }
             if g.sleeping {
                 if moved > 1.0 {
                     (g.yaw, g.pitch) = (yaw, pitch);
-                    return std::ops::ControlFlow::Break(true);
+                    return std::ops::ControlFlow::Break((true, None));
                 }
-                return std::ops::ControlFlow::Break(false);
+                return std::ops::ControlFlow::Break((false, None));
             }
             // TickRateManager.runsNormally: not frozen (a frozen game's steps
             // are not counted either; Horizon's hub does not see them).
@@ -5052,7 +5118,23 @@ impl Hub {
                             horizon_core::java_number::double_to_string(d[1]),
                             horizon_core::java_number::double_to_string(d[2])
                         )));
-                        return std::ops::ControlFlow::Break(true);
+                        let post_tp_lag = g.loading
+                            || (g.teleport_tick > 0
+                                && self.ticks.saturating_sub(g.teleport_tick) <= 400
+                                && g.pings.lock().is_ok_and(|p| p.len() >= 20));
+                        // A Riptide launch the packets told of goes this far when its ticks
+                        // are heard together: vanilla's limit still sends it back, but where it
+                        // went the way the launch takes it, it is no jump that no one can make.
+                        let launched = g
+                            .riptide_launch
+                            .zip(g.record.as_deref())
+                            .is_some_and(|(l, r)| l.explains(r.ended(), to));
+                        let blatant = if post_tp_lag || launched {
+                            None
+                        } else {
+                            blatant_moved_too_quickly(d, moved - expected, packets, g.fall_flying)
+                        };
+                        return std::ops::ControlFlow::Break((true, blatant));
                     }
                 }
             }
@@ -5060,8 +5142,17 @@ impl Hub {
         });
         let start = match begin {
             std::ops::ControlFlow::Continue(start) => start,
-            std::ops::ControlFlow::Break(resend) => {
-                if resend {
+            std::ops::ControlFlow::Break((resend, blatant)) => {
+                let handled = blatant
+                    .filter(|_| {
+                        self.anticheat
+                            .as_deref()
+                            .is_some_and(|ac| ac.config.runs(horizon_anticheat::Check::Blatant))
+                    })
+                    .is_some_and(|detail| {
+                        self.flag(i, horizon_anticheat::Check::Blatant, 15.0, &detail, events)
+                    });
+                if resend && !handled {
                     self.resend_teleport(i, None);
                 }
                 return;
@@ -5101,7 +5192,10 @@ impl Hub {
         // One it dropped again without a flag (standing still where one was dropped) counts.
         let hovers = !corrected && ctx.collision.is_some() && {
             let g = &self.guests[i];
-            to[1] - g.position[1] >= -0.03125
+            let chunk = ((to[0].floor() as i32) >> 4, (to[2].floor() as i32) >> 4);
+            !g.loading
+                && (g.sent_chunks.is_empty() || g.sent_chunks.contains(&chunk))
+                && to[1] - g.position[1] >= -0.03125
                 && !stands
                 && !g.spectator()
                 && !self.config.allow_flight
@@ -5113,6 +5207,7 @@ impl Hub {
                     .motion
                     .as_ref()
                     .is_some_and(|m| m.auto_spin_attack_ticks > 0)
+                && !Self::stands_on_solid_entity(to, g.dimensions().width, ctx.entities)
                 && self.no_blocks_around(i, to, ctx.world)
         };
         // Nor does one made where the client can't fall yet (`hover_excused`): it hovers until its
@@ -5168,6 +5263,17 @@ impl Hub {
             at[2] + half,
         ];
         no_blocks_in(world, lo, hi, &self.encoder)
+    }
+
+    /// Whether any solid stand-on entity (`canBeCollidedWith`: adult happy ghast, shulker,
+    /// boat or raft) supports a player whose feet are at `at`. Vanilla's `Entity.move`
+    /// collides with `getEntityCollisions` before `clientIsFloating` is evaluated;
+    /// `Hub::collide` checks blocks only, so standing on these entities in mid-air would
+    /// otherwise accumulate `above_ground_ticks` and kick for floating.
+    fn stands_on_solid_entity(at: [f64; 3], player_width: f32, entities: &[EntityState]) -> bool {
+        entities
+            .iter()
+            .any(|e| solid_entity_supports_feet(&e.kind, e.position, at, player_width))
     }
 
     /// `ServerGamePacketListenerImpl.forceSendPlayerSupportBlocks`: the blocks just under the
@@ -5492,6 +5598,19 @@ impl Hub {
         );
     }
 
+    /// The game dropped guest `i`'s replay for a new player: the recorder's window on the old one
+    /// ends there.
+    fn replay_dropped(&mut self, i: usize) {
+        let conn = self.guests[i].conn;
+        if let Some(r) = self
+            .anticheat
+            .as_deref_mut()
+            .and_then(|ac| ac.recorder.as_deref_mut())
+        {
+            r.replay_dropped(conn);
+        }
+    }
+
     /// PlayerList.respawn: back to `at` with a fresh start. The vanilla client waits on its
     /// level loading screen from the Respawn packet until the level info's "level chunks load
     /// start" event and the chunk under the player, so the packets follow vanilla's order.
@@ -5500,6 +5619,9 @@ impl Hub {
     pub fn respawn(&mut self, i: usize, at: [f64; 3], rotation: Option<[f32; 2]>, ctx: &TickCtx) {
         let info = self.spawn_info(i, 0, ctx.sea_level);
         self.close_container_for(i);
+        if self.guests[i].replay.is_some() {
+            self.replay_dropped(i);
+        }
         let id = self.guests.update(i, |g| {
             // The old player leaves its level with its chunks (ChunkMap.removeEntity).
             super::chunk_watch::unwatch_all(&mut self.chunk_watches, g);
@@ -5526,6 +5648,12 @@ impl Hub {
             g.above_ground_ticks = 0;
             g.loading_exempt_until = self.ticks + super::guest::LOADING_GRACE;
             g.unsent_exempt_until = self.ticks + super::guest::ARRIVAL_GRACE;
+            // The client's new player uses nothing (ClientPacketListener.handleRespawn): a Riptide
+            // charge, its launch and the use the hub heard were the dead one's.
+            (g.riptide_charge, g.riptide_launch, g.heard_use) = (None, None, None);
+            // Nor does it spin: the replay starts anew at the teleport that places it, without
+            // the old player's launch or the old ticks still unplayed.
+            g.replay = None;
             // ServerLevel.removePlayerImmediately: the dead player's
             // Entity.setRemoved (KILLED) stops its riding; the new player rides
             // nothing.
@@ -5680,6 +5808,9 @@ impl Hub {
         let info = self.spawn_info(i, portal_cooldown, ctx.sea_level);
         self.close_container_for(i);
         self.before_travel(i);
+        if self.guests[i].replay.is_some() {
+            self.replay_dropped(i);
+        }
         let left = self.guests[i].dimension.clone();
         self.guests.update(i, |g| {
             // Out of the old level with its chunks (ChunkMap.removeEntity).
@@ -5698,6 +5829,14 @@ impl Hub {
             g.center = None;
             // A mod's view centre named a chunk of the level left.
             g.view_center = None;
+            // The client's new player uses nothing (ClientPacketListener.handleRespawn, and the
+            // server's stopUsingItem after the change): a Riptide charge, its launch and the use
+            // the hub heard were the old one's.
+            (g.riptide_charge, g.riptide_launch, g.heard_use) = (None, None, None);
+            // Nor does it spin: the replay starts anew at the teleport that places it, without
+            // the old player's launch or the old ticks still unplayed (the recorder's keyframe in
+            // the new level has none).
+            g.replay = None;
             g.yaw = yaw;
             if let Some(pitch) = pitch {
                 g.pitch = pitch;
@@ -6048,3 +6187,241 @@ pub(crate) fn stonecutter_table(
 
 #[cfg(test)]
 mod tests;
+
+fn solid_entity_supports_feet(
+    kind: &str,
+    entity_pos: [f64; 3],
+    at: [f64; 3],
+    player_width: f32,
+) -> bool {
+    let (half, top_lo, top_hi) = if kind == "minecraft:happy_ghast" {
+        (2.0, 4.0, 4.0)
+    } else if kind == "minecraft:shulker" {
+        // A peeking shulker extends up to +0.5 blocks.
+        (0.5, 1.0, 1.5)
+    } else if kind.ends_with("boat") || kind.ends_with("raft") {
+        (0.6875, 0.5625, 0.5625)
+    } else {
+        return false;
+    };
+    let reach = f64::from(player_width) / 2.0 + half + 0.0625;
+    (at[0] - entity_pos[0]).abs() <= reach
+        && (at[2] - entity_pos[2]).abs() <= reach
+        && at[1] >= entity_pos[1] + top_lo - 0.15
+        && at[1] <= entity_pos[1] + top_hi + 0.55
+}
+
+#[cfg(test)]
+mod solid_entity_floating_tests {
+    use super::solid_entity_supports_feet;
+
+    #[test]
+    fn solid_entity_supports_feet_covers_happy_ghast_shulker_boat_and_raft() {
+        assert!(solid_entity_supports_feet(
+            "minecraft:happy_ghast",
+            [10.0, 100.0, 20.0],
+            [10.0, 104.0, 20.0],
+            0.6
+        ));
+        assert!(solid_entity_supports_feet(
+            "minecraft:happy_ghast",
+            [10.0, 100.0, 20.0],
+            [12.2, 104.0, 22.2],
+            0.6
+        ));
+        assert!(!solid_entity_supports_feet(
+            "minecraft:happy_ghast",
+            [10.0, 100.0, 20.0],
+            [10.0, 106.0, 20.0],
+            0.6
+        ));
+        assert!(!solid_entity_supports_feet(
+            "minecraft:happy_ghast",
+            [10.0, 100.0, 20.0],
+            [15.0, 104.0, 20.0],
+            0.6
+        ));
+
+        assert!(solid_entity_supports_feet(
+            "minecraft:shulker",
+            [0.0, 80.0, 0.0],
+            [0.0, 81.0, 0.0],
+            0.6
+        ));
+        assert!(solid_entity_supports_feet(
+            "minecraft:shulker",
+            [0.0, 80.0, 0.0],
+            [0.0, 81.5, 0.0],
+            0.6
+        ));
+        assert!(!solid_entity_supports_feet(
+            "minecraft:shulker",
+            [0.0, 80.0, 0.0],
+            [0.0, 83.0, 0.0],
+            0.6
+        ));
+
+        assert!(solid_entity_supports_feet(
+            "minecraft:oak_boat",
+            [5.0, 70.0, 5.0],
+            [5.0, 70.5625, 5.0],
+            0.6
+        ));
+        assert!(!solid_entity_supports_feet(
+            "minecraft:oak_boat",
+            [5.0, 70.0, 5.0],
+            [5.0, 73.0, 5.0],
+            0.6
+        ));
+
+        assert!(solid_entity_supports_feet(
+            "minecraft:bamboo_chest_raft",
+            [5.0, 70.0, 5.0],
+            [5.0, 70.5625, 5.0],
+            0.6
+        ));
+        assert!(!solid_entity_supports_feet(
+            "minecraft:zombie",
+            [0.0, 70.0, 0.0],
+            [0.0, 71.95, 0.0],
+            0.6
+        ));
+    }
+}
+
+/// Whether a rejected `moved too quickly!` packet is an impossible non-gliding vertical jump
+/// (such as a mace vclip) or an extreme teleport spoof (>20 blocks/packet) for `Check::Blatant`.
+fn blatant_moved_too_quickly(
+    d: [f64; 3],
+    excess_sq: f64,
+    packets: i32,
+    fall_flying: bool,
+) -> Option<String> {
+    if fall_flying {
+        return None;
+    }
+    let pkts = packets.max(1);
+    if d[1] >= 8.0 {
+        Some(format!(
+            "vertical jump exceeded limit (dx {:+.2} dy {:+.2} dz {:+.2}, {pkts} pkt)",
+            d[0], d[1], d[2]
+        ))
+    } else if excess_sq > 400.0 * f64::from(pkts) {
+        Some(format!(
+            "teleport distance exceeded limit (dx {:+.2} dy {:+.2} dz {:+.2}, {pkts} pkt)",
+            d[0], d[1], d[2]
+        ))
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod blatant_moved_too_quickly_tests {
+    use super::blatant_moved_too_quickly;
+
+    #[test]
+    fn flags_mace_vclip_and_extreme_teleport_but_ignores_ordinary_fast_bursts() {
+        // Exact mace vclip packet observed live (0.0, 22.0, 0.0) and fly step (0.0, 11.88, 0.0)
+        let vclip = blatant_moved_too_quickly([0.0, 22.0, 0.0], 484.0, 1, false);
+        assert!(
+            vclip
+                .as_deref()
+                .is_some_and(|s| s.contains("vertical jump"))
+        );
+        let fly_step = blatant_moved_too_quickly([0.0, 11.88, 0.0], 141.1, 1, false);
+        assert!(
+            fly_step
+                .as_deref()
+                .is_some_and(|s| s.contains("vertical jump"))
+        );
+        // Extreme coordinate spoof (12178, -64, 10720)
+        let tp = blatant_moved_too_quickly([12178.5, -64.0, 10720.7], 2.6e8, 1, false);
+        assert!(
+            tp.as_deref()
+                .is_some_and(|s| s.contains("teleport distance"))
+        );
+        // Ordinary ~10-15 block horizontal/downward lag bursts stay vanilla-only
+        assert!(blatant_moved_too_quickly([9.86, -1.81, -0.30], 100.6, 1, false).is_none());
+        assert!(blatant_moved_too_quickly([2.0, -1.4, -14.8], 225.0, 1, false).is_none());
+        // Fall-flying (elytra) is exempt
+        assert!(blatant_moved_too_quickly([0.0, 22.0, 0.0], 484.0, 1, true).is_none());
+    }
+
+    /// Any move the vanilla check refused, with any numbers: a gliding player's is never blatant;
+    /// a rise of 8 blocks or more always is, whatever else the move did; under that, only more
+    /// than 20 blocks a packet over what was expected; and no number breaks it (not a number,
+    /// infinity, a count of no packets or fewer).
+    #[test]
+    fn any_refused_move_is_judged_by_its_rise_then_its_distance() {
+        use crate::lan::fuzz_rng::{Rng, seeds, steps};
+        let odd = [
+            0.0,
+            7.999_999,
+            8.0,
+            25.0,
+            400.0,
+            400.000_001,
+            1.0e12,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ];
+        for seed in seeds(8) {
+            let mut rng = Rng::new(seed);
+            let (mut rises, mut far) = (0, 0);
+            for step in 0..steps(5000) {
+                let number = |rng: &mut Rng, span: f64| {
+                    if rng.chance(0.15) {
+                        rng.pick(&odd)
+                    } else {
+                        rng.range(-span, span)
+                    }
+                };
+                let d = [
+                    number(&mut rng, 40.0),
+                    number(&mut rng, 30.0),
+                    number(&mut rng, 40.0),
+                ];
+                let excess = number(&mut rng, 3000.0);
+                let packets = rng.below(9) as i32 - 2;
+                let at = format!("seed {seed}, step {step}: {d:?}, {excess}, {packets}");
+                assert!(
+                    blatant_moved_too_quickly(d, excess, packets, true).is_none(),
+                    "{at}"
+                );
+                let said = blatant_moved_too_quickly(d, excess, packets, false);
+                if d[1] >= 8.0 {
+                    rises += 1;
+                    assert!(said.is_some_and(|s| s.starts_with("vertical jump")), "{at}");
+                } else if excess > 400.0 * f64::from(packets.max(1)) {
+                    far += 1;
+                    assert!(
+                        said.is_some_and(|s| s.starts_with("teleport distance")),
+                        "{at}"
+                    );
+                } else {
+                    assert_eq!(said, None, "{at}");
+                }
+            }
+            assert!(
+                rises > 0 && far > 0,
+                "seed {seed}: {rises} rises, {far} far moves"
+            );
+            // A step up of 8 to 25 blocks, as the cheats take it: in any burst of packets.
+            for _ in 0..200 {
+                let d = [
+                    rng.range(-3.0, 3.0),
+                    rng.range(8.0, 25.0),
+                    rng.range(-3.0, 3.0),
+                ];
+                let packets = 1 + rng.below(5) as i32;
+                let said = blatant_moved_too_quickly(d, rng.range(0.0, 700.0), packets, false);
+                assert!(
+                    said.is_some_and(|s| s.starts_with("vertical jump")),
+                    "{d:?}"
+                );
+            }
+        }
+    }
+}

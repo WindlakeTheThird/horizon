@@ -2340,6 +2340,9 @@ impl Game<'_> {
         let Some(host) = &self.lan else {
             return false;
         };
+        if host.hub.provenance_on() && line.split_whitespace().next() == Some("antidupe") {
+            return false;
+        }
         if self
             .native_commands
             .level(line)
@@ -2365,7 +2368,10 @@ impl Game<'_> {
     /// usage is always allowed; a command no mod takes answers as vanilla's
     /// unknown command.
     pub(super) fn perform_native_console_command(&mut self, line: &str) -> bool {
-        if self.lan.is_none() || self.native_commands.level(line).is_none() {
+        if self.lan.is_none()
+            || self.native_commands.level(line).is_none()
+            || (self.provenance_on() && line.split_whitespace().next() == Some("antidupe"))
+        {
             return false;
         }
         self.as_console_in_overworld(|game| {
@@ -2922,6 +2928,7 @@ mod tests {
 
     fn stack(item: &str, count: u32) -> Option<ItemStack> {
         Some(ItemStack {
+            stack_id: horizon_core::provenance::StackId::NONE,
             item: item.into(),
             count,
             damage: 0,

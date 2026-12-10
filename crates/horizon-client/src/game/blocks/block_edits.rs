@@ -447,6 +447,7 @@ fn replace_block_entities(
                 .is_some_and(|e| e.fits(&now))
         {
             world.block_entities.remove(&(x, y, z));
+            world.clear_block_stack_id((x, y, z));
             if let Some(entity) = new_entity(&now) {
                 world.block_entities.insert((x, y, z), entity);
             }

@@ -25,6 +25,7 @@ mod profiles;
 /// A dedicated server with two operators online, for the console's tests.
 #[cfg(test)]
 pub(in crate::game) use profiles::save_all_command_tests::{server_with_two_operators, world};
+pub(in crate::game) mod provenance;
 mod raid;
 mod selector_bounds;
 mod summon;
@@ -1137,6 +1138,7 @@ impl Game<'_> {
             "fetchprofile" => self.cmd_fetchprofile(ctx),
             "publish" => self.cmd_publish(ctx),
             "unpublish" => self.cmd_unpublish(),
+            id if id.starts_with("antidupe.") => self.cmd_provenance(id, ctx),
             id if id.starts_with("modprofile.") => self.cmd_modprofile(id),
             "debug" => self.cmd_debug(ctx),
             "jfr" => self.cmd_jfr(ctx),
@@ -1291,6 +1293,7 @@ impl Game<'_> {
     /// ItemStack.getDisplayName of one `item` with no components.
     pub(super) fn item_display_name(&self, item: &str) -> Text {
         self.stack_display_name(&ItemStack {
+            stack_id: horizon_core::provenance::StackId::NONE,
             item: item.into(),
             count: 1,
             damage: 0,
@@ -1403,6 +1406,7 @@ impl Game<'_> {
         }
         // An air stack is empty: nothing is given (but the message still is).
         let empty = id == "minecraft:air";
+        let issuer = self.provenance_on().then(|| self.command_mint_actor());
         for &t in targets.iter().filter(|_| !empty) {
             // The player's UUID, which an item they could not hold is set to.
             let conn = match t {
@@ -1415,30 +1419,35 @@ impl Game<'_> {
                     .map(|g| horizon_client::lan::playerdata::uuid_ints(g.uuid)),
                 None => Some(self.level.ensure_player_uuid()),
             };
-            self.for_player(t, |g| {
-                let mut remaining = count;
-                while remaining > 0 {
-                    let size = remaining.min(max_stack);
-                    remaining -= size;
-                    g.give_acting_stack(
-                        ItemStack {
-                            item: id.as_str().into(),
-                            count: size as u32,
-                            damage,
-                            extra: extra.clone(),
-                        },
-                        uuid,
-                    );
-                }
-                // containerMenu.broadcastChanges: InventoryChangeTrigger
-                // (and its announcement) comes before the command's message.
-                if g.player.is_some() {
-                    g.check_inventory_trigger();
-                }
+            self.observe_give(conn, |game| {
+                game.for_player(t, |g| {
+                    let mut remaining = count;
+                    while remaining > 0 {
+                        let size = remaining.min(max_stack);
+                        remaining -= size;
+                        g.give_acting_stack(
+                            ItemStack {
+                                stack_id: horizon_core::provenance::StackId::NONE,
+                                item: id.as_str().into(),
+                                count: size as u32,
+                                damage,
+                                extra: extra.clone(),
+                            },
+                            uuid,
+                            issuer,
+                        );
+                    }
+                    // containerMenu.broadcastChanges: InventoryChangeTrigger
+                    // (and its announcement) comes before the command's message.
+                    if g.player.is_some() {
+                        g.check_inventory_trigger();
+                    }
+                })
             });
         }
         // The prototype stack: one item.
         let name = self.stack_display_name(&ItemStack {
+            stack_id: horizon_core::provenance::StackId::NONE,
             item: id.as_str().into(),
             count: 1,
             damage,
@@ -2604,6 +2613,7 @@ impl Game<'_> {
         if old != new {
             self.jukebox_removed(pos);
             self.world.block_entities.remove(&key);
+            self.world.clear_block_stack_id(key);
         }
         if strict {
             self.with_level(|b, level, ticks| {
@@ -2675,6 +2685,9 @@ impl Game<'_> {
                 Some(nbt) => self.load_block_entity_nbt(pos, nbt),
                 None => false,
             };
+            if loaded {
+                self.provenance_replaced_command_block(pos);
+            }
             if !placed && !loaded {
                 return Err(err("commands.setblock.failed", &[]));
             }
@@ -2928,6 +2941,9 @@ impl Game<'_> {
                             .nbt
                             .as_deref()
                             .is_some_and(|nbt| self.load_block_entity_nbt([x, y, z], nbt));
+                    if loaded {
+                        self.provenance_replaced_command_block([x, y, z]);
+                    }
                     if placed || loaded {
                         count += 1;
                         if !strict {
@@ -3109,7 +3125,7 @@ impl Game<'_> {
                             dest[2] + z - min[2],
                         ],
                         s,
-                        self.clone_block_payload((x, y, z)),
+                        self.clone_block_payload((x, y, z), moving),
                     ));
                 }
             }
@@ -3132,7 +3148,7 @@ impl Game<'_> {
             if self.clone_writable(to) && Some(s) != barrier {
                 count += 1;
             }
-            self.apply_clone_payload(to, payload);
+            self.apply_clone_payload(to, payload, moving);
         }
         // LevelTicks.copyAreaFrom: the block ticks pending anywhere in the
         // source box go to the same offset in the destination, before the
@@ -3622,13 +3638,18 @@ impl Game<'_> {
             .iter()
             .map(|s| s.as_ref().is_some_and(|s| self.stack_matches(predicate, s)))
             .collect();
+        let provenance = !counting && self.provenance_player_destruction_on();
+        let mut cleared = Vec::new();
+        let inventory_len = self.inventory.len();
+        let armor_len = self.armor.len();
+        let grid_len = self.craft_grid.len();
         let mut slots: Vec<&mut Option<ItemStack>> = Vec::new();
         slots.extend(self.inventory.iter_mut());
         slots.extend(self.armor.iter_mut().rev());
         slots.push(&mut self.offhand);
         slots.extend(self.craft_grid.iter_mut());
         slots.push(&mut self.carried);
-        for (slot, matches) in slots.into_iter().zip(matching) {
+        for (index, (slot, matches)) in slots.into_iter().zip(matching).enumerate() {
             if !matches {
                 continue;
             }
@@ -3641,6 +3662,24 @@ impl Game<'_> {
             removed += take;
             if !counting {
                 budget -= take;
+                if provenance && stack.count == take as u32 {
+                    let saved_slot = if index < inventory_len {
+                        index as u16
+                    } else {
+                        let equipment = index - inventory_len;
+                        if equipment < armor_len {
+                            100 + equipment as u16
+                        } else if equipment == armor_len {
+                            150
+                        } else if equipment == armor_len + 1 + grid_len {
+                            horizon_client::lan::provenance::CURSOR_SLOT
+                        } else {
+                            horizon_client::lan::provenance::CURSOR_SLOT
+                                + (equipment - armor_len) as u16
+                        }
+                    };
+                    cleared.push((saved_slot, stack.clone()));
+                }
                 stack.count -= take as u32;
                 if stack.count == 0 {
                     *slot = None;
@@ -3649,6 +3688,9 @@ impl Game<'_> {
                     break;
                 }
             }
+        }
+        for (slot, stack) in cleared {
+            self.provenance_record_gone(slot, stack, horizon_core::provenance::Destroy::Command);
         }
         removed
     }
