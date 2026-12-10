@@ -975,7 +975,13 @@ impl ItemStack {
             return;
         }
         edit(&mut self.stack_id);
-        if let Some(data) = self.extra.as_deref_mut() {
+        // Only a stack that holds stacks has ids inside its components: no copy of shared
+        // components for the rest.
+        let nested = self
+            .extra
+            .as_deref()
+            .is_some_and(|d| !d.container.is_empty() || !d.bundle_contents.is_empty());
+        if nested && let Some(data) = self.extra.as_mut().map(Arc::make_mut) {
             for (_, child) in &mut data.container {
                 child.edit_provenance(edit);
             }

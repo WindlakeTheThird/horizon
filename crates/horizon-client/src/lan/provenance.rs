@@ -660,7 +660,13 @@ impl<'a> View<'a> {
             max,
             origin,
         });
-        if let Some(data) = stack.extra.as_deref_mut() {
+        // Components are shared between clones (`Arc`): only a stack holding stacks is copied
+        // out to edit its children's ids.
+        let nested = stack
+            .extra
+            .as_deref()
+            .is_some_and(|d| !d.container.is_empty() || !d.bundle_contents.is_empty());
+        if nested && let Some(data) = stack.extra.as_mut().map(std::sync::Arc::make_mut) {
             for (index, child) in &mut data.container {
                 let at = if id.is_tracked() {
                     Location::Nested {

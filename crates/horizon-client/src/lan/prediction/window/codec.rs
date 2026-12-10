@@ -418,6 +418,7 @@ pub fn put_body(w: &mut W, body: &PlayerMotion) {
         ticks_frozen,
         leather_boots,
         freeze_immune,
+        breathes_under_water: _,
         burn_from_stepping_immune,
         old_position,
         server_copy,
