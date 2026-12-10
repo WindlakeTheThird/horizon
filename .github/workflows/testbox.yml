@@ -4,8 +4,9 @@
 # The CLI syncs unpushed local code to the runner and runs it over SSH, so the job runs code nobody reviewed. It
 # therefore runs only on testbox/* branches: on main or a tag it could write Actions cache entries release builds
 # restore, and on a branch another workflow builds (launcher-*) entries that a build holding a secret restores.
-# Its sticky disk is its own and is never saved: a saved one would hand a session's files to the next. No secrets,
-# no write permissions.
+# It mounts verify-test's build folder (ci.yml), which only main's pushes and the merge queue save, and never saves it
+# (commit: false): a session starts from main's build, and nothing it builds reaches that disk or the next session.
+# No secrets, no write permissions.
 name: testbox
 on:
   workflow_dispatch:
@@ -59,10 +60,12 @@ jobs:
       # As in ci.yml's verify parts: a default toolchain, so a bare `cargo` over SSH is the stable one.
       - name: Make stable the default toolchain
         run: rustup default stable
-      - name: Mount Testbox Cargo build folder
+      # verify-test's disk: the same runner size, checkout path, toolchain setup, target folder and rustflags (the mold
+      # flags below), so `cargo test --workspace --lib --bins --tests` here rebuilds only what the session changed.
+      - name: Mount main's Cargo build folder, never saved
         uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
         with:
-          key: ${{ github.repository }}-testbox-target
+          key: ${{ github.repository }}-verify-test-own
           path: ~/horizon-target
           commit: false
       - name: Build in it, rebuilding only what changed
