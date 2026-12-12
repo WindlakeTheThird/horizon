@@ -108,6 +108,23 @@ impl TryFrom<RequirementFields> for JarRequirement {
                 fields.jar.id
             ));
         }
+        let pinned = match fields.jar.url.as_deref() {
+            Some(url) => Some(checked_download_url(&fields.jar.id, url)?),
+            None => None,
+        };
+        let url = match fields.url.as_deref() {
+            Some(url) => Some(checked_download_url(&fields.jar.id, url)?),
+            None => None,
+        };
+        if let (Some(pinned), Some(top)) = (&pinned, &url)
+            && pinned != top
+        {
+            return Err(format!(
+                "jar {}: requirement url {top:?} does not match the jar's url {pinned:?}",
+                fields.jar.id
+            ));
+        }
+        let url = url.or(pinned);
         let unique: std::collections::BTreeSet<_> = fields.owners.iter().collect();
         if fields.owners.is_empty()
             || fields.owners.iter().any(|id| !super::valid_mod_id(id))
@@ -115,11 +132,13 @@ impl TryFrom<RequirementFields> for JarRequirement {
         {
             return Err(format!("invalid jar owners: {:?}", fields.owners));
         }
+        let mut jar = fields.jar;
+        jar.url = None;
         Ok(Self {
             owners: fields.owners,
-            jar: fields.jar,
+            jar,
             side: fields.side,
-            url: fields.url,
+            url,
         })
     }
 }
@@ -235,6 +254,16 @@ fn collect<'a, J: IntoIterator<Item = &'a JarRef>>(
                 }
                 if first.url.is_none() {
                     first.url = jar.url().map(str::to_owned);
+                } else if let Some(pinned) = jar.url()
+                    && first.url.as_deref() != Some(pinned)
+                {
+                    log::warn!(
+                        "jar {} ({}) is pinned at both {} and {}; keeping the first",
+                        jar.id(),
+                        jar.sha512(),
+                        first.url.as_deref().unwrap_or_default(),
+                        pinned
+                    );
                 }
                 if !first.owners.iter().any(|id| id == owner) {
                     first.owners.push(owner.to_owned());
@@ -303,6 +332,67 @@ pub fn missing_jars(
     Ok(missing)
 }
 
+/// A pinned download address: `https` to a public host, with no port and no user info.
+///
+/// The host is lowercased, so the address a manifest states is the host the downloader is
+/// allowed, however the URL parser later normalizes it. A local or private literal host
+/// (`localhost`, a loopback, RFC 1918, link-local or shared address) is refused: a manifest
+/// names a file on a web server, never a service on the player's own network. A DNS name that
+/// resolves to such an address cannot be told apart from a public one here, so the rule is
+/// about the host as written; the SHA-512 still decides which bytes are kept.
+fn checked_download_url(id: &str, url: &str) -> Result<String, String> {
+    let fail = || {
+        format!(
+            "jar {id}: url {url:?} must be https://<public-host>/<path>, with no port or user info"
+        )
+    };
+    if url.bytes().any(|b| b <= b' ' || b == 0x7f) || url.contains('\\') {
+        return Err(fail());
+    }
+    let rest = url.strip_prefix("https://").ok_or_else(fail)?;
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(end);
+    if authority.is_empty()
+        || authority.contains(['@', ':', '%', '_', '[', ']'])
+        || authority.split('.').any(|label| label.is_empty())
+    {
+        return Err(fail());
+    }
+    let host = authority.to_ascii_lowercase();
+    if refused_host(&host) {
+        return Err(format!(
+            "jar {id}: url {url:?} names a local or private host, not a web server"
+        ));
+    }
+    Ok(format!("https://{host}{tail}"))
+}
+
+/// Whether `host` (already lowercased) is this machine or a private network, as written.
+fn refused_host(host: &str) -> bool {
+    if host == "localhost" || host.ends_with(".localhost") {
+        return true;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.is_unspecified()
+                || (v4.octets()[0] == 100 && (64..128).contains(&v4.octets()[1]))
+        }
+        Ok(std::net::IpAddr::V6(v6)) => {
+            v6.is_loopback()
+                || v6.is_multicast()
+                || v6.is_unspecified()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+        Err(_) => false,
+    }
+}
+
 impl JarRef {
     /// The exact file's path in the supplied jar-cache directory.
     pub fn cache_path(&self, store: &Path) -> PathBuf {
@@ -340,22 +430,11 @@ impl JarRef {
     /// The address the exact file is downloaded from, for a file Modrinth's SHA-512 index
     /// does not carry (a CurseForge file, whose address a pack manifest states).
     ///
-    /// `https` with no port and no user info; the SHA-512 still decides which bytes are kept,
-    /// so the address never decides what is loaded.
+    /// `https` to a public host, with no port and no user info and no local or private literal
+    /// host (see `checked_download_url`); the SHA-512 still decides which bytes are kept, so
+    /// the address never decides what is loaded.
     pub fn with_url(mut self, url: String) -> Result<Self, String> {
-        url.strip_prefix("https://")
-            .map(|rest| {
-                let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-                &rest[..end]
-            })
-            .filter(|authority| !authority.is_empty() && !authority.contains(['@', ':']))
-            .ok_or_else(|| {
-                format!(
-                    "jar {}: url {url:?} must be https://<host>/<path>, with no port or user info",
-                    self.id
-                )
-            })?;
-        self.url = Some(url);
+        self.url = Some(checked_download_url(&self.id, &url)?);
         Ok(self)
     }
 
@@ -495,6 +574,38 @@ mod tests {
         let mut invalid = valid.clone();
         invalid["jar"]["sha512"] = serde_json::json!("A".repeat(128));
         assert!(serde_json::from_value::<JarRequirement>(invalid).is_err());
+        for url in [
+            "http://cdn.modrinth.com/x.jar",
+            "https://cdn.modrinth.com:8443/x.jar",
+            "https://user@cdn.modrinth.com/x.jar",
+        ] {
+            let mut invalid = valid.clone();
+            invalid["url"] = serde_json::json!(url);
+            assert!(
+                serde_json::from_value::<JarRequirement>(invalid).is_err(),
+                "{url}"
+            );
+        }
+        let mut pinned = valid.clone();
+        pinned["url"] = serde_json::json!("https://edge.forgecdn.net/files/1/2/x.jar");
+        let requirement: JarRequirement = serde_json::from_value(pinned.clone()).unwrap();
+        assert_eq!(
+            requirement.url.as_deref(),
+            Some("https://edge.forgecdn.net/files/1/2/x.jar")
+        );
+        // A requirement's two addresses must agree, and a pin carried on the jar alone is
+        // adopted as the requirement's, with the jar itself left url-free as `collect` writes it.
+        let mut disagree = pinned.clone();
+        disagree["jar"]["url"] = serde_json::json!("https://cdn.modrinth.com/x.jar");
+        assert!(serde_json::from_value::<JarRequirement>(disagree).is_err());
+        let mut on_jar = valid.clone();
+        on_jar["jar"]["url"] = serde_json::json!("https://edge.forgecdn.net/files/1/2/x.jar");
+        let requirement: JarRequirement = serde_json::from_value(on_jar).unwrap();
+        assert_eq!(
+            requirement.url.as_deref(),
+            Some("https://edge.forgecdn.net/files/1/2/x.jar")
+        );
+        assert_eq!(requirement.jar.url(), None);
         let mut invalid = valid;
         invalid["extra"] = serde_json::json!(true);
         assert!(serde_json::from_value::<JarRequirement>(invalid).is_err());
@@ -507,14 +618,37 @@ mod tests {
             "https://cdn.modrinth.com/data/x/versions/1/x.jar",
             "https://edge.forgecdn.net/files/1/2/x.jar",
             "https://mediafilez.forgecdn.net/files/1/2/x.jar",
+            "https://8.8.8.8/x.jar",
         ] {
             assert!(jar().with_url(url.into()).is_ok(), "{url}");
         }
+        // The host is lowercased, so the address stored is the host the downloader allows,
+        // however the URL parser later normalizes it; the path keeps its case.
+        let upper = jar()
+            .with_url("https://EDGE.ForgeCDN.net/Files/X.jar".into())
+            .unwrap();
+        assert_eq!(upper.url(), Some("https://edge.forgecdn.net/Files/X.jar"));
         for url in [
             "http://cdn.modrinth.com/x.jar",
             "https://cdn.modrinth.com:8443/x.jar",
             "https://user@cdn.modrinth.com/x.jar",
             "cdn.modrinth.com/x.jar",
+            "https://localhost/x.jar",
+            "https://build.localhost/x.jar",
+            "https://127.0.0.1/x.jar",
+            "https://127.1.2.3/x.jar",
+            "https://10.0.0.5/x.jar",
+            "https://172.16.0.1/x.jar",
+            "https://192.168.1.1/x.jar",
+            "https://169.254.169.254/latest/meta-data",
+            "https://100.64.0.1/x.jar",
+            "https://0.0.0.0/x.jar",
+            "https://[::1]/x.jar",
+            "https://edge%2ef.forgecdn.net/x.jar",
+            "https://edge_forgecdn.net/x.jar",
+            "https://edge..forgecdn.net/x.jar",
+            r"https:\edge.forgecdn.net\x.jar",
+            "https://edge.forgecdn.net/x y.jar",
         ] {
             assert!(jar().with_url(url.into()).is_err(), "{url}");
         }

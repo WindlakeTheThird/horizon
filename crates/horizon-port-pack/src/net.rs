@@ -65,7 +65,9 @@ pub(crate) fn get_from_hosts(url: &str, hosts: &[&str]) -> Result<Option<ureq::R
             "port-pack-no-redirect",
             spec_for(address).as_deref(),
             |proxy| {
-                let builder = ureq::AgentBuilder::new().redirects(0);
+                let builder = ureq::AgentBuilder::new()
+                    .redirects(0)
+                    .timeout_read(std::time::Duration::from_secs(30));
                 match proxy {
                     Some(proxy) => builder.proxy(proxy).build(),
                     None => builder.build(),
@@ -148,6 +150,19 @@ mod redirect_tests {
         ] {
             assert!(checked_url(url, &["cdn.modrinth.com"]).is_err());
         }
+        // Even allowed by name, a local or private literal host is refused (the URL parser has
+        // already normalized odd numeric forms to these).
+        for url in [
+            "https://localhost/a",
+            "https://127.0.0.1/a",
+            "https://10.0.0.5/a",
+            "https://192.168.1.1/a",
+            "https://169.254.169.254/a",
+            "https://[::1]/a",
+        ] {
+            let host = host_of(url).unwrap();
+            assert!(checked_url(url, &[host]).is_err(), "{url}");
+        }
         let mut count = 0;
         assert!(
             follow("https://cdn.modrinth.com/a", &["cdn.modrinth.com"], |_| {
@@ -186,10 +201,37 @@ fn checked_url(address: &str, hosts: &[&str]) -> Result<url::Url, String> {
         || url.port().is_some()
         || !url.username().is_empty()
         || url.password().is_some()
+        || url.host_str().is_some_and(refused_host)
     {
         return Err("Refused download URL outside allowed HTTPS hosts".into());
     }
     Ok(url)
+}
+
+/// Whether `host` (as the URL parser normalized it) is this machine or a private network:
+/// `localhost` names and names, loopback, RFC 1918, link-local and shared literal addresses.
+/// Defense in depth beside the manifest's own refusal, for a host a caller was handed rather
+/// than one a manifest pinned. A DNS name resolving to such an address is not caught here.
+fn refused_host(host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    if local(&host) {
+        return true;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => {
+            v4.is_private()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || (v4.octets()[0] == 100 && (64..128).contains(&v4.octets()[1]))
+        }
+        Ok(std::net::IpAddr::V6(v6)) => {
+            v6.is_multicast()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+        Err(_) => false,
+    }
 }
 
 /// The agent `url` is fetched with, built by `build` and then kept for the next request that names

@@ -6,7 +6,7 @@ use horizon_launcher::{
     jars::{self, Permission},
     launch::{self, Launch},
 };
-use horizon_platform::mod_package::manifest::JarRef;
+use horizon_platform::mod_package::manifest::JarRequirement;
 use std::{
     process::Command,
     sync::mpsc::{self, Sender},
@@ -45,7 +45,7 @@ pub fn client(
 
 /// Used only from background jobs: the UI owns the one complete-set prompt.
 pub fn with_consent<T>(tx: &Sender<Msg>, prepare: impl FnOnce(Permission<'_>) -> T) -> T {
-    let ask = |missing: &[&JarRef]| {
+    let ask = |missing: &[&JarRequirement]| {
         let (reply, answer) = mpsc::channel();
         let jars = missing.iter().map(|jar| (*jar).clone()).collect();
         tx.send(Msg::JarConsent { jars, reply }).is_ok() && answer.recv().unwrap_or(false)
@@ -55,23 +55,29 @@ pub fn with_consent<T>(tx: &Sender<Msg>, prepare: impl FnOnce(Permission<'_>) ->
 
 pub fn consent(
     window: AnyWindowHandle,
-    jars: Vec<JarRef>,
+    jars: Vec<JarRequirement>,
     reply: Sender<bool>,
     cx: &mut Context<crate::Launcher>,
 ) {
     let message = trf(
-        "Download {count} original Java jars from Modrinth?",
+        "Download {count} original Java jars?",
         &[("count", &jars.len().to_string())],
     );
     let mut detail = tr("Only assets and data are used; Java code is never run. Each file is checked against the manifest's SHA-512.").to_owned();
-    for jar in jars {
+    for requirement in &jars {
+        let jar = &requirement.jar;
+        let source = match requirement.url.as_deref() {
+            Some(url) => url.to_owned(),
+            None => tr("Modrinth (looked up by SHA-512)").to_owned(),
+        };
         detail.push_str("\n\n");
         detail.push_str(&trf(
-            "{id} {version}\nSHA-512: {hash}",
+            "{id} {version}\nSHA-512: {hash}\nFrom: {source}",
             &[
                 ("id", jar.id()),
                 ("version", jar.version()),
                 ("hash", jar.sha512()),
+                ("source", &source),
             ],
         ));
     }

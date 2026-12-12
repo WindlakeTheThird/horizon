@@ -277,10 +277,13 @@ sha512 = "…"
 url = "https://edge.forgecdn.net/files/1234/567/original_mod-6.0.10.jar"
 ```
 
-The scheme must be `https`, with no port and no user info; the manifest is refused otherwise. This keeps the
-address a plain file on a web server, not a request into whatever runs on the player's machine — it does not
-restrict which host, so a manifest may name any host it likes; the SHA-512 is what decides which bytes are kept. The address is not part of the file's identity: two mods listing the
-same `sha512` need not agree on it, and the first owner that names one supplies it for every owner.
+The scheme must be `https` to a public host, with no port and no user info; the manifest is refused otherwise, and
+the host is lowercased as written. Local and private literal hosts are refused too — `localhost` names, loopback,
+RFC 1918, link-local and shared addresses — so a manifest names a file on a web server, not a service on the
+player's own network. A DNS name that resolves to such an address cannot be told apart from a public one here, and
+any public host may be named; the SHA-512 is what decides which bytes are kept. The address is not part of the
+file's identity: two mods listing the same `sha512` need not agree on it, and the first owner that names one
+supplies it for every owner (a later, different address is logged and ignored).
 `cargo horizon-mod use-jar --url <https://…>` records it.
 
 Original jars stay in `<game home>/jars/<sha512>.jar`; no bytes are copied into a
@@ -300,11 +303,12 @@ strand: each whole mod can instead be refused, with the reason in its Mods scree
 every owner of a shared missing file.
 
 **When the launcher fetches.** The launcher fetches every jar the cache does not hold: one whose table names a
-`url` from that address, the rest from Modrinth by SHA-512. The player is asked before the first download, so a
-fetch never happens behind their back. Each file is written beside its destination and renamed only once its
-SHA-512 matches, nothing larger than 512 MiB is kept, and a transfer that takes longer than 15 minutes is
-abandoned. A pinned address allows its own host and no other: a redirect to a different host, to plain `http`,
-to a port or to a local service is refused before it is contacted. The game itself never downloads, so a jar
+`url` from that address, the rest from Modrinth by SHA-512. Before the first download the player is shown each
+file and the address it will come from — Modrinth, or the pinned one — and asked, so a fetch never happens behind
+their back. Each file is written beside its destination and renamed only once its SHA-512 matches, nothing larger
+than 512 MiB is kept, a server that sends nothing for 30 seconds is abandoned, and so is a transfer longer than
+15 minutes however slowly it drips. A pinned address allows its own host and no other: a redirect to a different host, to plain `http`
+or to a port is refused before it is contacted. The game itself never downloads, so a jar
 that cannot be fetched stays missing: the refusal above names it, the content mod owning it is refused, and the
 game goes on without it with the reason in its Mods screen panel.
 

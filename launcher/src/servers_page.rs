@@ -3482,7 +3482,7 @@ mod tests {
                 panic!("expected jar consent")
             };
             assert_eq!(jars.len(), 1);
-            assert_eq!(jars[0].id(), "fixture");
+            assert_eq!(jars[0].jar.id(), "fixture");
             reply.send(false).unwrap();
             assert!(job.join().unwrap().is_err());
             assert!(!root.path().join("ran").exists());

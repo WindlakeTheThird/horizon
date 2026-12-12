@@ -86,8 +86,13 @@ fn a_jar_that_pins_a_url_is_downloaded_from_it_after_consent() {
     prepare_with(
         &home.0,
         &jars,
-        Permission::Ask(&|jars: &[&JarRef]| {
+        Permission::Ask(&|jars: &[&JarRequirement]| {
             asked.set(jars.len());
+            assert_eq!(
+                jars[0].url.as_deref(),
+                Some(url),
+                "consent sees the address the jar will be fetched from"
+            );
             true
         }),
         |_| panic!("a pinned url needs no metadata lookup"),
@@ -156,7 +161,7 @@ fn all_missing_hashes_share_one_consent_and_each_download_once() {
     let (a, first) = source(b"first");
     let (b, second) = source(b"second");
     let prompts = Cell::new(0);
-    let ask = |jars: &[&JarRef]| {
+    let ask = |jars: &[&JarRequirement]| {
         prompts.set(prompts.get() + 1);
         assert_eq!(jars.len(), 2);
         true
@@ -280,7 +285,7 @@ fn headless_refusal_is_actionable_and_never_contacts_modrinth() {
 fn declined_consent_and_missing_or_failed_lookup_never_download() {
     let home = Scratch::new();
     let (jar, _) = source(b"missing");
-    let ask = |_: &[&JarRef]| false;
+    let ask = |_: &[&JarRequirement]| false;
     let error = prepare_with(
         &home.0,
         &requirements(std::slice::from_ref(&jar)),
@@ -292,7 +297,7 @@ fn declined_consent_and_missing_or_failed_lookup_never_download() {
     assert!(matches!(error, PrepareError::Refused { .. }));
     for result in [Ok(BTreeMap::new()), Err("transport failed".to_owned())] {
         let consented = Cell::new(false);
-        let ask = |_: &[&JarRef]| {
+        let ask = |_: &[&JarRequirement]| {
             consented.set(true);
             true
         };
@@ -339,9 +344,12 @@ fn failed_metadata_lookup_names_every_missing_jar_but_not_cache_hits() {
         }
         let jars = requirements(&jars);
         let prompts = Cell::new(0);
-        let ask = |missing: &[&JarRef]| {
+        let ask = |missing: &[&JarRequirement]| {
             prompts.set(prompts.get() + 1);
-            assert_eq!(missing, &[&first, &second]);
+            assert_eq!(
+                missing.iter().map(|r| &r.jar).collect::<Vec<_>>(),
+                vec![&first, &second]
+            );
             true
         };
         let lookups = Cell::new(0);

@@ -202,7 +202,7 @@ enum ModpackCmd {
     /// Play a ported pack as its own profile
     Play {
         pack: String,
-        /// Allow missing original Java asset/data jars to be downloaded from Modrinth
+        /// Allow missing original Java asset/data jars to be downloaded from Modrinth, or from the address a mod's manifest pins
         #[arg(long)]
         allow_jar_downloads: bool,
         #[arg(long)]
@@ -744,7 +744,7 @@ enum Cmd {
     },
     /// Start the client (needs a signed-in Microsoft account that owns Minecraft: Java Edition)
     Play {
-        /// Allow missing original Java asset/data jars to be downloaded from Modrinth
+        /// Allow missing original Java asset/data jars to be downloaded from Modrinth, or from the address a mod's manifest pins
         #[arg(long)]
         allow_jar_downloads: bool,
         #[arg(long, help = "Installed version to play (default: instance version)")]
@@ -776,7 +776,7 @@ enum Cmd {
     },
     /// Run a dedicated server here; type commands into its console
     Server {
-        /// Allow missing original Java asset/data jars to be downloaded from Modrinth
+        /// Allow missing original Java asset/data jars to be downloaded from Modrinth, or from the address a mod's manifest pins
         #[arg(long)]
         allow_jar_downloads: bool,
         /// The server's folder (default: the one the launcher uses)

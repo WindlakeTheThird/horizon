@@ -15,7 +15,7 @@ use std::{
 pub enum Permission<'a> {
     Refuse,
     Allow,
-    Ask(&'a dyn Fn(&[&JarRef]) -> bool),
+    Ask(&'a dyn Fn(&[&JarRequirement]) -> bool),
 }
 
 impl Permission<'static> {
@@ -170,9 +170,8 @@ fn prepare_with(
             missing: missing_entries(),
         });
     }
-    let missing_refs: Vec<_> = missing.iter().map(|requirement| &requirement.jar).collect();
     if let Permission::Ask(ask) = permission {
-        if !ask(&missing_refs) {
+        if !ask(&missing) {
             return Err(PrepareError::Refused {
                 missing: missing_entries(),
             });

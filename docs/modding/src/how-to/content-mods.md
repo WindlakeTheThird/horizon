@@ -157,10 +157,10 @@ A file Modrinth does not carry (a CurseForge jar) is named by the address it is 
 cargo horizon-mod use-jar /path/to/original-mod.jar --url https://edge.forgecdn.net/files/1/2/original-mod-1.0.jar
 ```
 
-The address must be `https`, with no port and no user info, and the bytes still have to hash to the `sha512`, so
-where a file comes from never decides what is loaded. The launcher fetches such a file when its cache lacks it,
-after asking the player, from that address and no other host; a jar with no `url` is looked up on Modrinth by its
-SHA-512. The game itself never downloads.
+The address must be `https` to a public host, with no port, no user info and no local or private literal host, and
+the bytes still have to hash to the `sha512`, so where a file comes from never decides what is loaded. The launcher
+fetches such a file when its cache lacks it, after showing the player that address and asking, from it and no other
+host; a jar with no `url` is looked up on Modrinth by its SHA-512. The game itself never downloads.
 
 Jar bytes stay outside the mod project and `.hmod`: `cargo horizon-mod use-jar` stages the verified jar into
 `<game home>/jars/<sha512>.jar` (`$HORIZON_HOME/jars` when set), and `cargo horizon-mod run` copies staged jars into
