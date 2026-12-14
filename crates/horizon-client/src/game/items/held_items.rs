@@ -16,31 +16,67 @@ impl Game<'_> {
     /// The slot of the hand that acts: the selected one, or `OFFHAND_SLOT`.
     /// `LivingEntity.canGlide`: some worn piece, or a stack in a hand, glides
     /// there (`canGlideUsing` walks every `EquipmentSlot`: `gliding_slots`).
-    pub(super) fn glider_worn(&self) -> bool {
-        super::glide_wear::gliding_slots(
-            self.res.items(),
-            &self.armor,
-            self.inventory[self.selected].as_ref(),
-            self.offhand.as_ref(),
-        )
-        .next()
-        .is_some()
+    /// A listening `item_can_glide` hears every slot, since a part may let a
+    /// stack glide that vanilla refuses.
+    pub(super) fn glider_worn(&mut self) -> bool {
+        if !mod_api::__private::has_part_hook(mod_api::HookId::ItemCanGlide) {
+            return super::glide_wear::gliding_slots(
+                self.res.items(),
+                &self.armor,
+                self.inventory[self.selected].as_ref(),
+                self.offhand.as_ref(),
+            )
+            .next()
+            .is_some();
+        }
+        (0..6).any(|slot| self.gliding_in_slot(slot))
+    }
+
+    /// The stack in slot `i` of `gliding_slots`' order and that slot's
+    /// `EquipmentSlot` name: head, chest, legs, feet, main hand, off hand.
+    fn slot_stack(&self, i: usize) -> Option<(&ItemStack, &'static str)> {
+        match i {
+            4 => self.inventory[self.selected]
+                .as_ref()
+                .map(|stack| (stack, "mainhand")),
+            5 => self.offhand.as_ref().map(|stack| (stack, "offhand")),
+            i => self.armor[i]
+                .as_ref()
+                .map(|stack| (stack, ["head", "chest", "legs", "feet"][i])),
+        }
+    }
+
+    /// Whether slot `i` of `gliding_slots`' order glides, `item_can_glide` heard.
+    fn gliding_in_slot(&mut self, i: usize) -> bool {
+        let Some((stack, slot)) = self
+            .slot_stack(i)
+            .map(|(stack, slot)| (stack.clone(), slot))
+        else {
+            return false;
+        };
+        self.glide_allowed(&stack, slot)
     }
 
     /// `LivingEntity.updateFallFlying`: the glide's wear. `Util.getRandom`
     /// picks one of the gliders that will not break (from the entity's own
     /// random), and
     /// `ItemStack.hurtAndBreak` takes `points` of its durability (Unbreaking
-    /// may save it). Callers skip creative.
-    pub(super) fn wear_glider(&mut self, points: u32) {
+    /// may save it). Callers skip creative. `ticks` is the glide's tick count
+    /// (`getFallFlyingTicks` + 1), told to `item_glide_tick`.
+    pub(super) fn wear_glider(&mut self, points: u32, ticks: i32) {
         // Every 20th glide tick only, so collecting the candidates here is fine.
-        let mut pieces: Vec<usize> = super::glide_wear::gliding_slots(
-            self.res.items(),
-            &self.armor,
-            self.inventory[self.selected].as_ref(),
-            self.offhand.as_ref(),
-        )
-        .collect();
+        let mut pieces: Vec<usize> =
+            if mod_api::__private::has_part_hook(mod_api::HookId::ItemCanGlide) {
+                (0..6).filter(|&slot| self.gliding_in_slot(slot)).collect()
+            } else {
+                super::glide_wear::gliding_slots(
+                    self.res.items(),
+                    &self.armor,
+                    self.inventory[self.selected].as_ref(),
+                    self.offhand.as_ref(),
+                )
+                .collect()
+            };
         if pieces.is_empty() {
             return;
         }
@@ -50,25 +86,27 @@ impl Game<'_> {
         pieces.sort_unstable_by_key(|&slot| [5, 4, 3, 2, 0, 1][slot]);
         let pick = random_source::entity().next_int_bound(pieces.len() as i32);
         let slot = pieces[pick.unwrap_or(0) as usize];
-        let stack = match slot {
-            4 => self.inventory[self.selected].clone(),
-            5 => self.offhand.clone(),
-            i => self.armor[i].clone(),
+        let Some(stack) = self.slot_stack(slot).map(|(stack, _)| stack.clone()) else {
+            return;
         };
         // `ItemStack.hurtAndBreak` skips a stack that isn't `isDamageableItem` (no `damage`
         // component, say), though it may still glide.
-        if let Some(stack) = stack
-            && horizon_client::stations::is_damageable(self.res.items(), &stack)
-        {
-            let loss = self.wear(&stack, points);
-            let target = match slot {
-                4 => &mut self.inventory[self.selected],
-                5 => &mut self.offhand,
-                i => &mut self.armor[i],
-            };
-            if let Some(piece) = target.as_mut() {
-                piece.damage += loss;
-            }
+        if !horizon_client::stations::is_damageable(self.res.items(), &stack) {
+            return;
+        }
+        // `IItemExtension.elytraFlightTick`: a part may take or redirect the point.
+        let entity = self.effect_living_ref(None);
+        if self.glide_tick_canceled(&stack, entity, ticks) {
+            return;
+        }
+        let loss = self.wear(&stack, points);
+        let target = match slot {
+            4 => &mut self.inventory[self.selected],
+            5 => &mut self.offhand,
+            i => &mut self.armor[i],
+        };
+        if let Some(piece) = target.as_mut() {
+            piece.damage += loss;
         }
     }
 
