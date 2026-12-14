@@ -131,4 +131,84 @@ mod tests {
             assert_eq!(game.armor[1].as_ref().unwrap().damage, 1);
         });
     }
+
+    /// Runs `test` with `Wings` installed and conn 12 gliding in an elytra:
+    /// the guest record and the damage its chest took.
+    fn with_gliding_guest(cancel: bool, test: impl FnOnce(&Arc<Mutex<Vec<String>>>, u32)) {
+        let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+        let mods: mod_api::Mods = vec![ModEntry::new(
+            "glider",
+            Box::new(Glider(Wings {
+                item: "minecraft:elytra",
+                glide: None,
+                cancel,
+                seen: Arc::clone(&seen),
+            })),
+        )]
+        .into();
+        crate::entry::install_client_hooks();
+        crate::game::api_values::install_parts(&mods).unwrap();
+        with_mods(mods, || {
+            crate::game::native_guest_turn_tests::with_guests(|game| {
+                let body = horizon_client::motion::PlayerMotion::new(
+                    game.motion,
+                    horizon_core::geometry::Vec3::new(3.0, 80.0, 5.0),
+                )
+                .unwrap();
+                game.lan
+                    .as_mut()
+                    .unwrap()
+                    .hub
+                    .update_guest(12, |g| {
+                        g.game_mode = 0;
+                        g.on_ground = false;
+                        g.fall_flying = true;
+                        g.motion = Some(Box::new(body));
+                        g.armor = Default::default();
+                        g.armor[1] = Some(ItemStack::new("minecraft:elytra", 1));
+                    })
+                    .unwrap();
+                for _ in 0..20 {
+                    game.guest_glide_tick(12, -1.0);
+                }
+                let damage = game
+                    .lan
+                    .as_ref()
+                    .unwrap()
+                    .hub
+                    .guest(12)
+                    .unwrap()
+                    .armor[1]
+                    .as_ref()
+                    .unwrap()
+                    .damage;
+                test(&seen, damage);
+            });
+        });
+    }
+
+    /// Through the guest turn: 20 `guest_glide_tick`s bring `item_glide_tick`
+    /// exactly one ask, at tick 20, and only the cancel decides the wear.
+    #[test]
+    #[ignore = "daily"]
+    fn a_guest_glide_asks_the_tick_hook_once_at_tick_20() {
+        with_gliding_guest(true, |seen, damage| {
+            assert_eq!(damage, 0);
+            let seen = seen.lock().unwrap();
+            let ticks: Vec<&String> = seen
+                .iter()
+                .filter(|entry| entry.starts_with("tick"))
+                .collect();
+            assert_eq!(ticks, ["tick 20"]);
+        });
+        with_gliding_guest(false, |seen, damage| {
+            assert_eq!(damage, 1);
+            let seen = seen.lock().unwrap();
+            let ticks: Vec<&String> = seen
+                .iter()
+                .filter(|entry| entry.starts_with("tick"))
+                .collect();
+            assert_eq!(ticks, ["tick 20"]);
+        });
+    }
 }

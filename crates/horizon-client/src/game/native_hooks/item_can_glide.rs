@@ -19,7 +19,12 @@ impl Game<'_> {
     /// name.
     pub(in crate::game) fn glide_allowed(&mut self, stack: &ItemStack, slot: &str) -> bool {
         let data = crate::item_sync::can_glide_using(stack, slot, self.res.items());
-        if !mod_api::__private::has_part_hook(mod_api::HookId::ItemCanGlide) {
+        // A logical client only predicts the glide: answer with vanilla's
+        // and let the server's eligibility (and its wear candidates, which
+        // run here on the server) hear the part instead.
+        if self.remote.is_some()
+            || !mod_api::__private::has_part_hook(mod_api::HookId::ItemCanGlide)
+        {
             return data;
         }
         let entity = self.effect_living_ref(None);

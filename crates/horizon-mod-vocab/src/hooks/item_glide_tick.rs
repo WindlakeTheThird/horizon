@@ -10,9 +10,12 @@ pub trait Hooks {
     /// mod keeps: this is where an item that carries the wings elsewhere
     /// (`item_can_glide`) pays for the glide instead of the chest it sits on.
     /// Only the `ItemPart`s attached to `stack`'s item hear it, once for each
-    /// wear the game lands. `host` is read-only: read `entity` through it. Not
-    /// asked for a mob's glide, which stays vanilla's for the same reason as
-    /// `item_can_glide`.
+    /// wear the game lands. `host` is a mutable `ServerHost`: a part may act
+    /// on `entity` (and its equipment) through it to take or redirect that
+    /// wear itself, so the game rechecks the worn stack's identity after
+    /// the hook returns and never lands vanilla's point on a replacement.
+    /// Not asked for a mob's glide, which stays vanilla's for the same
+    /// reason as `item_can_glide`.
     /// Diverges from upstream: new hook; NeoForge asks every glide tick and the
     /// item runs the wear itself, where this asks on the wear tick and lets the
     /// mod skip vanilla's point.

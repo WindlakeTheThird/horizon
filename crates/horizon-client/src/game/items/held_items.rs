@@ -99,14 +99,60 @@ impl Game<'_> {
         if self.glide_tick_canceled(&stack, entity, ticks) {
             return;
         }
-        let loss = self.wear(&stack, points);
-        let target = match slot {
-            4 => &mut self.inventory[self.selected],
-            5 => &mut self.offhand,
-            i => &mut self.armor[i],
+        // The hook runs with a mutable host and may have replaced the worn
+        // stack: like `damage_player_equipment`, never land the wear on a
+        // stack other than the one that was picked.
+        let Some(current) = self.slot_stack(slot).map(|(stack, _)| stack.clone()) else {
+            return;
         };
-        if let Some(piece) = target.as_mut() {
-            piece.damage += loss;
+        if current != stack {
+            return;
+        }
+        // Unbreaking is spent here (`wear`); the break handling below only
+        // applies the loss, it does not ask again.
+        let loss = self.wear(&current, points);
+        if loss == 0 {
+            return;
+        }
+        let mut updated = current;
+        updated.damage = updated.damage.saturating_add(loss);
+        let max_damage = self.res.items().stack_max_damage(&updated);
+        let broken = max_damage != 0 && updated.damage >= max_damage;
+        // `wear`'s durability trigger is a callback too: recheck the slot
+        // against the picked stack before writing anything back.
+        let broke = {
+            let target = match slot {
+                4 => &mut self.inventory[self.selected],
+                5 => &mut self.offhand,
+                i => &mut self.armor[i],
+            };
+            if target.as_ref() != Some(&stack) {
+                return;
+            }
+            if broken {
+                target.take()
+            } else {
+                if let Some(piece) = target.as_mut() {
+                    piece.damage = updated.damage;
+                }
+                None
+            }
+        };
+        if let Some(broken_stack) = broke {
+            use horizon_core::equipment_slot::EquipmentSlot as WorldSlot;
+            let world_slot = match slot {
+                0 => WorldSlot::Head,
+                1 => WorldSlot::Chest,
+                2 => WorldSlot::Legs,
+                3 => WorldSlot::Feet,
+                4 => WorldSlot::MainHand,
+                _ => WorldSlot::OffHand,
+            };
+            self.award_stat("broken", &broken_stack.item, 1);
+            self.player_equipment_broke(world_slot, &broken_stack);
+            if slot < 4 {
+                self.apply_equipment();
+            }
         }
     }
 
