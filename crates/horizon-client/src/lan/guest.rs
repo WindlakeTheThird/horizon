@@ -281,6 +281,9 @@ pub struct Guest {
     /// The one-shot sidebar uses slot 1 or is waiting for the managed sidebar to clear.
     /// A world write to slot 1 ends that claim without removing the objective.
     pub sent_sidebar_claims_slot: bool,
+    /// The display slots whose per-viewer objective (`set_display_score`) this client already holds.
+    /// It follows the connection across a hub hand-off and is gone when the connection ends.
+    pub display_objectives: crate::fast_hash::FxHashSet<u8>,
     pub uuid: u128,
     pub name: String,
     /// The properties the player logged in with (`ServerPlayer.getGameProfile`).
@@ -931,6 +934,7 @@ impl Guest {
             personal_sidebar: false,
             sent_sidebar_exists: false,
             sent_sidebar_claims_slot: false,
+            display_objectives: crate::fast_hash::FxHashSet::default(),
             uuid: j.uuid,
             name: j.name,
             properties: j.properties,

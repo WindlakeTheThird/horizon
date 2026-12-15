@@ -12,6 +12,12 @@ impl Game<'_> {
         target: PlayerRef,
         score: Option<i32>,
     ) -> bool {
+        if self.online_player_record(viewer).is_none() {
+            return false;
+        }
+        if self.online_player_record(target).is_none() && self.far_of(target).is_none() {
+            return false;
+        }
         let Some(host) = &mut self.lan else {
             return false;
         };

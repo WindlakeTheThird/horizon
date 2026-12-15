@@ -789,8 +789,8 @@ fn guest_rule_tree_comes_from_session_registry() {
     assert!(Arc::ptr_eq(&registry, &hub.rule_registry));
 }
 
-/// A display score reaches only the viewer's client: the objective comes once per slot, then one
-/// score packet; a removal is a reset. Uuid 1 is Bob, uuid 2 is Alice.
+/// A display score reaches only the viewer's client: the objective comes once per slot, then the
+/// display slot and score; a removal is a reset. Uuid 1 is Bob, uuid 2 is Alice.
 #[test]
 fn a_display_score_reaches_that_viewer_only() {
     let (mut hub, bob) = hub_with_a_guest();
@@ -800,22 +800,29 @@ fn a_display_score_reaches_that_viewer_only() {
     assert!(hub.set_display_score(2, 0, 1, Some(5)));
     let got = sent(&alice);
     assert!(
-        matches!(&got[0], play::Clientbound::SetObjective(o) if o.method == 0 && o.name == "horizon_slot_0")
+        matches!(&got[0], play::Clientbound::SetObjective(o) if o.method == 0 && o.name == "horizon slot 0")
     );
     assert!(
-        matches!(&got[1], play::Clientbound::SetDisplayObjective(d) if d.slot == 0 && d.objective == "horizon_slot_0")
+        matches!(&got[1], play::Clientbound::SetDisplayObjective(d) if d.slot == 0 && d.objective == "horizon slot 0")
     );
     assert!(
-        matches!(&got[2], play::Clientbound::SetScore(s) if s.score == 5 && s.objective == "horizon_slot_0")
+        matches!(&got[2], play::Clientbound::SetScore(s) if s.score == 5 && s.objective == "horizon slot 0")
     );
     assert_eq!(got.len(), 3);
     assert!(sent(&bob).is_empty(), "the target's own client is not told");
-    // The objective is made once per slot: the next number is one packet.
+    // The objective is made once per slot, but every score reselects the display slot.
     assert!(hub.set_display_score(2, 0, 1, Some(6)));
-    assert_eq!(sent(&alice).len(), 1);
+    let got = sent(&alice);
+    assert!(
+        matches!(&got[0], play::Clientbound::SetDisplayObjective(d) if d.slot == 0 && d.objective == "horizon slot 0")
+    );
+    assert!(
+        matches!(&got[1], play::Clientbound::SetScore(s) if s.score == 6 && s.objective == "horizon slot 0")
+    );
+    assert_eq!(got.len(), 2);
     assert!(hub.set_display_score(2, 0, 1, None));
     assert!(
-        matches!(&sent(&alice)[0], play::Clientbound::ResetScore(r) if r.objective.as_deref() == Some("horizon_slot_0"))
+        matches!(&sent(&alice)[0], play::Clientbound::ResetScore(r) if r.objective.as_deref() == Some("horizon slot 0"))
     );
     // Only the Tab list and below-name slots; a player who is not on is refused.
     assert!(!hub.set_display_score(2, 1, 1, Some(1)));
@@ -827,6 +834,41 @@ fn a_display_score_reaches_that_viewer_only() {
     sent(&alice);
     assert!(hub.set_display_score(2, 0, 1, Some(7)));
     assert_eq!(sent(&alice).len(), 3);
+}
+
+/// The objective-creation state travels with the guest to another hub, so the receiving hub does
+/// not recreate an objective the client holds; a fresh connection does get it again.
+#[test]
+fn a_handed_off_display_objective_is_remade_only_after_a_reconnect() {
+    let (mut hub, _bob) = hub_with_a_guest();
+    let alice = add_alice(&mut hub);
+    assert!(hub.set_display_score(2, 0, 1, Some(5)));
+    sent(&alice);
+    let (mut other, _other_bob) = hub_with_a_guest();
+    other.guests.extend(hub.lend_guest(2));
+    assert!(other.set_display_score(2, 0, 1, Some(6)));
+    let got = sent(&alice);
+    assert!(
+        !got.iter()
+            .any(|p| matches!(p, play::Clientbound::SetObjective(_)))
+    );
+    assert!(
+        matches!(&got[0], play::Clientbound::SetDisplayObjective(d) if d.slot == 0 && d.objective == "horizon slot 0")
+    );
+    assert!(
+        matches!(&got[1], play::Clientbound::SetScore(s) if s.score == 6 && s.objective == "horizon slot 0")
+    );
+    assert_eq!(got.len(), 2);
+    let index = other.guests.iter().position(|g| g.uuid == 2).unwrap();
+    other.remove_guest(index, "left");
+    let alice = add_alice(&mut other);
+    sent(&alice);
+    assert!(other.set_display_score(2, 0, 1, Some(7)));
+    let got = sent(&alice);
+    assert!(
+        matches!(&got[0], play::Clientbound::SetObjective(o) if o.method == 0 && o.name == "horizon slot 0")
+    );
+    assert_eq!(got.len(), 3);
 }
 
 /// Every packet the guest was sent, decoded.

@@ -490,9 +490,6 @@ pub struct Hub {
     /// Names a server mod shows for players in the Tab list only (`player_set_list_name`),
     /// by UUID, over their nickname.
     pub list_names: std::collections::HashMap<u128, crate::text::Text>,
-    /// The (viewer UUID, display slot) pairs whose per-viewer objective the client already holds
-    /// (`set_display_score`).
-    pub display_objectives: std::collections::HashSet<(u128, u8)>,
     /// Client-only entities a mod put in one viewer's client (`viewer_entity_spawn`), by
     /// (viewer UUID, entity id).
     pub viewer_entities: std::collections::HashSet<(u128, u32)>,
@@ -1321,7 +1318,6 @@ impl Hub {
             teams: Vec::new(),
             nicknames: std::collections::HashMap::new(),
             list_names: std::collections::HashMap::new(),
-            display_objectives: std::collections::HashSet::new(),
             viewer_entities: std::collections::HashSet::new(),
             former_names: std::collections::HashMap::new(),
             viewed: Default::default(),
@@ -3779,9 +3775,6 @@ impl Hub {
 
     pub(super) fn remove_guest(&mut self, i: usize, reason: &str) -> Guest {
         let mut g = self.guests.remove(i);
-        // A rejoining client starts with no objectives; the next score sends them again.
-        self.display_objectives
-            .retain(|(viewer, _)| *viewer != g.uuid);
         if let Some(terrain) = self.terrain.as_mut() {
             terrain.players.remove(&g.conn);
         }
@@ -7111,19 +7104,19 @@ impl Hub {
         else {
             return false;
         };
-        let Some(holder) = self
-            .guests
-            .iter()
-            .find(|g| g.uuid == target && g.participates_online())
-            .map(|g| g.name.clone())
-        else {
+        let Some(holder) = self.online_name(target) else {
             return false;
         };
-        let objective = format!("horizon_slot_{slot}");
+        // Commands take only `[A-Za-z0-9_.+-]` in a name, so the space keeps this client-only
+        // objective apart from every world objective.
+        let objective = format!("horizon slot {slot}");
         let mut packets = Vec::new();
         match score {
             Some(value) => {
-                if self.display_objectives.insert((viewer, slot)) {
+                if self
+                    .guests
+                    .update(index, |g| g.display_objectives.insert(slot))
+                {
                     packets.push(C::SetObjective(play::SetObjective {
                         name: objective.clone(),
                         method: 0,
@@ -7135,11 +7128,11 @@ impl Hub {
                             None,
                         )),
                     }));
-                    packets.push(C::SetDisplayObjective(play::SetDisplayObjective {
-                        slot: i32::from(slot),
-                        objective: objective.clone(),
-                    }));
                 }
+                packets.push(C::SetDisplayObjective(play::SetDisplayObjective {
+                    slot: i32::from(slot),
+                    objective: objective.clone(),
+                }));
                 packets.push(C::SetScore(play::SetScore {
                     owner: holder,
                     objective,
