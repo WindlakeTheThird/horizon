@@ -280,10 +280,13 @@ impl Game<'_> {
         self.open_options_at(from_title, Page::Main);
     }
     pub(super) fn open_options_at(&mut self, from_title: bool, page: Page) {
+        self.set_screen(Screen::Options);
+        if self.screen != Screen::Options {
+            return;
+        }
         // Gameplay keys must not stay held behind the options screen, where
         // bindings can also change before the physical key is released.
         self.keys.clear();
-        self.set_screen(Screen::Options);
         self.options_from_title = from_title;
         let minecart_improvements = self.minecart_improvements();
         // Restore fullbright when leaving another server.
@@ -588,9 +591,9 @@ impl Game<'_> {
                 Event::Close => {
                     self.settings.save(&Self::options_path());
                     let to_game = self.options_from_title;
-                    let back = if let Some(screen) = self.panel.recipes_settings_return.take() {
+                    let back = if let Some(screen) = self.panel.recipes_settings_return {
                         screen
-                    } else if std::mem::take(&mut self.options_to_world_options) {
+                    } else if self.options_to_world_options {
                         Screen::WorldOptions
                     } else if self.options_from_title {
                         Screen::Playing
@@ -598,12 +601,14 @@ impl Game<'_> {
                         Screen::Paused
                     };
                     self.set_screen(back);
-                    if (to_game || back == Screen::Playing) && self.screen == Screen::Playing {
-                        self.capture(true);
+                    if self.screen != Screen::Options {
+                        if (to_game || back == Screen::Playing) && self.screen == Screen::Playing {
+                            self.capture(true);
+                        }
+                        self.dragging = false;
+                        // Closed from calibration (horizon-ctl, a lost window): out of it.
+                        self.show_calibration((0.0, 0.0));
                     }
-                    self.dragging = false;
-                    // Closed from calibration (horizon-ctl, a lost window): out of it.
-                    self.show_calibration((0.0, 0.0));
                 }
                 Event::Language(code) => {
                     self.load_language(&code);

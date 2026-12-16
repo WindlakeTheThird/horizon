@@ -4065,7 +4065,13 @@ impl OptionsUi {
             self.scroll = 0.0;
             return events;
         }
-        let page = self.stack.pop().unwrap_or(Page::Main);
+        let page = *self.stack.last().unwrap_or(&Page::Main);
+        let closes = self.stack.len() <= 1;
+        // Keep the last page: `screen_opening` can cancel the close, and a retry
+        // must still be on the page it was closing.
+        if !closes {
+            self.stack.pop();
+        }
         self.scroll = 0.0;
         self.scrollbar_drag_y = None;
         self.dragging = None;
@@ -4133,7 +4139,7 @@ impl OptionsUi {
             _ => {}
         }
         events.push(Event::Changed);
-        if self.stack.is_empty() {
+        if closes {
             events.push(Event::Close);
         }
         events

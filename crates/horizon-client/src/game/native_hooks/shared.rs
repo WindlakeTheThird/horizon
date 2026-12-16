@@ -173,6 +173,10 @@ impl Game<'_> {
         }
         if self.screen == Screen::Options {
             self.ui.options.discard_draw();
+            self.panel.recipes_settings_return = None;
+            self.options_to_world_options = false;
+            self.options_from_title = false;
+            self.dragging = false;
         }
         self.apply_screen_with_mod_book(screen, owner);
     }

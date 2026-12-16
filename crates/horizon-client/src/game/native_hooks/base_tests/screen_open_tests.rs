@@ -338,6 +338,105 @@ fn open_mod_settings_opens_only_the_calling_mods_page_and_returns_to_the_world()
     });
 }
 
+/// A cancelled screen transition leaves the gameplay keys and the options page as
+/// they were.
+#[test]
+#[ignore = "daily"]
+fn a_cancelled_options_open_keeps_the_gameplay_keys_and_page() {
+    use horizon_client::options_ui::Page;
+    use winit::keyboard::KeyCode;
+
+    run(|game, _log, answer| {
+        game.ui.options.open_at(false, Page::Video);
+        game.keys.insert(KeyCode::KeyW);
+        *answer.lock().unwrap() = Some(ScreenOpening::Cancel);
+        game.open_options_at(false, Page::Main);
+        assert_eq!(game.screen, Screen::Playing);
+        assert!(game.keys.raw(&KeyCode::KeyW));
+        assert_eq!(game.ui.options.page(), Page::Video);
+    });
+}
+
+/// A vetoed Escape keeps the mod's page and the return target; a later accepted
+/// close still returns to the world.
+#[test]
+#[ignore = "daily"]
+fn a_vetoed_mod_settings_close_keeps_the_page_and_return_target() {
+    use horizon_client::mod_list::{Installed, NativePage, NativeSetting, NativeSettingValue};
+    use horizon_client::options_ui::{Event, Page};
+    use mod_api::content::crash::{ModCall, enter_native_mod};
+
+    run(|game, _log, answer| {
+        game.settings.mods.installed.push(Installed {
+            id: "demo".into(),
+            title: "demo".into(),
+            description: String::new(),
+            problem: None,
+            dev: false,
+            native: Some(NativePage {
+                settings: vec![NativeSetting {
+                    key: "enabled".into(),
+                    label: "Enabled".into(),
+                    tooltip: None,
+                    value: NativeSettingValue::Toggle(true),
+                    category: None,
+                    show_when: None,
+                }],
+                ..Default::default()
+            }),
+        });
+        let demo = enter_native_mod(ModCall {
+            id: "demo",
+            hook: "client_tick_post",
+            part: None,
+        });
+        assert!(game.open_mod_settings("demo"));
+        assert_eq!(game.ui.options.page(), Page::NativeMod(0));
+        assert_eq!(game.panel.recipes_settings_return, Some(Screen::Playing));
+
+        *answer.lock().unwrap() = Some(ScreenOpening::Cancel);
+        let events = game.ui.options.back(&mut game.settings);
+        assert!(events.contains(&Event::Close));
+        game.handle_option_events(events).unwrap();
+        assert_eq!(game.screen, Screen::Options);
+        assert_eq!(game.ui.options.page(), Page::NativeMod(0));
+        assert_eq!(game.panel.recipes_settings_return, Some(Screen::Playing));
+
+        *answer.lock().unwrap() = None;
+        let events = game.ui.options.back(&mut game.settings);
+        assert!(events.contains(&Event::Close));
+        game.handle_option_events(events).unwrap();
+        assert_eq!(game.screen, Screen::Playing);
+        assert_eq!(game.panel.recipes_settings_return, None);
+        drop(demo);
+    });
+}
+
+/// Replacing Options with another screen clears the old return target, so a
+/// later pause-menu Options session still closes to the pause menu.
+#[test]
+#[ignore = "daily"]
+fn leaving_options_for_another_screen_clears_the_return_target() {
+    use horizon_client::options_ui::{Event, Page};
+
+    with_game_of(Vec::new().into(), |game| {
+        game.open_options_at(false, Page::Main);
+        game.panel.recipes_settings_return = Some(Screen::Playing);
+        game.options_to_world_options = true;
+        game.set_screen(Screen::Dead);
+        assert_eq!(game.panel.recipes_settings_return, None);
+        assert!(!game.options_to_world_options);
+        assert!(!game.options_from_title);
+
+        game.set_screen(Screen::Paused);
+        game.open_options_at(false, Page::Main);
+        let events = game.ui.options.back(&mut game.settings);
+        assert!(events.contains(&Event::Close));
+        game.handle_option_events(events).unwrap();
+        assert_eq!(game.screen, Screen::Paused);
+    });
+}
+
 /// Only a mod that listens to `screen_opening` or `screen_closing` makes a screen
 /// change a hook call; a mod with neither leaves it a plain assignment, and a mod
 /// screen's entry still releases the keys.
