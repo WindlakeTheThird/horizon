@@ -503,7 +503,7 @@ fn connect_task(
             return Err(());
         }
     };
-    if retired.load(Ordering::Acquire) {
+    if retired.load(Ordering::Acquire) || Instant::now() >= deadline {
         return Err(());
     }
     Ok(ws)
@@ -579,7 +579,17 @@ fn run(
             Err(RecvTimeoutError::Timeout) => {}
         }
     };
-    if retired.load(Ordering::Acquire) {
+    if retired.load(Ordering::Acquire) || Instant::now() >= deadline {
+        if !retired.load(Ordering::Acquire) {
+            let _ = emit(
+                &budget,
+                &events,
+                owner,
+                ticket,
+                token,
+                WebSocketEvent::Failed,
+            );
+        }
         return;
     }
     set_nonblocking(&mut ws, true);
