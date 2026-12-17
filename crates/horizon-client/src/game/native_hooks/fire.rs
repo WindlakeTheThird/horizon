@@ -3,7 +3,7 @@
 use super::*;
 use mod_api::{
     BlockFace, ContainerMouseInput, ItemEnchantments, LoadingOverlayPhase, LoadingOverlayStyle,
-    MenuRef,
+    MenuRef, WebSocketEvent, WebSocketTicket,
 };
 
 include!(concat!(env!("OUT_DIR"), "/mod_api_fire_generated.rs"));
