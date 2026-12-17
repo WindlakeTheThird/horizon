@@ -17,13 +17,21 @@ websocket = true
 ## Opening and answering
 
 ```rust,ignore
+use std::sync::atomic::{AtomicBool, Ordering};
+
 const SOCKET: u64 = 1;
+static CONNECTED: AtomicBool = AtomicBool::new(false);
 
 #[mod_api::horizon_mod]
 impl Hooks for MyMod {
     fn client_tick_pre(&self, host: &mut dyn ClientHost, _: &mut ClientTickPreEvent<'_>) {
-        if let Err(WebSocketRefusal::TooMany) = host.websocket_open("wss://example.com/live", SOCKET) {
-            // retry on a later tick
+        if CONNECTED.load(Ordering::Acquire) {
+            return; // pending or open: do not start another connection
+        }
+        match host.websocket_open("wss://example.com/live", SOCKET) {
+            Ok(_) => CONNECTED.store(true, Ordering::Release),
+            Err(WebSocketRefusal::TooMany) => { /* retry on a later tick */ }
+            Err(_) => { /* invalid URL or not permitted */ }
         }
     }
 
@@ -37,8 +45,15 @@ impl Hooks for MyMod {
             }
             mod_api::WebSocketEvent::Text { text } => { /* a message */ }
             mod_api::WebSocketEvent::Binary { data } => { /* bytes */ }
-            mod_api::WebSocketEvent::Closed { code, reason } => { /* 1000 for a local close; 1006 if it broke */ }
-            mod_api::WebSocketEvent::Failed => { /* DNS, connection, TLS or upgrade failed */ }
+            mod_api::WebSocketEvent::Closed { code, reason } => {
+                CONNECTED.store(false, Ordering::Release);
+                /* 1000 for a local close; 1006 if it broke or sending failed */
+            }
+            mod_api::WebSocketEvent::Failed => {
+                CONNECTED.store(false, Ordering::Release);
+                /* DNS, connection, TLS, upgrade or handshake deadline failed */
+            }
+            _ => { /* non_exhaustive: ignore newer events */ }
         }
     }
 }
@@ -53,7 +68,10 @@ impl Hooks for MyMod {
 
 Every connection and message is bounded: at most 4 connections per mod and 32 across all client mods, 64 queued
 outgoing messages per connection, 1 MiB per message, and a 10 second connection/handshake deadline. Events arrive at the
-start of a later client tick, at most 32 a tick. Refusals are `NotInMod` outside a hook, `NotPermitted` without
-`[native] websocket = true` (or on a server), `InvalidUrl` for anything but an absolute `ws`/`wss` URL without a user
-name or password, and `TooMany` at a connection limit. Sends return `NotFound` for an unknown/foreign ticket, `Closed`
-for a closing connection, `TooLarge`, or `Busy`. The world closing drops all connections and their pending events.
+start of a later client tick, at most 32 a tick, with at most 128 events and 8 MiB of payload queued across the client;
+an event that cannot fit closes the connection with `Closed` 1006. After `Open`, a send or flush failure also reports
+`Closed` 1006, while `Failed` means the connection never opened. Refusals are `NotInMod` outside a hook, `NotPermitted`
+without `[native] websocket = true` (or on a server), `InvalidUrl` for anything but an absolute `ws`/`wss` URL without a
+user name or password, and `TooMany` at a connection limit. Sends return `NotFound` for an unknown/foreign ticket,
+`Closed` for a closing connection, `TooLarge`, or `Busy`. The world closing retires all connections, lets their
+workers stop and drops their pending events.
