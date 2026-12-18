@@ -225,12 +225,8 @@ impl Game<'_> {
             .iter()
             .filter(|f| f.id != 0 && !self.same_camera_vehicle_chain(f.id))
             .filter_map(|f| {
-                let distance = ray_box(
-                    eye,
-                    direction,
-                    reach,
-                    horizon_client::falling_block::bounds(f.position),
-                )?;
+                let distance =
+                    ray_box(eye, direction, reach, self.client_falling_block_bounds(f))?;
                 (distance < reach).then_some((f, distance))
             })
             .min_by(|a, b| a.1.total_cmp(&b.1))
@@ -440,10 +436,8 @@ impl Game<'_> {
         else {
             return false;
         };
-        let d2: f64 = (0..3)
-            .map(|a| (eye[a] - eye[a].clamp(b.0[a], b.1[a])).powi(2))
-            .sum();
-        let range = self.entity_reach + 3.0;
+        let d2 = horizon_client::lan::guest::eye_to_box_distance_squared(eye, b.0, b.1);
+        let range = self.entity_interaction_range() + 3.0;
         d2 < range * range
     }
 }

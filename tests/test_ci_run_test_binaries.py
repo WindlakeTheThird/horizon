@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 import unittest.mock
+from tests.environment import patched_environment
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools/ci"))
@@ -188,7 +189,7 @@ printf 'ok a::slow <7.500s>\\nok a::fast <0.001s>\\n' > "$log"
             self.assertIn("::error::horizon-world lib.rs (timed): a::slow took 7.50s", output)
             self.assertIn("3 tests timed, 7.5 test-seconds in total; slowest: a::slow 7.50s", output)
             self.assertNotIn("no timed record", output)
-            with unittest.mock.patch.dict(os.environ, {"LOSE": "1"}):
+            with patched_environment({"LOSE": "1"}):
                 code, output = self.run_main("--jobs", "1", "--time-limits", "2,9", "--", str(cargo), "test")
             self.assertEqual(code, 1)
             self.assertIn("::error::horizon-world lib.rs (timed): 1 listed tests have no timed record in libtest's "
@@ -213,7 +214,7 @@ printf 'ok a::slow <7.500s>\\nok a::fast <0.001s>\\n' > "$log"
                 ({"RETRY_SECONDS": "0.125", "RETRY_EXIT": "101"}, 1, "0.12s"),
                 ({"NO_RETRY_RECORD": "1"}, 1, "unavailable"),
             ]:
-                with self.subTest(env=env), unittest.mock.patch.dict(os.environ, env):
+                with self.subTest(env=env), patched_environment(env):
                     code, output = self.run_main("--jobs", "2", "--time-limits", "2,5", "--", str(cargo), "test")
                     self.assertEqual(code, expected, output)
                     self.assertIn("--exact a::slow --test-threads=1 --logfile", output)
@@ -320,6 +321,34 @@ printf 'ok a::slow <7.500s>\\nok a::fast <0.001s>\\n' > "$log"
             self.assertEqual(code, 0)
             self.assertNotIn("--jobs 0:", output)
             self.assertIn("running 1 test binaries, 3 at a time", output)
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which("sh"), "requires a POSIX shell")
+    def test_prebuilt_messages_feed_the_runner_without_relisting(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            (root / "crates/horizon-world").mkdir(parents=True)
+            passing = root / "passing"
+            passing.write_text('#!/bin/sh\necho "cwd=$PWD pkg=$CARGO_PKG_NAME args=$*"\n')
+            passing.chmod(0o755)
+            cargo = self.fake_toolchain(root, [passing])
+            messages = root / "messages.json"
+            messages.write_text(artifact(str(passing)).replace("/repo", str(root)) + "\n")
+            code, output = self.run_main(
+                "--jobs", "1", "--from-messages", str(messages), "--", str(cargo), "test", "--workspace")
+            self.assertEqual(code, 0, output)
+            self.assertIn("cwd=", output)
+            self.assertFalse((root / "cargo-args").exists(), "the listing pass must not run")
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which("sh"), "requires a POSIX shell")
+    def test_missing_prebuilt_messages_fails_closed_without_listing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            cargo = self.fake_toolchain(root, [])
+            code, output = self.run_main(
+                "--jobs", "1", "--from-messages", str(root / "absent.json"), "--", str(cargo), "test")
+            self.assertEqual(code, 1)
+            self.assertIn("reading the prebuilt cargo messages", output)
+            self.assertFalse((root / "cargo-args").exists(), "the listing pass must not run")
 
     @unittest.skipUnless(os.name == "posix" and shutil.which("sh"), "requires a POSIX shell")
     def test_a_listing_without_test_binaries_fails(self):

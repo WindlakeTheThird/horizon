@@ -4,6 +4,10 @@ mod predicted_block_notice_tests {
     include!("predicted_block_notice_tests.rs");
 }
 
+mod client_living_hurt_tests {
+    include!("client_living_hurt_tests.rs");
+}
+
 #[test]
 #[ignore = "daily"]
 fn vehicle_tick_groups_boat_pushes_and_preserves_the_drivers_codec() {
@@ -599,7 +603,7 @@ fn stopping_a_retained_client_dig_aborts_only_once() {
 #[test]
 #[ignore = "daily"]
 fn remote_player_use_animation_dispatches_once() {
-    use mod_api::{ClientHost, Hooks, ItemPart, ModEntry, Mods, Registrar, UseAnimationEvent};
+    use mod_api::{Hooks, Host, ItemPart, ModEntry, Mods, Registrar, UseAnimationEvent};
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -608,7 +612,7 @@ fn remote_player_use_animation_dispatches_once() {
     struct Part(Arc<AtomicUsize>);
     #[mod_api::horizon_part]
     impl ItemPart for Part {
-        fn use_animation(&self, _: &dyn ClientHost, event: &mut UseAnimationEvent<'_>) {
+        fn use_animation(&self, _: &dyn Host, event: &mut UseAnimationEvent<'_>) {
             self.0.fetch_add(1, Ordering::Relaxed);
             *event.animation = mod_api::UseAnimation::Drink;
         }
@@ -694,7 +698,11 @@ fn update_attributes_answers_the_local_players_living_reads() {
                 position: [0.0; 3],
                 codec_base: [0.0; 3],
                 silent: false,
+                spawn_data: 0,
                 vehicle: None,
+                pose: mod_api::Pose::Standing,
+                size_answer: None,
+                tick_count: 0,
             },
         );
 
@@ -1346,10 +1354,7 @@ fn a_demo_server_opens_the_intro_and_adds_its_help_lines() {
 #[ignore = "daily"]
 fn a_rejected_open_screen_retires_the_previous_menu_but_a_rejected_mount_does_not() {
     use super::super::{Screen, native_entity_refs::tests::with_game};
-    use horizon_client::{
-        items::ItemStack,
-        mobs::Mob,
-    };
+    use horizon_client::{items::ItemStack, mobs::Mob};
     use horizon_core::{geometry::Vec3, nbt::Tag};
     use horizon_protocol::packets::play::{self, Clientbound as C, MountScreenOpen, OpenScreen};
 
@@ -1514,7 +1519,11 @@ fn a_remote_mount_screen_with_zero_negative_or_absurd_columns_opens_safely() {
                 entity: 40,
             }))
             .unwrap();
-            assert_eq!(game.mount_menu_columns(), Some(expected), "columns {columns}");
+            assert_eq!(
+                game.mount_menu_columns(),
+                Some(expected),
+                "columns {columns}"
+            );
             // A donkey's saddle is the one extra slot past the player's 36.
             assert_eq!(game.mount_slot_count(), Some(37 + expected * 3));
             if expected == 0 {
@@ -1522,9 +1531,7 @@ fn a_remote_mount_screen_with_zero_negative_or_absurd_columns_opens_safely() {
                 assert!(!game.mount_slots().unwrap().contains(&CHEST));
             } else {
                 assert_eq!(game.mount_slot_position(CHEST), Some((80.0, 18.0)));
-                assert!(game
-                    .mount_slot_position(CHEST + expected * 3 - 1)
-                    .is_some());
+                assert!(game.mount_slot_position(CHEST + expected * 3 - 1).is_some());
                 assert_eq!(game.mount_slot_position(CHEST + expected * 3), None);
             }
             // Reads and writes past the chest storage fall to the scratch
@@ -2741,6 +2748,51 @@ fn a_server_container_close_takes_down_any_screen() {
     });
 }
 
+#[test]
+#[ignore = "daily"]
+fn broken_registry_configuration_stops_join_and_reconfiguration() {
+    use super::{Dynamic, Event, Received};
+    use std::{sync::Arc, time::Instant};
+    super::super::native_entity_refs::tests::with_client_game(|game| {
+        let mut broken = Dynamic::default();
+        broken.registries.insert(
+            "minecraft:timeline".into(),
+            vec![(
+                "example:day".into(),
+                Some(horizon_client::scoreboard::json_to_tag(
+                    &serde_json::json!({"clock":"example:absent"}),
+                )),
+            )],
+        );
+        let broken = Arc::new(broken);
+        for event in [
+            Event::Joined {
+                registries: broken.clone(),
+                uuid: 1,
+                name: "Player".into(),
+            },
+            Event::Reconfigured(2, broken.clone()),
+        ] {
+            let (client, _server) = horizon_protocol::connection::Pipe::pair();
+            game.connect_local(client, "BrokenRegistries").unwrap();
+            let previous = game.remote.as_ref().unwrap().registries.clone();
+            let why = game.set_registries(broken.clone()).unwrap_err();
+            assert!(why.to_string().contains("example:absent"), "{why}");
+            let remote = game.remote.as_mut().unwrap();
+            assert!(Arc::ptr_eq(&previous, &remote.registries));
+            remote
+                .backlog
+                .push_back((Received::Event(event, None), Instant::now()));
+            game.poll_remote_events(crate::game::remote_chunks::Ingress::Tick)
+                .unwrap();
+            assert!(
+                game.remote.is_none(),
+                "a refused registry must end the session"
+            );
+        }
+    });
+}
+
 /// A client names the level it shows by the server's key, even where `Dim` has
 /// no name for it.
 #[test]
@@ -2784,7 +2836,7 @@ fn client_handles_reach_a_custom_level() {
                 Some(horizon_client::scoreboard::json_to_tag(&json)),
             )],
         );
-        game.set_registries(Arc::new(registries));
+        game.set_registries(Arc::new(registries)).unwrap();
         let spawn = SpawnInfo {
             dimension_type: 0,
             dimension: "test:pocket".into(),
@@ -2821,7 +2873,7 @@ fn client_handles_reach_a_custom_level() {
             .get_mut("minecraft:dimension_type")
             .unwrap()[0]
             .0 = "test:renamed".into();
-        game.set_registries(Arc::new(renamed));
+        game.set_registries(Arc::new(renamed)).unwrap();
         game.enter_remote_dimension(&spawn, false, Reason::Other);
         assert_eq!(game.dimension_type().id, "test:renamed");
         // Reject invalid server numbers and enums without failing the join.
@@ -2845,7 +2897,7 @@ fn client_handles_reach_a_custom_level() {
                     Some(horizon_client::scoreboard::json_to_tag(&invalid)),
                 )],
             );
-            game.set_registries(Arc::new(registries));
+            game.set_registries(Arc::new(registries)).unwrap();
             game.enter_remote_dimension(&spawn, false, Reason::Other);
             assert_eq!(game.dimension_type().coordinate_scale, 8.0, "{field}");
             assert!(game.dimension_type().fast_lava);
@@ -2873,7 +2925,7 @@ fn client_handles_reach_a_custom_level() {
                     Some(horizon_client::scoreboard::json_to_tag(&boundary)),
                 )],
             );
-            game.set_registries(Arc::new(registries));
+            game.set_registries(Arc::new(registries)).unwrap();
             game.enter_remote_dimension(&spawn, false, Reason::Other);
             assert_eq!(
                 game.dimension_type().coordinate_scale,
@@ -2896,7 +2948,7 @@ fn client_handles_reach_a_custom_level() {
                     Some(horizon_client::scoreboard::json_to_tag(&legal)),
                 )],
             );
-            game.set_registries(Arc::new(registries));
+            game.set_registries(Arc::new(registries)).unwrap();
             game.enter_remote_dimension(&spawn, false, Reason::Other);
             assert_eq!(game.dimension_type().coordinate_scale, 4.0);
             assert_eq!(game.dimension_type().ambient_light, ambient);
@@ -3088,7 +3140,8 @@ fn client_handle_reads_answer_from_the_clients_copy() {
                 vec![("minecraft:overworld".into(), None)],
             );
             Arc::new(registries)
-        });
+        })
+        .unwrap();
         game.handle_packet(C::SetTime(play::SetTime {
             game_time: 100,
             clocks: vec![play::ClockState {
@@ -3182,7 +3235,7 @@ fn client_day_time_reads_overworld_clock_across_packets_and_levels() {
             .registries
             .insert("minecraft:dimension_type".into(), dimensions);
         let registries = Arc::new(registries);
-        game.set_registries(registries.clone());
+        game.set_registries(registries.clone()).unwrap();
         let mut spawn = play::SpawnInfo {
             dimension_type: 1,
             dimension: "minecraft:the_end".into(),
@@ -3371,7 +3424,7 @@ fn client_day_time_reads_overworld_clock_across_packets_and_levels() {
         let (client, _server) = Pipe::pair();
         game.connect_local(client, "ClockReadTest").unwrap();
         assert_eq!(fresh.day_time(game), None);
-        game.set_registries(registries);
+        game.set_registries(registries).unwrap();
         game.handle_packet(login(spawn)).unwrap();
         let reconnected = game.level("minecraft:the_nether").unwrap();
         assert_eq!(fresh.day_time(game), None);
@@ -4357,7 +4410,13 @@ fn tracking_emitters_follow_the_packet_target() {
     ];
     let target = 40;
     let start = [5.0, 64.0, 7.0];
-    game.spawn_entity(target, u128::from(target as u32), "minecraft:player", start, [0.0; 3]);
+    game.spawn_entity(
+        target,
+        u128::from(target as u32),
+        "minecraft:player",
+        start,
+        [0.0; 3],
+    );
     game.particles.requested = Some(Vec::new());
     for action in [1, 2] {
         game.handle_packet(C::Animate(play::Animate { id: target, action }))
@@ -4407,7 +4466,13 @@ fn tracking_emitters_follow_the_packet_target() {
         ids: vec![target],
     }))
     .unwrap();
-    game.spawn_entity(target, u128::from(target as u32), "minecraft:player", [28.0, 67.0, 1.0], [0.0; 3]);
+    game.spawn_entity(
+        target,
+        u128::from(target as u32),
+        "minecraft:player",
+        [28.0, 67.0, 1.0],
+        [0.0; 3],
+    );
     game.tick_particles();
     for ty in types {
         check(&game, ty, last, 1.5);
@@ -5336,12 +5401,14 @@ fn chat_is_narrated_with_its_chat_types_narration_decoration() {
     };
     let content = json!("hi");
     let (incoming, _) = parse_snbt(
-        r#"{chat:{translation_key:"commands.message.display.incoming",parameters:["sender","content"],style:{color:"gray",italic:1b}},narration:{translation_key:"chat.type.text.narrate",parameters:["sender","content"]}}"#,
+        r#"{chat:{translation_key:"commands.message.display.incoming",parameters:["sender","content"],style:{color:"gray",italic:1b,text:"PREFIX",extra:["suffix"]}},narration:{translation_key:"chat.type.text.narrate",parameters:["sender","content"],style:{text:"ignored",extra:["ignored"]}}}"#,
     )
     .unwrap();
     let chat = chat_type_decorate(Some(&incoming), Decoration::Chat, &bound, &content);
     assert_eq!(chat["translate"], "commands.message.display.incoming");
     assert_eq!(chat["color"], "gray");
+    assert_eq!(chat["italic"], true);
+    assert!(chat.get("text").is_none() && chat.get("extra").is_none());
     assert_eq!(chat["with"], json!(["Steve", "hi"]));
     assert_eq!(
         chat_type_decorate(Some(&incoming), Decoration::Narration, &bound, &content),
@@ -5595,6 +5662,123 @@ fn look_at_turns_towards_the_target() {
     );
 }
 
+/// `handleLookAt`: a named boat is looked at at its live anchor, not the
+/// point the packet snapshot carries, and `Entity.lookAt` snaps `yHeadRot`,
+/// `yRotO` and `xRotO` with the new turn.
+#[test]
+#[ignore = "daily"]
+fn look_at_turns_to_a_boats_live_anchor_and_snaps_the_old_look() {
+    use horizon_core::geometry::Vec3;
+    use horizon_protocol::packets::play::{self, Clientbound as C};
+
+    super::super::native_entity_refs::tests::with_client_game(|game| {
+        let _connection = connect_menu_test(game);
+        game.handle_packet(C::Login(play::Login {
+            player_id: 7,
+            hardcore: false,
+            levels: vec!["minecraft:overworld".into()],
+            max_players: 20,
+            chunk_radius: 8,
+            simulation_distance: 8,
+            reduced_debug_info: false,
+            show_death_screen: true,
+            limited_crafting: false,
+            spawn: play::SpawnInfo {
+                dimension_type: 0,
+                dimension: "minecraft:overworld".into(),
+                seed: 1,
+                game_type: 0,
+                previous_game_type: None,
+                debug: false,
+                flat: false,
+                last_death: None,
+                portal_cooldown: 0,
+                sea_level: 63,
+            },
+            online_mode: false,
+            enforces_secure_chat: false,
+        }))
+        .unwrap();
+        game.handle_packet(C::PlayerPosition(play::PlayerPosition {
+            teleport: 1,
+            position: [10.5, 70.0, 10.5],
+            delta: [0.0; 3],
+            yaw: 0.0,
+            pitch: 0.0,
+            relatives: 0,
+        }))
+        .unwrap();
+        game.yaw = 45.0;
+        game.pitch = 30.0;
+        game.rope_rot_old = (45.0, 30.0);
+        let kind = game.res.player_type().clone().unwrap();
+        let mut model = horizon_client::mobs::Mob::new(0, kind, Vec3::new(10.5, 70.0, 10.5), 45.0);
+        model.head_yaw = 45.0;
+        model.previous_head_yaw = 33.0;
+        model.head_pitch = 30.0;
+        model.previous_head_pitch = 30.0;
+        game.player_model = Some(model);
+        // The boat sits due east of the player; the packet's point says due
+        // south, where it was when the server sent the packet.
+        game.boats.push(super::super::boats::Boat::new(
+            9,
+            "oak".into(),
+            Vec3::new(13.5, 70.0, 10.5),
+            0.0,
+        ));
+        let look_at = |game: &mut Game, anchor: i32| {
+            game.handle_packet(C::PlayerLookAt(play::PlayerLookAt {
+                from: 0,
+                target: [10.5, 70.0, 13.5],
+                entity: Some(play::LookAtEntity { id: 9, anchor }),
+            }))
+            .unwrap();
+        };
+        // Feet anchor: due east is yaw -90 at level pitch.
+        look_at(game, 0);
+        assert!(
+            (game.yaw + 90.0).abs() < 1e-3 && game.pitch.abs() < 1e-3,
+            "{} {}",
+            game.yaw,
+            game.pitch
+        );
+        assert!((game.rope_rot_old.0 + 90.0).abs() < 1e-3 && game.rope_rot_old.1.abs() < 1e-3);
+        let m = game.player_model.as_ref().unwrap();
+        assert!((m.yaw + 90.0).abs() < 1e-3 && (m.previous_yaw + 90.0).abs() < 1e-3);
+        assert!(
+            (m.head_yaw + 90.0).abs() < 1e-3
+                && m.head_pitch.abs() < 1e-3
+                && m.previous_head_pitch.abs() < 1e-3
+        );
+        assert_eq!(m.previous_head_yaw, 33.0, "lookAt does not snap yHeadRotO");
+
+        // Eyes anchor after the boat moved due south: yaw 0, looking down
+        // at the boat's eyes (0.5625 over a 3-block run).
+        game.boats
+            .update(0, |b| b.position = Vec3::new(10.5, 70.0, 13.5));
+        look_at(game, 1);
+        assert!(game.yaw.abs() < 1e-3, "{}", game.yaw);
+        assert!(game.pitch < -10.0 && game.pitch > -11.0, "{}", game.pitch);
+
+        // A thrown eye of ender is tracked outside the camera view, in
+        // `end.eyes`: its live feet anchor (due east here, while the
+        // packet's point says due south) applies all the same.
+        game.end.add_remote_eye(11, [13.5, 70.0, 10.5], [0.0; 3]);
+        game.handle_packet(C::PlayerLookAt(play::PlayerLookAt {
+            from: 0,
+            target: [10.5, 70.0, 13.5],
+            entity: Some(play::LookAtEntity { id: 11, anchor: 0 }),
+        }))
+        .unwrap();
+        assert!(
+            (game.yaw + 90.0).abs() < 1e-3 && game.pitch.abs() < 1e-3,
+            "{} {}",
+            game.yaw,
+            game.pitch
+        );
+    });
+}
+
 /// `handleMovePlayer` moves the player's pitch and the model's old pitch
 /// (`xRotO`) alike: a relative change keeps the ease a tick began, each
 /// end clamped on its own, and an absolute one snaps both (arismoko/horizon#3844).
@@ -5729,7 +5913,11 @@ fn any_tracked_passenger_makes_its_vehicle_a_vehicle() {
         position: [0.0, 64.0, 0.0],
         codec_base: [0.0, 64.0, 0.0],
         silent: false,
+        spawn_data: 0,
         vehicle: None,
+        pose: mod_api::Pose::Standing,
+        size_answer: None,
+        tick_count: 0,
     };
     let mut entities = HashMap::from([
         (42, tracked("minecraft:player")),
@@ -5775,7 +5963,11 @@ fn a_passenger_set_seats_as_the_list_scan_did() {
         position: [0.0, 64.0, 0.0],
         codec_base: [0.0, 64.0, 0.0],
         silent: false,
+        spawn_data: 0,
         vehicle,
+        pose: mod_api::Pose::Standing,
+        size_answer: None,
+        tick_count: 0,
     };
     // 1 rides 40 and stays listed, 2 rides 40 and is no longer listed, 3
     // rides 41, 4 and -5 ride nothing; 99 is not tracked.
@@ -5830,7 +6022,11 @@ fn seat_passengers_only_touches_listed_and_previous() {
         position: [0.0, 64.0, 0.0],
         codec_base: [0.0, 64.0, 0.0],
         silent: false,
+        spawn_data: 0,
         vehicle,
+        pose: mod_api::Pose::Standing,
+        size_answer: None,
+        tick_count: 0,
     };
     let mut entities = HashMap::from([
         (1, tracked(Some(40))),
@@ -5863,7 +6059,11 @@ fn a_sound_entity_is_heard_where_its_entity_is() {
             position: [8.5, 64.0, -3.5],
             codec_base: [8.5, 64.0, -3.5],
             silent: false,
+            spawn_data: 0,
             vehicle: None,
+            pose: mod_api::Pose::Standing,
+            size_answer: None,
+            tick_count: 0,
         },
     );
     let player = Some((2, [0.5, 70.0, 0.5], false));
@@ -5908,7 +6108,11 @@ fn a_sound_entity_retains_silence_for_players_and_non_mob_targets() {
             position: [8.5, 64.0, -3.5],
             codec_base: [8.5, 64.0, -3.5],
             silent: true,
+            spawn_data: 0,
             vehicle: None,
+            pose: mod_api::Pose::Standing,
+            size_answer: None,
+            tick_count: 0,
         },
     );
     let state = super::entity_sound_state(7, None, None, &tracked, None).unwrap();
@@ -6021,7 +6225,10 @@ fn placement_preview_checks_obstruction_without_changing_the_level() {
     use super::DryLevel;
     use horizon_core::{position::BlockPos, random::LegacyRandom};
     use horizon_world::{
-        level::{Behaviours, LevelAccess, PlaceContext, PlaceOutcome, Ticks, data::load_registry},
+        level::{
+            Behaviours, LevelAccess, PlaceContext, PlaceOutcome, PlacementSource, Ticks,
+            data::load_registry,
+        },
         registry::BlockStateId,
     };
 
@@ -6102,9 +6309,11 @@ fn placement_preview_checks_obstruction_without_changing_the_level() {
             face: horizon_core::geometry::Direction::Up,
             hit: horizon_core::geometry::Vec3::new(0.5, 1.0, 0.5),
             inside: false,
-            yaw: 0.0,
-            pitch: 45.0,
-            sneaking: false,
+            source: PlacementSource::Player {
+                yaw: 0.0,
+                pitch: 45.0,
+                sneaking: false,
+            },
             item: item.into(),
             can_use_game_master_blocks: false,
         };
@@ -6654,7 +6863,14 @@ fn dropped_item_no_gravity_metadata_reaches_the_client() {
             .as_mut()
             .unwrap()
             .pending_items
-            .insert(67, ([0.5, 10.0, 0.5], Vec3::ZERO));
+            .insert(
+                67,
+                super::entity_updates::PendingItem {
+                    position: [0.5, 10.0, 0.5],
+                    velocity: Vec3::ZERO,
+                    no_gravity: false,
+                },
+            );
         let stone = Stack::new(game.item_id("minecraft:stone"), 1);
         let data = |game: &mut Game<'_>, values: Vec<(u8, i32, Value)>| {
             game.handle_packet(C::SetEntityData(play::SetEntityData { id: 67, values }))
@@ -7192,5 +7408,207 @@ fn a_remote_minecart_wobbles_from_its_synched_hurt_counters() {
         game.tick_remote_objects(|_, at| at, |_, yaw| yaw, |_| false);
         let b = &game.boats[0];
         assert_eq!((b.hurt_time, b.damage), (9, 219.0));
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn client_five_reads_window_tick_count_bar_facts_and_channel() {
+    use super::super::native_entity_refs::tests::with_client_game;
+    use horizon_client::{mobs::Mob, motion::PlayerMotion};
+    use horizon_core::geometry::Vec3;
+    use horizon_protocol::{
+        connection::Pipe,
+        packets::play::{
+            self, Clientbound as C, TrackedWaypoint, WaypointId, WaypointTarget, waypoint_operation,
+        },
+    };
+    use mod_api::{ClientHost, PayloadId};
+
+    with_client_game(|game| {
+        // 1. Window size: no window reads None.
+        assert_eq!((&*game as &dyn ClientHost).window_size(), None);
+
+        // 5. Channel check: false before any connection.
+        let chan = PayloadId("test:chan".into());
+        assert!(!(&*game as &dyn ClientHost).has_channel(&chan));
+
+        let (client, _server) = Pipe::pair();
+        game.connect_local(client, "five-reads-client").unwrap();
+        assert!(!(&*game as &dyn ClientHost).has_channel(&chan));
+
+        let horse_kind = game.res.mob_types().get("minecraft:horse").unwrap().clone();
+        let pig_kind = game.res.mob_types().get("minecraft:pig").unwrap().clone();
+        let camel_kind = game.res.mob_types().get("minecraft:camel").unwrap().clone();
+
+        game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
+        game.player.as_mut().unwrap().entity_id = 10;
+
+        let mut horse = Mob::new(30, horse_kind, Vec3::ZERO, 0.0);
+        horse.extra.set_saddled(true);
+        let mut pig = Mob::new(31, pig_kind, Vec3::ZERO, 0.0);
+        pig.extra.set_saddled(true);
+        let mut camel = Mob::new(32, camel_kind, Vec3::ZERO, 0.0);
+        camel.extra.set_saddled(true);
+        game.mobs.extend([horse, pig, camel]);
+
+        let remote = game.remote.as_mut().unwrap();
+        remote.entity_id = 10;
+        remote.logged_in = true;
+        // As after a real Login: the overworld is the heard level, so a
+        // same-dimension Respawn keeps the level (and its tracked entities).
+        remote.heard_level = Some("minecraft:overworld".into());
+        for (id, kind) in [
+            (30, "minecraft:horse"),
+            (31, "minecraft:pig"),
+            (32, "minecraft:camel"),
+            (40, "minecraft:item_display"),
+        ] {
+            remote.entities.insert(
+                id,
+                super::Tracked {
+                    kind: kind.to_owned(),
+                    uuid: id as u128,
+                    position: [0.0; 3],
+                    codec_base: [0.0; 3],
+                    silent: false,
+                    spawn_data: 0,
+                    vehicle: None,
+                    pose: mod_api::Pose::Standing,
+                    size_answer: None,
+                    tick_count: 0,
+                },
+            );
+        }
+
+        // 2. Client tick_count: starts at 0 for local player and tracked entities.
+        let player_ref = game.entity(10).unwrap();
+        let horse_ref = game.entity(30).unwrap();
+        let pig_ref = game.entity(31).unwrap();
+        let display_ref = game.entity(40).unwrap();
+        assert_eq!(player_ref.tick_count(game), Some(0));
+        assert_eq!(horse_ref.tick_count(game), Some(0));
+        assert_eq!(pig_ref.tick_count(game), Some(0));
+        assert_eq!(display_ref.tick_count(game), Some(0));
+
+        let counts = |game: &super::Game<'_>| {
+            [player_ref, horse_ref, pig_ref].map(|entity| entity.tick_count(game).unwrap())
+        };
+        // The player has not loaded yet, but commonTick precedes LocalPlayer.tick.
+        game.tick_remote_player_body(true, false).unwrap();
+        let running = counts(game);
+        assert_eq!(running, [1, 1, 1]);
+        assert_eq!(display_ref.tick_count(game), Some(1));
+
+        game.riding = Some(30);
+        game.tick_remote_player_body(false, false).unwrap();
+        let frozen = counts(game);
+        assert_eq!(frozen, [2, 2, 1]);
+        assert_eq!(display_ref.tick_count(game), Some(1));
+
+        // 3. Contextual bar facts: jumpable_vehicle & has_waypoints.
+        game.riding = None;
+        assert_eq!((&*game as &dyn ClientHost).jumpable_vehicle(), None);
+        game.riding = Some(30);
+        game.remote.as_mut().unwrap().first_passenger = true;
+        assert_eq!(
+            (&*game as &dyn ClientHost).jumpable_vehicle(),
+            Some(horse_ref)
+        );
+        game.remote.as_mut().unwrap().first_passenger = false;
+        assert_eq!((&*game as &dyn ClientHost).jumpable_vehicle(), None);
+        game.remote.as_mut().unwrap().first_passenger = true;
+        game.riding = Some(31); // saddled pig cannot jump
+        assert_eq!((&*game as &dyn ClientHost).jumpable_vehicle(), None);
+        // Past the stand-up transition, or refuse_to_move would still hold.
+        game.mobs[2].age = 100;
+        game.riding = Some(32); // standing saddled camel can jump
+        assert_eq!(
+            (&*game as &dyn ClientHost).jumpable_vehicle(),
+            Some(game.entity(32).unwrap())
+        );
+        // Sitting camel refuses to move -> not jumpable.
+        game.mobs[2].extra.camel_sitting = true;
+        assert_eq!((&*game as &dyn ClientHost).jumpable_vehicle(), None);
+
+        // Waypoints.
+        assert!(!(&*game as &dyn ClientHost).has_waypoints());
+        let wp_id = 0x1234_5678u128;
+        game.handle_waypoint(&TrackedWaypoint {
+            operation: waypoint_operation::TRACK,
+            id: WaypointId::Uuid(wp_id),
+            style: mod_api::Identifier::parse("minecraft:default").unwrap(),
+            color: None,
+            target: WaypointTarget::Block([10, 64, 10]),
+        });
+        assert!((&*game as &dyn ClientHost).has_waypoints());
+        game.remote.as_mut().unwrap().reconfiguring = Some(1);
+        assert!(!(&*game as &dyn ClientHost).has_waypoints());
+        game.remote.as_mut().unwrap().reconfiguring = None;
+        game.handle_waypoint(&TrackedWaypoint {
+            operation: waypoint_operation::UNTRACK,
+            id: WaypointId::Uuid(wp_id),
+            style: mod_api::Identifier::parse("minecraft:default").unwrap(),
+            color: None,
+            target: WaypointTarget::Empty,
+        });
+        assert!(!(&*game as &dyn ClientHost).has_waypoints());
+
+        // Respawn resets local player tick_count to 0 while tracked entities keep theirs.
+        let spawn = play::SpawnInfo {
+            dimension_type: 0,
+            dimension: "minecraft:overworld".into(),
+            seed: 0,
+            game_type: 0,
+            previous_game_type: None,
+            debug: false,
+            flat: true,
+            last_death: None,
+            portal_cooldown: 0,
+            sea_level: 63,
+        };
+        game.handle_packet(C::Respawn(play::Respawn { spawn: spawn.clone(), keep: 0 }))
+            .unwrap();
+        // Respawn replaces the LocalPlayer (and its listener epoch): read the
+        // counters through fresh handles, placing the player if it was dropped.
+        if game.player.is_none() {
+            game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
+            game.player.as_mut().unwrap().entity_id = 10;
+        }
+        assert_eq!(game.entity(10).unwrap().tick_count(game), Some(0));
+        assert_eq!(game.entity(30).unwrap().tick_count(game), Some(2));
+        if let Some(path) = std::env::var_os("HORIZON_CLIENT_COUNT_TRACE") {
+            let respawned = [game.entity(10).unwrap(), game.entity(30).unwrap(), game.entity(31).unwrap()]
+                .map(|entity| entity.tick_count(game).unwrap());
+            std::fs::write(
+                path,
+                serde_json::to_vec(&[running, frozen, respawned]).unwrap(),
+            )
+            .unwrap();
+        }
+
+        // A fresh Login also starts the replacement LocalPlayer at 0: advance
+        // past the respawn reset first, so a retained count would read 1.
+        game.tick_remote_player_body(true, false).unwrap();
+        assert_eq!(game.entity(10).unwrap().tick_count(game), Some(1));
+        game.handle_packet(C::Login(play::Login {
+            player_id: 10,
+            hardcore: false,
+            levels: vec!["minecraft:overworld".into()],
+            max_players: 1,
+            chunk_radius: 2,
+            simulation_distance: 2,
+            reduced_debug_info: false,
+            show_death_screen: true,
+            limited_crafting: false,
+            spawn,
+            online_mode: false,
+            enforces_secure_chat: false,
+        }))
+        .unwrap();
+        // Login leaves the window playerless until the spawn placement packet.
+        game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
+        game.player.as_mut().unwrap().entity_id = 10;
+        assert_eq!(game.entity(10).unwrap().tick_count(game), Some(0));
     });
 }

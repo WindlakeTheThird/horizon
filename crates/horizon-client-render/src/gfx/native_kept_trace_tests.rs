@@ -108,7 +108,14 @@ impl Scene {
             update_mode: wgpu::AccelerationStructureUpdateMode::Build,
         });
         let identity = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
-        tlas[0] = Some(wgpu::TlasInstance::new(&blas, identity, 0, 1));
+        tlas[0] = Some(wgpu::TlasInstance::new(
+            &blas,
+            identity,
+            0,
+            1,
+            0,
+            wgpu::AccelerationStructureInstanceFlags::empty(),
+        ));
         let mut encoder = device.create_command_encoder(&Default::default());
         let entry = wgpu::BlasBuildEntry {
             blas: &blas,
@@ -140,6 +147,7 @@ impl Scene {
                     format: wgpu::TextureFormat::Rgba8Unorm,
                     usage: wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 })
                 .create_view(&wgpu::TextureViewDescriptor {
                     dimension: Some(wgpu::TextureViewDimension::D2Array),
@@ -205,12 +213,18 @@ fn pack_with(
         sprite_views: &scene.sprites,
         ..crate::gfx::native_pack::tests::terrain_shape(&globals, &empty)
     };
+    let constants: Vec<_> = report
+        .manifest
+        .options
+        .iter()
+        .map(|o| (o.id.clone(), o.kind.default_constant()))
+        .collect();
     let (mut pack, _) = NativePack::new(
         device,
         queue,
         &terrain,
         report,
-        &[],
+        &constants,
         (Default::default(), sources),
     )
     .unwrap();
@@ -242,6 +256,7 @@ impl World {
                 format,
                 usage,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         };
         use wgpu::TextureUsages as T;
@@ -350,6 +365,29 @@ fn traces(manifest: &str, files: &[(&str, &str)], shown: impl Fn(Option<f32>) ->
     assert!(error.is_none(), "{error:?}");
 }
 
+#[test]
+fn a_disabled_raster_pass_leaves_the_active_traced_module_in_order() {
+    let manifest = "[ray_tracing]\n\
+                    [[options]]\nid = \"extra\"\nname = \"Extra\"\ntype = \"bool\"\ndefault = false\n\
+                    [[resource]]\nname = \"unused_data\"\nbuffer = 16\nelement = \"f32\"\nkeep = \"view\"\noption = \"extra\"\n\
+                    [[resource]]\nname = \"active_data\"\nbuffer = 16\nelement = \"f32\"\nkeep = \"view\"\n\
+                    [[post]]\nfile = \"extra.wgsl\"\noption = \"extra\"\nreads = [\"unused_data\"]\n\
+                    [[post]]\nfile = \"last.wgsl\"\nreads = [\"active_data\"]\n";
+    let extra = "fn post(input: PostInput) -> vec4<f32> {
+        return vec4<f32>(unused_data[0], 0.0, 1.0, 1.0);
+    }";
+    let last = "fn post(input: PostInput) -> vec4<f32> {
+        let d = trace(vec3<f32>(0.0), vec3<f32>(0.0, 0.0, 1.0), 8.0).distance;
+        return vec4<f32>(select(0.25, d / 8.0, d >= 0.0) + active_data[0],
+                         f32(frame.has_ray_tracing), 0.0, 1.0);
+    }";
+    traces(
+        manifest,
+        &[("extra.wgsl", extra), ("last.wgsl", last)],
+        hit_shown,
+    );
+}
+
 /// A compute `[[post]]` pass traces the scene and writes the hit's distance into a kept buffer
 /// a later pass shows; without the scene its stub writes the miss. Run with
 /// `WGPU_BACKEND=vulkan` and `WGPU_BACKEND=dx12 WGPU_DX12_COMPILER=dxc`.
@@ -425,7 +463,7 @@ fn a_kept_post_pass_reads_its_previous_and_traces() {
 /// and its groups for both parities once, then once for the other scene. Nothing else, ever.
 #[test]
 fn a_traced_pack_makes_its_layouts_and_groups_once() {
-    let Some((instance, device, queue)) = ray_device() else {
+    let Some((_instance, device, queue)) = ray_device() else {
         return;
     };
     let scene = Scene::new(&device, &queue, 4.0, 1);
@@ -433,14 +471,15 @@ fn a_traced_pack_makes_its_layouts_and_groups_once() {
     let (traced, regrown) = (scene.traced(), other.traced());
     let world = World::new(&device);
     let count = || {
-        let hub = instance.generate_report()?.hub;
+        device.as_core()?;
+        let hal = device.get_internal_counters().hal;
         let counts = [
-            hub.bind_group_layouts,
-            hub.bind_groups,
-            hub.render_pipelines,
-            hub.compute_pipelines,
+            &hal.bind_group_layouts,
+            &hal.bind_groups,
+            &hal.render_pipelines,
+            &hal.compute_pipelines,
         ];
-        Some(counts.map(|c| c.num_allocated))
+        Some(counts.map(|c| c.read() as usize))
     };
     // The counts are of live objects: every frame's groups are held to the end, so a group
     // remade counts as made rather than netting to nothing.
@@ -637,6 +676,7 @@ impl EntityLayer {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         Self {
             vertices,

@@ -179,6 +179,7 @@ pub fn changes_game(
             r#loop,
             world_control: _,
             level_reset: _,
+            level_unload: _,
             http: _,
             websocket: _,
             microphone: _,

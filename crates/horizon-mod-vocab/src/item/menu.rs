@@ -79,6 +79,26 @@ pub struct MenuButtonContext {
     pub pos: [i32; 3],
     pub id: i32,
 }
+/// Identity and optional location of a player pressing a mod menu button.
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct MenuButtonClickContext {
+    pub player: u128,
+    pub player_entity_id: i32,
+    pub pos: Option<[i32; 3]>,
+    pub id: i32,
+}
+impl MenuButtonClickContext {
+    /// Record the pressing player, optional menu location and button id.
+    pub fn new(player: u128, player_entity_id: i32, pos: Option<[i32; 3]>, id: i32) -> Self {
+        Self {
+            player,
+            player_entity_id,
+            pos,
+            id,
+        }
+    }
+}
 /// The logical side on which a menu click runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 // exhaustive: a closed set the game matches without a wildcard
@@ -375,5 +395,50 @@ impl MenuSlotContext {
     /// it is empty or the menu has no such slot.
     pub fn slot(&self, container: MenuContainer, index: usize) -> Option<&ItemStack> {
         self.slots.get(container as usize)?.get(index)?.as_ref()
+    }
+}
+
+/// One non-result input slot whose stack changed in a backed blockless mod menu, reported in a
+/// batched [`MenuPart::menu_slot_changed`](crate::MenuPart::menu_slot_changed) call.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct MenuSlotChange {
+    /// The menu container slot index that changed.
+    pub slot: usize,
+    /// The stack in the slot before the change, or `None` if it was empty.
+    pub before: Option<ItemStack>,
+    /// The stack in the slot after the change, or `None` if it is now empty.
+    pub after: Option<ItemStack>,
+}
+
+impl MenuSlotChange {
+    /// Creates a slot-change record for `slot` from `before` to `after`.
+    pub fn new(slot: usize, before: Option<ItemStack>, after: Option<ItemStack>) -> Self {
+        Self {
+            slot,
+            before,
+            after,
+        }
+    }
+}
+
+/// One slot write requested by a [`MenuPart::menu_slot_changed`](crate::MenuPart::menu_slot_changed)
+/// listener to update a backed menu slot (for example, computing or clearing a take-only result
+/// slot).
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct MenuSlotWrite {
+    /// The menu container slot index to write.
+    pub slot: usize,
+    /// The stack to place in the slot, or `None` to clear it.
+    pub stack: Option<ItemStack>,
+}
+
+impl MenuSlotWrite {
+    /// Creates a write setting `slot` to `stack` (or clearing it when `None`).
+    pub fn new(slot: usize, stack: Option<ItemStack>) -> Self {
+        Self { slot, stack }
     }
 }

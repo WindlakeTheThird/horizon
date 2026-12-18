@@ -25,6 +25,7 @@ import lzma
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
@@ -169,7 +170,7 @@ def prebuilt_target() -> Path:
 
 
 # `horizon-stage`, built and run by cargo in the prebuilt target's `tools` folder.
-STAGE_TOOL = ["cargo", "run", "--locked", "--release", "-q", "-p", "horizon-mod-api-gen", "--bin", "horizon-stage", "--"]
+STAGE_TOOL = ["cargo", "run", "--locked", "--release", "-q", "-p", "horizon-stage", "--bin", "horizon-stage", "--"]
 
 
 def staged_tool() -> Path:
@@ -276,7 +277,7 @@ def sync_unchanged(source: Path, destination: Path) -> tuple[int, int, int]:
 
 
 def cargo_features(server: bool, platform: str) -> list[str]:
-    """The game crate's features for this archive. The archive's std is a shared library with its own
+    """Package-qualified features for both the build and its metadata. The archive's std is a shared library with its own
     default-allocator `__rust_alloc`, and the wasm runtime's library, below the game, binds to it. Only ELF's
     dynamic linker (Linux) resolves every library's `__rust_alloc` to the first definition, the game's mimalloc.
     Windows (arismoko/horizon#2394) and macOS (arismoko/horizon#3877) bind each import to the library it was linked against, so a game allocator
@@ -285,7 +286,10 @@ def cargo_features(server: bool, platform: str) -> list[str]:
     library shares std's (the system heap)."""
     features = ["--no-default-features"] if server else []
     if platform != "linux":
-        features += ["--features", "system-allocator"]
+        features += ["--features", f"{GAME}/system-allocator"]
+    if platform == "win32":
+        # Share the host's rendering dependencies through the existing wasm DLL (#25039).
+        features += ["--features", "horizon-mod-wasm/sdk-render"]
     return features
 
 
@@ -585,9 +589,7 @@ def build(out: Path, server: bool) -> None:
     else:
         # The client's executable registers Horizon's official parts, as the release's does. They build in the game
         # library's own build, so features resolve once and every crate they share with it compiles once.
-        command = ["cargo", "build", "--locked", "-p", GAME, "-p", OFFICIAL, "--lib", *common,
-                   *(f"{GAME}/{flag}" if previous == "--features" else flag
-                     for previous, flag in zip([None, *features], features))]
+        command = ["cargo", "build", "--locked", "-p", GAME, "-p", OFFICIAL, "--lib", *common, *features]
         # The release profile's thin LTO never reaches the dylib build: a dylib root builds every crate as plain
         # objects. horizon-official, an rlib root, would make the crates only it uses bitcode only, which rustc
         # refuses with prefer-dynamic on Windows and the executable's plain link can't use anywhere.
@@ -1212,16 +1214,27 @@ def export_count(library: Path) -> int:
     data = library.read_bytes()
     pe = int.from_bytes(data[0x3C:0x40], "little")
     optional = pe + 24
-    directories = optional + (112 if int.from_bytes(data[optional:optional + 2], "little") == 0x20B else 96)
-    export_rva = int.from_bytes(data[directories:directories + 4], "little")
-    sections = optional + int.from_bytes(data[pe + 20:pe + 22], "little")
-    for i in range(int.from_bytes(data[pe + 6:pe + 8], "little")):
-        at = sections + 40 * i
-        address, raw_size, raw = (int.from_bytes(data[at + o:at + o + 4], "little") for o in (12, 16, 20))
+    magic = int.from_bytes(data[optional:optional + 2], "little")
+    if data[:2] != b"MZ" or pe < 0x40 or data[pe:pe + 4] != b"PE\0\0" or magic not in (0x10B, 0x20B):
+        sys.exit(f"{library.name} has an invalid PE header")
+    directories = optional + (112 if magic == 0x20B else 96)
+    section_count, optional_size = struct.unpack_from("<H12xH", data, pe + 6)
+    sections = optional + optional_size
+    header_end = sections + 40 * section_count
+    if directories + 8 > sections or header_end > len(data):
+        sys.exit(f"{library.name} has truncated PE headers")
+    directory_count, export_rva, export_size = struct.unpack_from("<III", data, directories - 4)
+    if not directory_count or not export_rva:
+        sys.exit(f"{library.name} has no export directory")
+    for at in range(sections, header_end, 40):
+        address, raw_size, raw = struct.unpack_from("<III", data, at + 12)
         if address <= export_rva < address + raw_size:
             directory = raw + export_rva - address
-            names = int.from_bytes(data[directory + 24:directory + 28], "little")
-            return names
+            # NumberOfNames is at +24 in the 40-byte export directory. A short slice
+            # passed to int.from_bytes would silently report a smaller count, even zero.
+            if export_size < 40 or raw < header_end or directory + 40 > min(raw + raw_size, len(data)):
+                sys.exit(f"{library.name} has a truncated export directory")
+            return struct.unpack_from("<I", data, directory + 24)[0]
     sys.exit(f"{library.name} has no export directory")
 
 

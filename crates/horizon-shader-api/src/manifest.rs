@@ -124,6 +124,10 @@ pub const MAX_ENTITY_MATERIALS: usize = 64;
 /// The highest `[[entity_materials]]` id: the 16 bits the entity entries keep it in (from bit 16
 /// of their flags, above the tier's 8).
 pub const MAX_ENTITY_MATERIAL_ID: u32 = 65535;
+/// `[[biomes]]` entries a manifest may declare.
+pub const MAX_BIOMES: usize = 64;
+/// The highest `[[biomes]]` key: 0 is `frame.biome_key` when no entry names the biome.
+pub const MAX_BIOME_KEY: u32 = 65535;
 /// `[[particle_lights]]` entries a manifest may declare.
 pub const MAX_PARTICLE_LIGHTS: usize = 32;
 /// Sprite tags a pack may declare: the bits of `MaterialInput.tags`.
@@ -191,6 +195,9 @@ pub struct Manifest {
     /// `EntityInput.entity_material` by the entity's type, block entity's block, or item id: the
     /// first entry with a matching pattern wins (`entity_material`).
     pub entity_materials: Vec<EntityMaterial>,
+    /// `frame.biome_key` by the camera's biome: the first entry with a matching pattern wins
+    /// (`biome_key`).
+    pub biomes: Vec<BiomeEntry>,
     pub budget: Budget,
     /// When the material stage's water mirror (`reflection`) is drawn.
     pub reflection: Option<Reflection>,
@@ -415,6 +422,27 @@ pub fn entity_material(materials: &[EntityMaterial], name: &str, kind: u32) -> u
     materials.iter().find(|m| names(m)).map_or(0, |m| m.id)
 }
 
+/// `[[biomes]]`: `frame.biome_key` is `key` while the camera is in one of the biomes the entry
+/// names: the first entry with a matching pattern wins.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct BiomeEntry {
+    /// 1 to `MAX_BIOME_KEY`: 0 is the key of the biome no entry names, and of an unloaded chunk.
+    pub key: u32,
+    /// Biome names such as `minecraft:swamp` or `*_peaks` (the namespace defaults to
+    /// `minecraft`), each with any number of `*` matching any run of characters.
+    pub biomes: Vec<String>,
+}
+
+/// The `key` of the first `[[biomes]]` entry naming the biome `name` (`namespace:path`), or 0
+/// when none does.
+pub fn biome_key(biomes: &[BiomeEntry], name: &str) -> u32 {
+    biomes
+        .iter()
+        .find(|b| b.biomes.iter().any(|pattern| sprite_matches(pattern, name)))
+        .map_or(0, |b| b.key)
+}
+
 /// `[[lights]]`: the colour of the block light from some blocks, as the material stage reads
 /// it through `block_light_color`.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -594,6 +622,10 @@ pub struct Stage {
     /// 0.2, a compute pass only: the `[[resource]]` names it writes.
     #[serde(default)]
     pub writes: Vec<String>,
+    /// 0.2, a `[[post]]` or `[[before_world]]` entry only: the option that must not be 0 for the
+    /// pass to run.
+    #[serde(default)]
+    pub option: Option<String>,
 }
 
 /// The scales a post pass may draw at.
@@ -711,6 +743,8 @@ struct Raw {
     particle_lights: Vec<ParticleLight>,
     #[serde(default)]
     entity_materials: Vec<EntityMaterial>,
+    #[serde(default)]
+    biomes: Vec<BiomeEntry>,
     #[serde(default)]
     budget: RawBudget,
     reflection: Option<Reflection>,
@@ -1049,6 +1083,20 @@ impl Manifest {
                 "`scale` and `output` are keys of [[post]] only (and `scale` of [sky])".into(),
             ));
         }
+        if raw
+            .sky
+            .iter()
+            .chain(&raw.material)
+            .chain(&raw.vertex)
+            .chain(&raw.weather)
+            .chain(&raw.tonemap)
+            .chain(&raw.entity)
+            .any(|s| s.option.is_some())
+        {
+            return Err(err(
+                "`option` is a key of [[post]], [[before_world]] and [[resource]] only".into(),
+            ));
+        }
         // `[sky] scale`: the sky is drawn at that share of the world's size and stretched over it.
         if let Some(scale) = raw.sky.as_ref().and_then(|s| s.scale)
             && !POST_SCALES.contains(&scale)
@@ -1196,6 +1244,37 @@ impl Manifest {
                 return Err(err(format!("option {id:?} is declared twice")));
             }
             options.push(option);
+        }
+        // `option` names a declared option; the last `[[post]]` entry always draws the picture.
+        let declared = |id: &str| options.iter().any(|o| o.id == id);
+        for (i, p) in raw.post.iter().enumerate() {
+            let Some(id) = &p.option else { continue };
+            if !declared(id) {
+                return Err(err(format!("{}: option: `{id}` is no option", p.file)));
+            }
+            if i + 1 == raw.post.len() {
+                return Err(err(format!(
+                    "{}: the last [[post]] pass draws the picture: no `option`",
+                    p.file
+                )));
+            }
+        }
+        for p in &kept.before_world {
+            if let Some(id) = &p.option
+                && !declared(id)
+            {
+                return Err(err(format!("{}: option: `{id}` is no option", p.file)));
+            }
+        }
+        for r in &kept.resources {
+            if let Some(id) = &r.option
+                && !declared(id)
+            {
+                return Err(err(format!(
+                    "resource {:?}: option: `{id}` is no option",
+                    r.name
+                )));
+            }
         }
         // `RayHit` has a surface's tags and material id, as `MaterialInput` does.
         if !raw.tags.is_empty() && raw.material.is_none() && traced.is_none() {
@@ -1404,6 +1483,23 @@ impl Manifest {
                 ));
             }
         }
+        if raw.biomes.len() > MAX_BIOMES {
+            return Err(err(format!(
+                "{} [[biomes]]; a pack may declare {MAX_BIOMES}",
+                raw.biomes.len()
+            )));
+        }
+        for b in &raw.biomes {
+            if !(1..=MAX_BIOME_KEY).contains(&b.key) {
+                return Err(err(format!(
+                    "[[biomes]] key {} is not in 1..={MAX_BIOME_KEY}",
+                    b.key
+                )));
+            }
+            if b.biomes.is_empty() || b.biomes.iter().any(String::is_empty) {
+                return Err(err("a [[biomes]] entry needs biomes".into()));
+            }
+        }
         let gpu_ms = match raw.budget.gpu_ms {
             Some(ms) if !(ms > 0.0 && ms <= f64::from(MAX_GPU_MS)) => {
                 return Err(err(format!(
@@ -1592,6 +1688,7 @@ impl Manifest {
             lights: raw.lights,
             particle_lights: raw.particle_lights,
             entity_materials: raw.entity_materials,
+            biomes: raw.biomes,
             budget: Budget { gpu_ms },
             reflection: raw.reflection,
             shadow: raw.shadow,

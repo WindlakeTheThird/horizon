@@ -23,6 +23,7 @@ use horizon_core::{
 use horizon_mod_package::content::{
     Block, BlockEntityType, BlockShapes, Content, CreativeTab, EntityType, FluidLook, MenuType,
     MobEffect, Rarity, StateProperty, StateValues, VanillaBlockShapes, VanillaShape,
+    sort_creative_tabs,
 };
 use horizon_mod_package::manifest::{
     JarInputsError, JarRef, collect_jar_requirements, missing_jars,
@@ -131,8 +132,16 @@ pub fn block_menus(mods: &[ContentMod]) -> Vec<(String, String)> {
         .collect()
 }
 
-static FLUID_LOOKS: std::sync::RwLock<BTreeMap<String, FluidLook>> =
-    std::sync::RwLock::new(BTreeMap::new());
+struct FluidLooks {
+    by_id: BTreeMap<String, FluidLook>,
+    // Ambiguous declarations cannot safely drain back to either source.
+    by_bucket: BTreeMap<String, Option<String>>,
+}
+
+static FLUID_LOOKS: std::sync::RwLock<FluidLooks> = std::sync::RwLock::new(FluidLooks {
+    by_id: BTreeMap::new(),
+    by_bucket: BTreeMap::new(),
+});
 
 /// Remembers how the mods' fluids look (`data/<id>/horizon/fluid/`), for what the client draws.
 pub fn set_fluid_looks(mods: &[ContentMod]) {
@@ -142,7 +151,27 @@ pub fn set_fluid_looks(mods: &[ContentMod]) {
         .map(|f| (f.id.clone(), f.clone()))
         .collect();
     crate::fluid_models::set_world_looks(looks.values());
-    *FLUID_LOOKS.write().unwrap_or_else(|e| e.into_inner()) = looks;
+    let mut by_bucket = BTreeMap::new();
+    for look in looks.values() {
+        if let Some(item) = &look.bucket_item
+            && !look.world.as_ref().is_some_and(|world| world.bucket)
+        {
+            by_bucket
+                .entry(item.clone())
+                .and_modify(|fluid| *fluid = None)
+                .or_insert_with(|| Some(look.id.clone()));
+        }
+    }
+    *FLUID_LOOKS.write().unwrap_or_else(|e| e.into_inner()) = FluidLooks {
+        by_id: looks,
+        by_bucket,
+    };
+}
+
+/// Resolve a non-generated filled container to its unique declared source.
+pub fn declared_bucket_fluid<T>(item: &str, resolve: impl FnOnce(&str) -> Option<T>) -> Option<T> {
+    let looks = FLUID_LOOKS.read().unwrap_or_else(|e| e.into_inner());
+    resolve(looks.by_bucket.get(item)?.as_deref()?)
 }
 
 /// Registers the world fluids the mods declare, before any block table is read from the root.
@@ -152,7 +181,7 @@ pub fn register_world_fluids(
 ) -> std::result::Result<Vec<String>, horizon_world::fluid::ModFluidRegistrationError> {
     let mut names = Vec::new();
     for look in mods.iter().flat_map(|m| &m.content.fluids) {
-        let Some(world) = look.world else { continue };
+        let Some(world) = &look.world else { continue };
         let flowing_id = look.flowing_id();
         names.push(look.id.clone());
         names.push(flowing_id.clone());
@@ -173,13 +202,14 @@ pub fn register_world_fluids(
 
 #[path = "mod_content_fluid_declarations.rs"]
 mod fluid_declarations;
-pub use fluid_declarations::accept_world_fluids;
+pub use fluid_declarations::{accept_world_fluids, native_world_bucket};
 
 /// How the fluid `id` looks, when a mod declares it.
 pub fn fluid_look(id: &str) -> Option<FluidLook> {
     FLUID_LOOKS
         .read()
         .unwrap_or_else(|e| e.into_inner())
+        .by_id
         .get(id)
         .cloned()
 }
@@ -192,6 +222,7 @@ pub fn fluid_looks_snapshot() -> BTreeMap<String, FluidLook> {
     FLUID_LOOKS
         .read()
         .unwrap_or_else(|e| e.into_inner())
+        .by_id
         .clone()
 }
 
@@ -1068,7 +1099,7 @@ struct Plan<'a> {
     defaults: BTreeMap<String, u32>,
     /// The gameplay rows' sound objects, by block, for `sounds` overrides.
     sounds: BTreeMap<String, J>,
-    /// The mods' creative tabs, in mod order.
+    /// The mods' creative tabs, in display order.
     tabs: Vec<&'a CreativeTab>,
     /// The mods' English names of their items and blocks (`item.<ns>.<path>`,
     /// `block.<ns>.<path>`), for the search tab.
@@ -1537,6 +1568,18 @@ impl<'a> Plan<'a> {
                     Some(file) => format!("{file}: {}", decl.id),
                     None => decl.id.clone(),
                 };
+                // Its block entity publishes its shapes, so one must stand there: a block entity
+                // type's, or the one a block with a menu gets.
+                if decl.shapes_from_block_entity
+                    && !block_entity_factories.contains_key(decl.id.as_str())
+                    && decl.menu.is_none()
+                {
+                    return Err(format!(
+                        "{decl_label}: shapes_from_block_entity needs a block entity type that \
+                         owns the block"
+                    )
+                    .into());
+                }
                 for key in decl.state_properties.keys() {
                     if properties(default).is_some_and(|p| p.get(key).is_some()) {
                         return Err(format!(
@@ -1816,10 +1859,11 @@ impl<'a> Plan<'a> {
         // Block items and standalone items share the same registry. Sort
         // them together by mod ID and entry name before assigning IDs.
         items.sort_by(|a, b| a.rename.to.cmp(&b.rename.to));
-        let mut tabs = Vec::new();
-        for m in &sorted {
-            tabs.extend(m.content.creative_tabs.iter());
-        }
+        let mut tabs: Vec<_> = sorted
+            .iter()
+            .flat_map(|m| &m.content.creative_tabs)
+            .collect();
+        sort_creative_tabs(&mut tabs)?;
         let effects = mob_effects(mods);
         let mut stew_effects = BTreeMap::new();
         if blocks
@@ -2653,6 +2697,17 @@ impl<'a> Plan<'a> {
             if !scaffolding.is_empty() {
                 root.insert("scaffolding_collision".into(), Tag::IntArray(scaffolding));
             }
+            let mut published = Vec::new();
+            for block in &self.blocks {
+                if block.decl.shapes_from_block_entity {
+                    for offset in 0..block.order.len() {
+                        published.push((block.rename.first as usize + offset) as i32);
+                    }
+                }
+            }
+            if !published.is_empty() {
+                root.insert("block_entity_shapes".into(), Tag::IntArray(published));
+            }
         }
         let Some(Tag::IntArray(mapping)) = root.get_mut(&JavaString::from("cached_shapes")) else {
             return Err("collision table has no mapping".into());
@@ -2690,7 +2745,17 @@ impl<'a> Plan<'a> {
             row.set("column", J::Num((slot % 5).into()));
             row.set("page", J::Num((1 + i / 10).into()));
             row.set("title", J::Str(tab.title.clone()));
-            row.set("icon", stack(&tab.icon));
+            let icon = tab.icon_components.as_ref().map_or_else(
+                || stack(&tab.icon),
+                |components| {
+                    J::Str(format!(
+                        "{{count:1,id:\"{}\",components:{}}}",
+                        tab.icon,
+                        horizon_world::snbt_text::to_snbt(components)
+                    ))
+                },
+            );
+            row.set("icon", icon);
             row.set("visible", J::Bool(true));
             let items = tab
                 .items

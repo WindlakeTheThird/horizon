@@ -242,7 +242,7 @@ fn client_update_fields_reach_every_viewer_once_and_wait_without_viewers() {
     );
     let states = ["minecraft:air", "test:machine"].map(|n| (Arc::<str>::from(n), false, None));
     hub.encoder = ChunkEncoder::with_types(states, &builtin, &[], &[], Some(&types));
-    hub.encoder.mod_update_tag = Some(|_, entity| {
+    hub.encoder.mod_update_tag = Some(|_, _, entity| {
         BUILT.fetch_add(1, Ordering::Relaxed);
         Some(entity.nbt.clone())
     });
@@ -377,6 +377,146 @@ fn a_glide_ended_this_tick_reaches_its_client_a_tick_later() {
     );
 }
 
+/// A mod-held pose (`EntityRef::set_pose` with `hold`) outranks the glide-end delay in
+/// `own_pose`: landing from a glide while held publishes the held pose (what the watchers
+/// already see), not one tick of `FallFlying`, and the glide-end marker is still consumed.
+#[test]
+fn a_held_pose_outranks_the_glide_end_pose_for_its_owner() {
+    use crate::pose::Pose;
+    fn data(rx: &std::sync::mpsc::Receiver<crate::lan::Out>) -> Vec<(u8, Value)> {
+        let mut sent = Vec::new();
+        while let Ok(out) = rx.try_recv() {
+            let crate::lan::Out::Packet(body) = out else {
+                continue;
+            };
+            let mut r = horizon_protocol::buf::Reader::new(&body);
+            let id = r.varint().unwrap();
+            if let C::SetEntityData(p) = C::decode(id, r.rest()).unwrap() {
+                sent.extend(
+                    p.values
+                        .into_iter()
+                        .filter(|(i, _, _)| *i == 0 || *i == 6)
+                        .map(|(i, _, v)| (i, v)),
+                );
+            }
+        }
+        sent
+    }
+    let root = std::env::var_os("HORIZON_TEST_RESOURCES")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../.local/horizon-client")
+                .join(horizon_core::VANILLA_VERSION)
+        });
+    if !root.join("movement-properties.nbt").exists() {
+        return;
+    }
+    let assets = crate::assets::Assets::load(&root).unwrap();
+    let resources = crate::motion::MotionResources::load(&root, &assets).unwrap();
+    let mut body =
+        crate::motion::PlayerMotion::new(&resources, horizon_core::geometry::Vec3::ZERO).unwrap();
+    body.set_held_pose(Pose::Crouching, true).unwrap();
+    let (mut hub, rx) = hub_with_a_guest();
+    hub.guests.update(0, |g| g.motion = Some(Box::new(body)));
+    hub.sync_player_state(0);
+    let _ = data(&rx);
+    assert_eq!(hub.guests[0].sent_pose, Pose::Crouching);
+    hub.guests.update(0, |g| g.end_glide());
+    hub.sync_player_state(0);
+    // The shared fall-flying flag still shows for the landing tick (vanilla's delayed glide
+    // end, as in `a_glide_ended_this_tick_reaches_its_client_a_tick_later`), but no pose
+    // packet follows it: the pose stays the held Crouching the watchers already see.
+    assert_eq!(
+        data(&rx),
+        [(0, Value::Byte(-128))],
+        "no FallFlying pose interlude for a held pose"
+    );
+    assert_eq!(hub.guests[0].sent_pose, Pose::Crouching);
+    hub.sync_player_state(0);
+    assert_eq!(
+        data(&rx),
+        [(0, Value::Byte(0))],
+        "the flag clears a tick later"
+    );
+    assert!(
+        !hub.guests[0].glide_end_unsent,
+        "the glide-end marker was consumed"
+    );
+}
+
+/// `fill_player_state` (the live watcher path used by `track_entities`) gives a mod-held
+/// pose precedence over the unheld desired pose, including holding `Standing` while swimming.
+#[test]
+fn fill_player_state_publishes_held_pose_ahead_of_desired_pose() {
+    use crate::pose::Pose;
+    let pose_meta = |flags: (bool, bool, bool), body: BodyFlags| -> Option<i32> {
+        let mut state = EntityState::default();
+        Hub::fill_player_state(
+            &mut state,
+            [0.0; 3],
+            (0.0, 0.0, 0.0),
+            true,
+            flags,
+            body,
+            0,
+            None,
+            0,
+            1,
+            20.0,
+        );
+        state.meta.into_iter().find_map(|(idx, ser, val)| {
+            (idx == 6 && ser == serializer::POSE)
+                .then_some(val)
+                .and_then(|v| match v {
+                    Value::Id(id) => Some(id),
+                    _ => None,
+                })
+        })
+    };
+
+    // Held non-standing poses reach watchers even when the guest is not in a bed/gliding/riptide.
+    for held in [Pose::Sleeping, Pose::FallFlying, Pose::SpinAttack] {
+        assert_eq!(
+            pose_meta(
+                (false, false, false),
+                BodyFlags {
+                    held_pose: Some(held),
+                    ..BodyFlags::default()
+                },
+            ),
+            Some(held.id()),
+            "watchers should see held {held:?}"
+        );
+    }
+
+    // Held Standing suppresses an unheld Swimming/Crouching pose (default 0 is omitted).
+    assert_eq!(
+        pose_meta(
+            (true, false, false),
+            BodyFlags {
+                swimming: true,
+                held_pose: Some(Pose::Standing),
+                ..BodyFlags::default()
+            },
+        ),
+        None,
+        "held Standing should override swimming/sneaking"
+    );
+
+    // Without a hold, desired pose still applies.
+    assert_eq!(
+        pose_meta(
+            (false, false, false),
+            BodyFlags {
+                swimming: true,
+                ..BodyFlags::default()
+            },
+        ),
+        Some(Pose::Swimming.id()),
+    );
+}
+
 #[test]
 fn self_pose_wire_lifecycle_preserves_existing_publishers() {
     use crate::pose::Pose;
@@ -507,8 +647,8 @@ fn self_pose_wire_lifecycle_preserves_existing_publishers() {
     hub.sync_player_state(0);
     assert_eq!(
         drain(&rx).0,
-        [pose(Pose::Crouching)],
-        "KEEP_NONE reset makes the actual crouch dirty again"
+        [flags(2), pose(Pose::Crouching)],
+        "KEEP_NONE reset makes the actual flags and crouch dirty again"
     );
     hub.sync_player_state(0);
     assert!(drain(&rx).0.is_empty());
@@ -949,6 +1089,56 @@ fn hub_with_sync(sync: SyncData) -> (Hub, std::sync::mpsc::Receiver<crate::lan::
     bob.dimension = "minecraft:overworld".into();
     hub.guests.push(bob);
     (hub, rx)
+}
+
+/// `handleDebugSubscriptionRequest` → `ServerPlayer.requestDebugSubscriptions`,
+/// then `ServerPlayer.debugSubscriptions`' permission gate, wholesale
+/// replacement, and the disconnect prune (`ServerDebugSubscribers.tick`).
+#[test]
+fn debug_subscription_requests_register_gate_replace_and_unregister() {
+    use horizon_protocol::packets::play::debug_subscription::*;
+    let (mut hub, _rx) = hub_with_a_guest();
+    // The guest (conn 1, no permissions) asks for tick time and pois, with
+    // a duplicate: stored once, as a set.
+    hub.request_debug_subscriptions(1, &[DEDICATED_SERVER_TICK_TIME, POIS, POIS]);
+    assert_eq!(
+        hub.guests[0].debug_subscriptions,
+        [DEDICATED_SERVER_TICK_TIME, POIS]
+    );
+    // Without the permissions the gated view is empty and no emitter sees
+    // a subscriber, exactly as debugSubscriptions() returns Set.of().
+    assert!(hub.debug_subscriptions(&hub.guests[0]).is_empty());
+    assert!(
+        hub.debug_subscriber_conns(DEDICATED_SERVER_TICK_TIME)
+            .is_empty()
+    );
+    assert!(!hub.has_debug_subscriber(POIS));
+
+    // An op (permission level 2) sees its subscriptions.
+    hub.guests.update(0, |g| g.permission = 2);
+    assert_eq!(
+        hub.debug_subscriptions(&hub.guests[0]),
+        [DEDICATED_SERVER_TICK_TIME, POIS]
+    );
+    assert_eq!(hub.debug_subscriber_conns(POIS), [1]);
+    assert!(hub.has_debug_subscriber(DEDICATED_SERVER_TICK_TIME));
+    assert!(hub.debug_subscriber_conns(RAIDS).is_empty());
+
+    // The integrated owner is allowed at level 0 too.
+    hub.guests.update(0, |g| g.permission = 0);
+    hub.singleplayer_owner = Some(1);
+    assert_eq!(hub.debug_subscriber_conns(POIS), [1]);
+
+    // A second request replaces the set wholesale.
+    hub.request_debug_subscriptions(1, &[RAIDS]);
+    assert!(hub.debug_subscriber_conns(POIS).is_empty());
+    assert_eq!(hub.debug_subscriber_conns(RAIDS), [1]);
+
+    // Disconnect unregisters: the leaving guest's set is cleared and no
+    // subscriber remains.
+    let gone = hub.remove_guest(0, "disconnect");
+    assert!(gone.debug_subscriptions.is_empty());
+    assert!(hub.debug_subscriber_conns(RAIDS).is_empty());
 }
 
 /// #20418/#19251: a login whose profile already has a participating guest
@@ -1463,6 +1653,134 @@ fn a_shared_flag_cleared_after_a_level_change_reaches_the_player() {
     hub.guests.update(0, |g| g.sneaking = false);
     hub.sync_player_state(0);
     assert_eq!(shared_flags_sent(&rx), [0]);
+}
+
+#[test]
+fn a_delayed_credits_respawn_republishes_data_and_starts_fresh_grace() {
+    use crate::lan::guest::{ARRIVAL_GRACE, LOADING_GRACE};
+    let (mut hub, rx) = hub_with_a_guest();
+    hub.guests.update(0, |g| {
+        g.score = 10;
+        g.sneaking = true;
+        g.stuck = (3, 1);
+    });
+    let published = || {
+        rx.try_iter()
+            .filter_map(|out| {
+                let crate::lan::Out::Packet(body) = out else {
+                    return None;
+                };
+                let mut r = horizon_protocol::buf::Reader::new(&body);
+                let C::SetEntityData(p) = C::decode(r.varint().unwrap(), r.rest()).ok()? else {
+                    return None;
+                };
+                Some(p.values)
+            })
+            .flatten()
+            .filter(|(index, _, _)| matches!(index, 0 | 12 | 13 | 18))
+            .collect::<Vec<_>>()
+    };
+    hub.sync_player_state(0);
+    let initial = published();
+    assert_eq!(
+        initial,
+        [
+            (0, serializer::BYTE, Value::Byte(2)),
+            (12, serializer::INT, Value::Int(3)),
+            (13, serializer::INT, Value::Int(1)),
+            (18, serializer::INT, Value::Int(10)),
+        ]
+    );
+    let at = [0.5, 125.0, 0.5];
+    hub.begin_credits_respawn(0, at);
+    hub.ticks += 400;
+    let landed = hub.ticks;
+    let ctx = TickCtx {
+        sea_level: 63,
+        world: &mut floor_at(0),
+        entities: &[],
+        next_entity: &mut 2,
+        spawn: at,
+        spawn_angle: [0.0; 2],
+        spawn_dimension: "minecraft:overworld",
+        difficulty: 2,
+        difficulty_locked: false,
+        clock_rate: 1.0,
+        tick_rate: 20.0,
+        tick_frozen: false,
+        tick_steps: Default::default(),
+        collision: None,
+        border: &crate::worldborder::WorldBorder::default(),
+        streaming: None,
+    };
+    hub.respawn(0, at, None, &ctx);
+    hub.sync_player_state(0);
+    assert_eq!(published(), initial);
+    hub.sync_player_state(0);
+    assert!(published().is_empty());
+    // Isolate each deadline: first the unsent chunk, then loading alone.
+    hub.guests.update(0, |g| g.loading = false);
+    hub.ticks = landed + ARRIVAL_GRACE - 1;
+    assert!(hub.hover_excused(&hub.guests[0], at));
+    hub.ticks += 1;
+    assert!(!hub.hover_excused(&hub.guests[0], at));
+    hub.guests.update(0, |g| g.loading = true);
+    hub.ticks = landed + LOADING_GRACE - 1;
+    assert!(hub.hover_excused(&hub.guests[0], at));
+    hub.ticks += 1;
+    assert!(!hub.hover_excused(&hub.guests[0], at));
+}
+
+#[test]
+fn a_level_change_during_staged_credits_sends_keep_one_respawn() {
+    let (mut hub, rx) = hub_with_a_guest();
+    hub.guests.update(0, |g| {
+        g.score = 10;
+        g.sent_score = 10;
+        g.sent_shared = 2;
+        g.sent_skin = 0x7f;
+    });
+    let at = [0.5, 125.0, 0.5];
+    hub.begin_credits_respawn(0, at);
+    while rx.try_recv().is_ok() {}
+
+    hub.set_dimension("minecraft:the_nether");
+    let dest = [10.5, 64.0, 20.5];
+    let ctx = TickCtx {
+        sea_level: 63,
+        world: &mut floor_at(0),
+        entities: &[],
+        next_entity: &mut 2,
+        spawn: dest,
+        spawn_angle: [0.0; 2],
+        spawn_dimension: "minecraft:overworld",
+        difficulty: 2,
+        difficulty_locked: false,
+        clock_rate: 1.0,
+        tick_rate: 20.0,
+        tick_frozen: false,
+        tick_steps: Default::default(),
+        collision: None,
+        border: &crate::worldborder::WorldBorder::default(),
+        streaming: None,
+    };
+    hub.change_level(0, dest, 90.0, Some(15.0), false, 0, &ctx);
+
+    let g = &hub.guests[0];
+    assert!(!g.credits_pending);
+    assert_eq!(g.dimension.as_str(), "minecraft:the_nether");
+    assert_eq!((g.sent_score, g.sent_shared, g.sent_skin), (0, 0, 0));
+    let mut respawns = Vec::new();
+    while let Ok(out) = rx.try_recv() {
+        let crate::lan::Out::Packet(body) = out else {
+            continue;
+        };
+        let mut r = horizon_protocol::buf::Reader::new(&body);
+        if let Ok(C::Respawn(p)) = C::decode(r.varint().unwrap(), r.rest()) {
+            respawns.push(p.keep);
+        }
+    }
+    assert_eq!(respawns, [1]);
 }
 
 /// A mod menu whose part keeps it open (`menu_still_valid`) still closes
@@ -3888,6 +4206,31 @@ fn memory_connection_first_view_sends_every_ready_column() {
         "an empty queue sends nothing"
     );
 }
+#[test]
+fn a_late_teleport_accept_cannot_interrupt_the_credits_landing() {
+    let (mut hub, _rx) = hub_with_a_guest();
+    hub.teleport(0, Some([5.0, 70.0, 5.0]));
+    let id = hub.guests[0].teleport_counter;
+    let at = [10.5, 140.0, 11.5];
+    hub.begin_credits_respawn(0, at);
+    tick_packet(
+        &mut hub,
+        &mut floor_at(0),
+        S::AcceptTeleportation(play::AcceptTeleportation {
+            id,
+            x: 5.0,
+            y: 70.0,
+            z: 5.0,
+            yaw: 0.0,
+            pitch: 0.0,
+        }),
+    );
+    let g = &hub.guests[0];
+    assert!(g.left_reason.is_empty());
+    assert_eq!(g.position, at);
+    assert!(g.credits_pending && g.awaiting_teleport.is_none());
+}
+
 /// `ServerGamePacketListenerImpl.handleAcceptTeleportPacket`: an accept whose id is
 /// the last teleport's (`awaitingTeleport`) while none is awaited any more
 /// (`awaitingPositionFromClient` is null) disconnects with

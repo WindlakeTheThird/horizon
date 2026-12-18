@@ -40,6 +40,59 @@ the sign's block position and whether its front side is being edited. It returns
 editor open, or outside a world. A close of the sign editor always sends the sign update, however it
 closes; there is no close that skips it, because the vanilla client never omits that packet.
 
+## Replacing a built-in screen
+
+Answering `ScreenOpening::ModScreen` in `screen_opening` opens the answering mod's own screen instead
+of the stock screen that was about to open. The first mod to answer wins, in load order, and no later
+listener is asked, so two mods that both replace the same screen resolve by load order alone. Where a
+mod's screen cannot open, the requested stock screen opens instead. The player's Allow Mod Screen
+Replacement option governs these answers only: with it off, a `ModScreen` answer falls back to the
+requested stock screen, while a mod opening its own screen over the world is unaffected.
+
+`ClientHost::replaced_screen()` reports the stock screen a mod screen replaced, or the container
+screen a mod screen covers when it opens over a server menu with `mod_screen_open_over_menu`. It
+returns the same `ScreenIdentity` shape as `current_screen()`, with `menu` tracking the live menu type
+where one can be derived. It is `None` for a mod screen opened over the world, and it clears when the
+mod screen closes, another screen replaces it, the covered server menu closes, or the player
+disconnects.
+
+While a mod screen covers a container screen, the menu stays operable through the replacement:
+`screen_menu()` answers the covered menu, slot holds and gives reads answer for it, and `menu_click()`
+and `menu_close()` act on it through the usual prediction and container packets. The stock screen's
+slot boxes and hovered-slot layout do not follow the replacement; a replacing mod lays out its own
+slots. Pause follows the replaced screen: replacing the pause menu, options, or statistics pauses a
+single-player game, replacing the inventory, chat, or creative screen does not, and a mod screen over
+the world does not pause.
+
+Under a mod screen replacing the inventory, slot kinds, slot backing, slot holds and gives, the
+carried stack and clicks work through the normal prediction and `ContainerClick` path; server
+corrections win, and closing returns the carried stack exactly as stock. Under a mod screen replacing
+the creative screen, the creative catalog and `destroy_carried` answer, while creative click
+submission is refused because creative rules cannot be honoured through the `ContainerClick` path.
+The recipe book panel and recipe placement and the stock exclusion areas do not follow a replacement:
+`screen_exclusion()` answers only the `screen_exclusion_areas` hook areas, and the replacement
+declares its own panels through that hook. A replacing mod that wants recipe placement must offer
+its own handling, because recipe book placement still requires the stock inventory screen.
+
+## Controller and keyboard navigation
+
+Use `Hooks::screen_action_pre` on a mod-owned screen or a replaced game screen. `event.screen`
+identifies the current screen. `event.input.action` reports a direction, tab-order step, activation,
+back, stick scroll, or page change. `event.input.source` distinguishes controller from keyboard
+without exposing hardware button numbers. Return `Flow::Cancel` when your mod handles the action;
+the built-in screen does not act on it. An unhandled action keeps its normal behavior and timing.
+
+Register the buttons with `DrawContext::widget_button` during rendering and let direction and Tab
+actions continue. Controller and keyboard focus use those same registered targets. When `Activate`
+arrives, compare `event.input.focused` with the rectangle you passed to `widget_button`, run your
+button's action, and cancel. A replacement with its own focus model can instead consume the
+navigation actions and maintain its selection. A gamepad's clicks, wheel and drags reach the
+mouse hooks as the mouse's do.
+
+The action hook follows the ready title and in-world screens; the startup loader, protected prompts,
+and the on-screen keyboard keep their own input. Controller repeats and scroll speed use the
+player's settings.
+
 ## The mouse cursor over a mod's controls
 
 The game shows a pointing hand over its buttons and an I-beam over its text fields. A mod that draws its own
@@ -449,3 +502,46 @@ resource-pack and Create New World screens continues to run unchanged. Paths are
 OS `PathBuf`s without UTF-8 conversion; the engine reads no dropped file and sends no packet.
 Nothing is collected when no mod listens, and drops while no screen is open (or on connect,
 loading, or modal prompt screens) fire nothing.
+
+## Opening a link or folder
+
+A client mod's screen or button can ask to open a web link or a folder on the player's computer
+without needing `&mut dyn ClientHost` — both methods take `&self`, so they can be called directly
+from screen input hooks such as `screen_mouse_button_pressed_pre`:
+
+```rust,ignore
+fn screen_mouse_button_pressed_pre(
+    &self,
+    host: &dyn ClientHost,
+    event: &mut ScreenMouseButtonPressedPreEvent<'_>,
+) -> Flow {
+    if host.mod_screen() != Some(ID) || event.button != 0 {
+        return Flow::Continue;
+    }
+    if self.wiki_button.contains(event.screen.mouse) {
+        host.open_url("https://example.com/wiki");
+        return Flow::Cancel;
+    }
+    if self.config_button.contains(event.screen.mouse) {
+        host.open_folder(ClientFolder::Config);
+        return Flow::Cancel;
+    }
+    Flow::Continue
+}
+```
+
+- **`ClientHost::open_url(url)`** shows vanilla's untrusted link confirmation screen
+  (`ConfirmLinkScreen`) over the current screen before anything opens: the player chooses **Yes**
+  to open it in the system browser, **Copy to Clipboard**, or **No** / Escape to return to the
+  screen underneath. Only `http://` and `https://` URLs with a non-empty host and no whitespace or
+  control characters are accepted. Returns `false` for any other URL, while another link
+  confirmation prompt is already open or queued, on a server, for a splitscreen guest, or in
+  headless mode.
+- **`ClientHost::open_folder(folder)`** opens one of three allowed folders in the desktop's file
+  manager (`Blaze3D.openPath`), creating the folder first if it does not exist:
+  - `ClientFolder::Config`: the calling mod's own `config/<mod id>/` folder
+  - `ClientFolder::Data`: the calling mod's own `horizon-mod-data/<mod id>/` folder
+  - `ClientFolder::Screenshots`: the player's `screenshots/` folder
+  `ClientFolder` is `#[non_exhaustive]`. Returns `false` on a server, for a splitscreen guest, in
+  headless mode, outside a mod call (for `Config` and `Data`), or if creating or opening the
+  folder fails.

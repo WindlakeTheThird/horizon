@@ -32,6 +32,8 @@ enum ScreenDecision {
     Keep,
     /// `ModScreen`: this mod's own screen opens instead.
     ModScreen(&'static str),
+    /// `Vanilla(target)`: this vanilla screen opens instead.
+    Vanilla(mod_api::ScreenTarget, &'static str),
 }
 
 fn observed_overlay_id(overlays: &[(bool, &'static str)]) -> Option<&'static str> {
@@ -151,21 +153,42 @@ impl Game<'_> {
         if self.screen == screen {
             return;
         }
+        let requested = screen;
         let mut screen = screen;
         let mut owner = None;
+        let mut replaced = None;
         if self.screen_hooks_heard() {
             let decision = {
-                let current = self.screen_change_view(self.screen);
-                let new = self.screen_change_view(screen);
-                self.decide_screen(&current, &new, self.screen != Screen::Playing)
+                let current = self.screen_change_view_for_set(self.screen);
+                let new = self.screen_change_view_for_set(screen);
+                let closes = self.screen != Screen::Playing || self.title.is_some();
+                self.decide_screen(&current, &new, closes)
             };
             match decision {
                 ScreenDecision::Keep => return,
                 ScreenDecision::ModScreen(mod_id) => {
+                    replaced = (screen != Screen::Playing && screen != Screen::Mod).then_some(screen);
                     screen = Screen::Mod;
                     owner = Some(mod_id);
                 }
+                ScreenDecision::Vanilla(target, mod_id) => {
+                    if self.apply_vanilla_target(target, mod_id) {
+                        return;
+                    }
+                }
                 ScreenDecision::Open => {}
+            }
+            // The title is observed as an overlay. Its Closing just fired;
+            // leave the new screen's Init.Post to the frame observer.
+            if self.screen == Screen::Playing
+                && let Some(title) = &self.title
+                && self
+                    .screen_state
+                    .observed
+                    .as_ref()
+                    .is_some_and(|old| old.overlay && old.id == title.mode.id())
+            {
+                self.screen_state.observed = None;
             }
         }
         if self.screen == screen && owner.is_none() {
@@ -174,7 +197,26 @@ impl Game<'_> {
         if self.screen == Screen::Options {
             self.ui.options.discard_draw();
         }
+        if self.screen == Screen::Mod
+            && self.native_replaced_screen == Some(Screen::Inventory)
+            && requested != Screen::Inventory
+        {
+            // Leaving an inventory replacement (Escape, `mod_screen_close`, or
+            // another screen): close the menu it covers like stock Escape.
+            self.close_container();
+        }
         self.apply_screen_with_mod_book(screen, owner);
+        if owner.is_some() {
+            self.native_replaced_screen = replaced;
+        }
+        // Returning to the title already ran Opening too. Announce its init
+        // without letting the overlay observer repeat the transition.
+        if screen == Screen::Playing && self.title.is_some() && self.screen_hooks_heard() {
+            self.screen_state.observed = self.observed_now();
+            if let Some(title) = self.observed_now() {
+                self.run_screen_init_post(&title.view());
+            }
+        }
     }
     /// Whether a change of screen asks the screen hooks: a mod listens to
     /// `screen_opening` or `screen_closing`, on a client's own `Game` (not a
@@ -182,6 +224,8 @@ impl Game<'_> {
     fn screen_hooks_heard(&self) -> bool {
         (mod_api::__private::listened(mod_api::HookId::ScreenOpening)
             || mod_api::__private::listened(mod_api::HookId::ScreenClosing)
+            || mod_api::__private::listened(mod_api::HookId::ScreenInitPre)
+            || mod_api::__private::listened(mod_api::HookId::ScreenInitPost)
             || mod_api::__private::listened(mod_api::HookId::ScreenInitPostV2))
             && self.options.execution_role.is_client()
             && self.lan_acting.is_none()
@@ -205,9 +249,134 @@ impl Game<'_> {
                 answer: ScreenOpening::ModScreen,
                 mod_id,
                 ..
-            }) if !self.mod_screen_blocked() => ScreenDecision::ModScreen(mod_id),
+            }) if !self.mod_screen_blocked()
+                && self.settings.file.bool("horizonAllowModScreenReplacement") =>
+            {
+                ScreenDecision::ModScreen(mod_id)
+            }
+            Some(Answered {
+                answer: ScreenOpening::Vanilla(target),
+                mod_id,
+                ..
+            }) => ScreenDecision::Vanilla(target, mod_id),
             _ => ScreenDecision::Open,
         }
+    }
+    /// `screen_change_view`, resolving `Screen::Playing` to the active title
+    /// mode when the title is up (for `set_screen` transitions over the title).
+    fn screen_change_view_for_set(&self, screen: Screen) -> ScreenView<'_> {
+        let view = self.screen_change_view(screen);
+        if screen == Screen::Playing
+            && let Some(title) = &self.title
+        {
+            return screen_view_with_id(&view, title.mode.id());
+        }
+        view
+    }
+    /// Applies a `ScreenOpening::Vanilla(target)` replacement without firing
+    /// `screen_opening` or `screen_closing` again. Fires `screen_init_post`
+    /// once for the screen that opened and releases the pointer. Returns
+    /// `false` (and logs a warning naming `mod_id`) if `target` cannot open in
+    /// the current context, leaving the caller to open the screen asked for.
+    pub(super) fn apply_vanilla_target(
+        &mut self,
+        target: mod_api::ScreenTarget,
+        mod_id: &str,
+    ) -> bool {
+        use mod_api::ScreenTarget;
+        // A book, editor or prompt still owns input even if `screen` changes.
+        let available = !self.mod_screen_blocked();
+        let in_world = available && self.title.is_none();
+        let on_title = available && self.title.is_some();
+        let can_open = match target {
+            ScreenTarget::Pause
+            | ScreenTarget::Advancements
+            | ScreenTarget::Stats
+            | ScreenTarget::Chat => in_world,
+            ScreenTarget::Inventory => {
+                in_world && !self.spectator() && !self.in_portal_transition()
+            }
+            ScreenTarget::Options => in_world || on_title,
+            ScreenTarget::Title
+            | ScreenTarget::WorldSelect
+            | ScreenTarget::WorldCreate
+            | ScreenTarget::Multiplayer
+            | ScreenTarget::AddServer
+            | ScreenTarget::DirectConnect => on_title,
+            _ => false,
+        };
+        if !can_open {
+            log::warn!(
+                "Mod `{mod_id}` asked screen_opening for ScreenTarget::{target:?}, which cannot open here"
+            );
+            return false;
+        }
+        if self.screen == Screen::Options {
+            self.ui.options.discard_draw();
+        }
+        let title_id = match target {
+            ScreenTarget::Title => Some("title"),
+            ScreenTarget::WorldSelect => Some("world_select"),
+            ScreenTarget::WorldCreate => Some("world_create"),
+            ScreenTarget::Multiplayer => Some("multiplayer"),
+            ScreenTarget::AddServer => Some("add_server"),
+            ScreenTarget::DirectConnect => Some("direct_connect"),
+            _ => None,
+        };
+        if let Some(id) = title_id {
+            if self.screen != Screen::Playing {
+                self.apply_screen_with_mod_book(Screen::Playing, None);
+            }
+            let opened = self.title.as_mut().is_some_and(|t| t.open_by_id(id));
+            if !opened {
+                log::warn!(
+                    "Mod `{mod_id}` asked screen_opening for ScreenTarget::{target:?}, which could not open"
+                );
+                return false;
+            }
+            if let Some(title) = self.title.as_mut() {
+                title.clear_removed_children();
+            }
+            self.capture(false);
+            self.build_screen();
+            self.screen_state.observed = self.observed_now();
+            self.run_screen_init_post_id(id);
+            return true;
+        }
+        match target {
+            ScreenTarget::Pause => {
+                self.pause_focus = None;
+                self.pause_menu = true;
+                self.apply_screen_with_mod_book(Screen::Paused, None);
+                self.capture(false);
+            }
+            ScreenTarget::Options => {
+                self.open_options_at_direct(
+                    self.title.is_some(),
+                    horizon_client::options_ui::Page::Main,
+                );
+            }
+            ScreenTarget::Inventory => {
+                self.open_player_inventory_direct();
+            }
+            ScreenTarget::Advancements => {
+                self.open_advancements_direct(self.screen == Screen::Paused);
+            }
+            ScreenTarget::Stats => {
+                self.open_stats_direct();
+            }
+            ScreenTarget::Chat => {
+                self.begin_chat_screen_direct("", false);
+            }
+            _ => return false,
+        }
+        self.screen_state.removed_children.clear();
+        self.screen_state.observed = self.observed_now();
+        let observed = self
+            .observed_now()
+            .unwrap_or_else(|| self.observe_view(self.screen_change_view(self.screen)));
+        self.run_screen_init_post(&observed.view());
+        true
     }
     /// What `set_screen` does once the hooks have answered: `screen` opens,
     /// and the mod `owner`'s own screen when one answered `ModScreen`.
@@ -219,6 +388,10 @@ impl Game<'_> {
         if leaving_mod_screen {
             self.native_mod_screen = None;
             self.native_mod_screen_menu = None;
+            self.native_replaced_screen = None;
+        }
+        if screen != Screen::Mod && owner.is_none() {
+            self.native_replaced_screen = None;
         }
         if leaving_mod_screen || owner.is_some() {
             // The mod screen is removed, or a new mod screen takes
@@ -336,13 +509,12 @@ impl Game<'_> {
         self.observe_view(self.screen_change_view(self.screen))
             .title
     }
-    /// A mod's own screen cannot open now: over the title screen, a book, a
-    /// sign editor, a dialog or a prompt, with no player or a
-    /// world loading, or on a guest's behalf.
-    fn mod_screen_blocked(&self) -> bool {
-        self.title.is_some()
-            || self.lan_acting.is_some()
-            || self.player.is_none()
+    /// A mod's own screen cannot open now: over a book, a sign editor, a
+    /// dialog or a prompt, with neither a player nor a title screen, while a
+    /// world loads, or on a guest's behalf.
+    pub(super) fn mod_screen_blocked(&self) -> bool {
+        self.lan_acting.is_some()
+            || (self.player.is_none() && self.title.is_none())
             || self.screen_over_playing()
             || self.remote_loading()
     }
@@ -364,6 +536,7 @@ impl Game<'_> {
     ) -> bool {
         if !self.screen_hooks_heard() {
             open(self);
+            self.end_chat_drag();
             self.screen_state.build.reopened();
             self.build_screen();
             return true;
@@ -385,19 +558,38 @@ impl Game<'_> {
         match decision {
             ScreenDecision::Keep => return false,
             ScreenDecision::ModScreen(mod_id) => {
+                if self.screen == Screen::Mod
+                    && self.native_replaced_screen == Some(Screen::Inventory)
+                {
+                    self.close_container();
+                }
+                self.native_replaced_screen = None;
                 self.apply_screen(Screen::Mod, Some(mod_id));
                 self.screen_state.observed = self.observed_now();
                 return false;
             }
+            ScreenDecision::Vanilla(target, mod_id) => {
+                if self.apply_vanilla_target(target, mod_id) {
+                    return false;
+                }
+            }
             ScreenDecision::Open => {}
         }
         open(self);
+        self.end_chat_drag();
         self.screen_state.build.reopened();
         self.build_screen();
         // Told here, so the frame's `observe_screen` sees no change to announce.
         self.screen_state.observed = self.observed_now();
         self.run_screen_init_post_id(id);
         true
+    }
+
+    /// A drag that started in the chat input ends when an overlay takes the input.
+    fn end_chat_drag(&mut self) {
+        if let Some(screen) = self.ui.chat_screen.as_mut() {
+            screen.release();
+        }
     }
 
     /// What `observe_screen` compares with the last frame's.
@@ -440,8 +632,8 @@ impl Game<'_> {
     /// `Minecraft.setScreen` opens the title's screens: `screen_opening` fires
     /// from the title screen shown to the new one, then `screen_closing` for
     /// the one it leaves, and the change applies unless a mod answered
-    /// `Cancel`. A mod's own screen can't open over the title, so `ModScreen`
-    /// opens the screen asked for. Then `screen_init_post` follows and the
+    /// `Cancel`. `ModScreen` covers the current title mode rather than
+    /// changing it. Then `screen_init_post` follows and the
     /// frame's observer is told, so it does not announce it again. Each call
     /// also sets the title's gate: when no mod listens to the screen hooks
     /// (`screen_hooks_heard`), `set_mode` applies at once. Run after each window
@@ -465,14 +657,39 @@ impl Game<'_> {
             let to = screen_view_with_id(&none, id);
             self.decide_screen(&from, &to, true)
         };
-        if let ScreenDecision::Keep = decision {
-            // Vetoed: the requested screen drops, and so does its pending
-            // side effect — a Realms-create request it carried is restored
-            // to the form still on screen, nothing is started or removed.
-            if let Some(title) = self.title.as_mut() {
-                title.reject_requested(pending);
+        match decision {
+            ScreenDecision::Keep => {
+                // Vetoed: the requested screen drops, and so does its pending
+                // side effect — a Realms-create request it carried is restored
+                // to the form still on screen, nothing is started or removed.
+                if let Some(title) = self.title.as_mut() {
+                    title.reject_requested(pending);
+                }
+                return;
             }
-            return;
+            ScreenDecision::ModScreen(mod_id) => {
+                if let Some(title) = self.title.as_mut() {
+                    title.reject_requested(pending);
+                }
+                self.apply_screen_with_mod_book(Screen::Mod, Some(mod_id));
+                self.screen_state.observed = self.observed_now();
+                let observed = self
+                    .observed_now()
+                    .unwrap_or_else(|| self.observe_view(self.screen_change_view(Screen::Mod)));
+                self.run_screen_init_post(&observed.view());
+                return;
+            }
+            ScreenDecision::Vanilla(target, mod_id) => {
+                if self.apply_vanilla_target(target, mod_id) {
+                    if matches!(target, mod_api::ScreenTarget::Options)
+                        && let Some(title) = self.title.as_mut()
+                    {
+                        title.reject_requested(pending);
+                    }
+                    return;
+                }
+            }
+            ScreenDecision::Open => {}
         }
         if let Some(title) = self.title.as_mut() {
             title.apply_requested(mode, pending);
@@ -487,9 +704,9 @@ impl Game<'_> {
     /// screen it opens on: the multiplayer list, a disconnect, an error)
     /// does at startup and when a world closes. `screen_opening` fires to its
     /// screen, then `screen_closing` for an overlay it replaces, before it
-    /// shows; `screen_init_post` follows. With no world open nothing else can
-    /// show, so a mod's `Cancel` or its own screen doesn't keep it shut (a
-    /// mod's screen can't open over the title).
+    /// shows; `screen_init_post` follows. `Cancel` cannot keep the title
+    /// shut with no world open, but a mod can cover it with its own screen
+    /// or select another title mode.
     pub(super) fn show_title(&mut self, mut title: horizon_client::title::Title) {
         title.set_rule_registry(Arc::new(crate::game::api_values::game_rule_registry()));
         self.show_title_with_registry(title);
@@ -503,8 +720,16 @@ impl Game<'_> {
         if self.title.is_none() {
             return;
         }
-        if self.screen_hooks_heard() {
-            self.title_change(None);
+        if self.screen_hooks_heard()
+            && let Some(Answered {
+                answer: ScreenOpening::Vanilla(target),
+                mod_id,
+                ..
+            }) = self.title_change(None)
+        {
+            log::warn!(
+                "Mod `{mod_id}` asked screen_opening for ScreenTarget::{target:?} while a world is opening"
+            );
         }
         self.title = None;
         self.screen_state.removed_children.clear();
@@ -513,7 +738,10 @@ impl Game<'_> {
     }
     /// The hooks of the title appearing (`to` is its screen) or going
     /// (`None`), from what shows now. What changed before is told first.
-    fn title_change(&mut self, to: Option<&'static str>) {
+    pub(super) fn title_change(
+        &mut self,
+        to: Option<&'static str>,
+    ) -> Option<Answered<ScreenOpening>> {
         let now = self.observed_now();
         self.observe_change(now);
         let none = self.screen_change_view(Screen::Playing);
@@ -523,11 +751,13 @@ impl Game<'_> {
             .observed
             .as_ref()
             .filter(|old| old.overlay);
+        let from_screen =
+            (self.screen != Screen::Playing).then(|| self.screen_change_view(self.screen));
         let from = match (from, self.title.as_ref()) {
             (Some(old), _) => Some(old.view()),
             // No renderer yet (startup, a test): the title is still known.
             (None, Some(title)) => Some(screen_view_with_id(&none, title.mode.id())),
-            (None, None) => None,
+            (None, None) => from_screen,
         };
         let to = to.map(|id| screen_view_with_id(&none, id));
         self.screen_change(
@@ -535,7 +765,7 @@ impl Game<'_> {
             to.as_ref().unwrap_or(&none),
             true,
             from.is_some(),
-        );
+        )
     }
 
     pub(super) fn observe_screen(&mut self) {
@@ -603,9 +833,11 @@ impl Game<'_> {
         self.run_screen_init_post(&observed.view());
     }
 
-    /// Fires `screen_init_post` with the screen's built controls in
-    /// registration order, applying any removals until the next re-init.
+    /// Fires `screen_init_pre`, then `screen_init_post` with the screen's
+    /// built controls in registration order, applying any removals until
+    /// the next re-init.
     pub(super) fn run_screen_init_post(&mut self, screen: &ScreenView<'_>) {
+        self.native_screen_init_pre(screen);
         self.native_screen_init_post(screen);
         if !mod_api::__private::listened(mod_api::HookId::ScreenInitPostV2) {
             return;
@@ -1028,7 +1260,7 @@ impl Game<'_> {
     }
 
     /// Only the inventory screen renders a server-opened container.
-    fn screen_menu_name(&self, screen: Screen) -> Option<&str> {
+    pub(super) fn screen_menu_name(&self, screen: Screen) -> Option<&str> {
         if screen == Screen::Inventory {
             self.remote_menu_type().filter(|menu| !menu.is_empty())
         } else {
@@ -1807,7 +2039,7 @@ impl Game<'_> {
             .as_ref()
             .is_some_and(|p| p.entity_id == attacker)
         {
-            self.owner_damage_uuid()
+            self.acting_damage_uuid()
         } else {
             self.lan
                 .as_ref()
@@ -1817,12 +2049,8 @@ impl Game<'_> {
         Attack {
             attacker,
             held,
-            projectile: None,
-            projectile_is_arrow: false,
-            direct: None,
-            position: None,
-            projectile_weapon: None,
             player_uuid,
+            ..Default::default()
         }
     }
     /// [`Self::attack_of`] for the attacker a damage source names: the player, a mob, or (none)
@@ -1831,7 +2059,7 @@ impl Game<'_> {
         match attacker {
             Some(Who::Player) => {
                 let mut attack = self.attack_of(self.player.as_ref().map_or(0, |p| p.entity_id));
-                attack.player_uuid = self.owner_damage_uuid();
+                attack.player_uuid = self.acting_damage_uuid();
                 attack
             }
             Some(Who::Mob(id)) => self.attack_of(id as i32),
@@ -2072,32 +2300,84 @@ pub(super) fn sound_id(id: &str) -> bool {
         && path.chars().all(|c| allowed(c, true))
 }
 
-/// Sets the viewer counts `known` holds for `dim` to `now` and returns the
-/// changes as `(pos, previous, viewers)`, in position order. A container that
-/// is no longer counted goes to 0 and leaves `known`.
-pub(super) fn viewer_changes(
-    known: &mut HashMap<(&'static str, (i32, i32, i32)), u32>,
+/// `ContainerOpenersCounter.CHECK_TICK_DELAY` for mod containers.
+const MOD_CONTAINER_RECHECK_TICKS: i64 = 5;
+
+/// Updates the tracked opener count for a mod container immediately on
+/// open/close (`ContainerOpenersCounter.incrementOpeners` /
+/// `decrementOpeners`). Returns `Some((previous, count))` when the count
+/// changed.
+pub(super) fn mod_container_opener_delta(
+    viewers: &mut std::collections::HashMap<(&'static str, (i32, i32, i32)), (u32, i64)>,
     dim: &'static str,
-    mut now: HashMap<(i32, i32, i32), u32>,
-) -> Vec<((i32, i32, i32), u32, u32)> {
-    let mut changes = Vec::new();
-    known.retain(|&(d, pos), previous| {
-        if d != dim {
-            return true;
+    pos: (i32, i32, i32),
+    open: bool,
+    game_time: i64,
+) -> Option<(u32, u32)> {
+    if open {
+        let next_recheck = game_time + MOD_CONTAINER_RECHECK_TICKS;
+        let entry = viewers.entry((dim, pos)).or_insert((0, next_recheck));
+        let previous = entry.0;
+        let count = previous.checked_add(1)?;
+        entry.0 = count;
+        if previous == 0 {
+            entry.1 = next_recheck;
         }
-        let viewers = now.remove(&pos).unwrap_or(0);
-        if viewers != *previous {
-            changes.push((pos, *previous, viewers));
-            *previous = viewers;
+        Some((previous, count))
+    } else {
+        let entry = viewers.get_mut(&(dim, pos))?;
+        let previous = entry.0;
+        if previous == 0 {
+            viewers.remove(&(dim, pos));
+            return None;
         }
-        viewers > 0
-    });
-    for (pos, viewers) in now {
-        known.insert((dim, pos), viewers);
-        changes.push((pos, 0, viewers));
+        let count = previous - 1;
+        if count == 0 {
+            viewers.remove(&(dim, pos));
+        } else {
+            entry.0 = count;
+        }
+        Some((previous, count))
     }
-    changes.sort_unstable();
-    changes
+}
+
+/// Reconciles one due mod container entry during
+/// `ContainerOpenersCounter.recheckOpeners`. Reschedules 5 ticks ahead while
+/// `actual > 0`, removes the entry at 0, and returns `Some((previous, actual))`
+/// only when the count changed.
+pub(super) fn mod_container_recheck_entry(
+    viewers: &mut std::collections::HashMap<(&'static str, (i32, i32, i32)), (u32, i64)>,
+    dim: &'static str,
+    pos: (i32, i32, i32),
+    actual: u32,
+    game_time: i64,
+) -> Option<(u32, u32)> {
+    let &(previous, _) = viewers.get(&(dim, pos))?;
+    if actual == 0 {
+        viewers.remove(&(dim, pos));
+    } else {
+        viewers.insert(
+            (dim, pos),
+            (actual, game_time + MOD_CONTAINER_RECHECK_TICKS),
+        );
+    }
+    (actual != previous).then_some((previous, actual))
+}
+
+/// The vanilla container game event for a zero crossing of a mod container's
+/// opener count (`ContainerOpenersCounter`), if any.
+pub(super) fn mod_container_zero_crossing_event(
+    previous: u32,
+    count: u32,
+    block_present: bool,
+) -> Option<&'static str> {
+    if previous == 0 && count > 0 {
+        Some("minecraft:container_open")
+    } else if previous > 0 && count == 0 && block_present {
+        Some("minecraft:container_close")
+    } else {
+        None
+    }
 }
 
 fn dimension_id(dimension: LevelDimension) -> &'static str {
@@ -2654,18 +2934,29 @@ impl Game<'_> {
                 self.pad_clear_focus();
                 self.native_mod_screen = None;
                 self.native_mod_screen_menu = None;
+                self.native_replaced_screen = None;
                 self.mod_screen_detached_menu = None;
                 return;
             }
+            let creative = self.native_replaced_screen == Some(Screen::Creative);
             self.set_screen(Screen::Playing);
             if self.screen == Screen::Mod {
                 // `screen_opening` kept it open.
                 return;
             }
-            self.capture(true);
+            if creative {
+                // Stock creative Escape clears carried, pad focus and the mod browser.
+                self.pad_clear_focus();
+                self.mod_browser_closed();
+                self.carried = None;
+            }
+            if self.title.is_none() {
+                self.capture(true);
+            }
         }
         self.native_mod_screen = None;
         self.native_mod_screen_menu = None;
+        self.native_replaced_screen = None;
         // Removed now (or never up): the detached menu drops with the
         // screen. Kept by a veto, the early return above leaves it up
         // until a later close removes the screen.
@@ -2917,7 +3208,7 @@ impl Game<'_> {
     }
     /// Whether a mod canceled the block the player's `ctx` would place
     /// (`entity_place`): nothing is previewed unless a mod listens.
-    pub(super) fn player_place_canceled(&mut self, ctx: &PlaceContext) -> bool {
+    pub(super) fn player_placement_canceled(&mut self, ctx: &PlaceContext) -> bool {
         if !mod_api::__private::listened(mod_api::HookId::EntityPlace) {
             return false;
         }
@@ -3529,19 +3820,87 @@ impl Game<'_> {
         }
         true
     }
-    /// `ContainerOpenersCounter` for the mod containers of the level in place:
-    /// everyone with one open, recounted every tick, so a change is heard
-    /// whichever way an opener left (`native_mod_container_viewers`). The
-    /// openers are the guests (but not a spectator, `BarrelBlockEntity.startOpen`),
-    /// the host's own player, and the copper golems that opened it
-    /// (`chest_openers`).
-    pub(super) fn tick_mod_container_viewers(&mut self) {
-        let mut now: HashMap<(i32, i32, i32), u32> = HashMap::new();
-        let mut open = |game: &Self, pos: (i32, i32, i32), n: u32| {
-            if n > 0 && game.mod_menu_at(pos).is_some() {
-                *now.entry(pos).or_default() += n;
-            }
+    /// Updates the tracked opener count for a mod container immediately on
+    /// open/close (`ContainerOpenersCounter.incrementOpeners` /
+    /// `decrementOpeners`). Returns `Some((previous, count))` when the count
+    /// changed.
+    fn apply_mod_container_opener_delta(
+        &mut self,
+        pos: (i32, i32, i32),
+        open: bool,
+    ) -> Option<(u32, u32)> {
+        if open && self.mod_menu_at(pos).is_none() {
+            return None;
+        }
+        mod_container_opener_delta(
+            &mut self.mod_container_viewers,
+            self.dim.id(),
+            pos,
+            open,
+            self.world.game_time,
+        )
+    }
+    /// Immediate `ContainerOpenersCounter.incrementOpeners` /
+    /// `decrementOpeners` for a mod container opened or closed by the host
+    /// player or a copper golem. Fires `mod_container_viewers` immediately and
+    /// posts `minecraft:container_open` / `minecraft:container_close` on zero
+    /// crossings.
+    pub(in crate::game) fn mod_container_opener_changed(
+        &mut self,
+        pos: (i32, i32, i32),
+        open: bool,
+        who: Option<horizon_client::mobs::Who>,
+    ) {
+        let Some((previous, count)) = self.apply_mod_container_opener_delta(pos, open) else {
+            return;
         };
+        let dim = self.dim.id();
+        self.native_mod_container_viewers(dim, [pos.0, pos.1, pos.2], count, previous);
+        if let Some(event) =
+            mod_container_zero_crossing_event(previous, count, self.mod_menu_at(pos).is_some())
+        {
+            self.post_block_game_event(event, [pos.0, pos.1, pos.2], who, None);
+        }
+    }
+    /// Immediate `ContainerOpenersCounter.incrementOpeners` /
+    /// `decrementOpeners` for a mod container opened or closed by guest `conn`.
+    pub(in crate::game) fn mod_container_guest_opener_changed(
+        &mut self,
+        conn: u32,
+        pos: (i32, i32, i32),
+        open: bool,
+    ) {
+        let Some((previous, count)) = self.apply_mod_container_opener_delta(pos, open) else {
+            return;
+        };
+        let dim = self.dim.id();
+        self.native_mod_container_viewers(dim, [pos.0, pos.1, pos.2], count, previous);
+        if let Some(event) =
+            mod_container_zero_crossing_event(previous, count, self.mod_menu_at(pos).is_some())
+        {
+            let post = |game: &mut Self| {
+                game.post_block_game_event(
+                    event,
+                    [pos.0, pos.1, pos.2],
+                    Some(horizon_client::mobs::Who::Player),
+                    None,
+                );
+            };
+            if self.lan_acting == Some(conn) {
+                post(self);
+            } else {
+                self.as_guest(conn, post);
+            }
+        }
+    }
+    /// `ContainerOpenersCounter.getOpenCount` for the mod container at `pos`:
+    /// non-spectator guests in this level, the host's own player, and copper
+    /// golems (`chest_openers`).
+    fn count_mod_container_openers(&self, pos: (i32, i32, i32)) -> u32 {
+        if self.mod_menu_at(pos).is_none() {
+            return 0;
+        }
+        let mut count = 0u32;
         if let Some(host) = &self.lan {
             for g in host
                 .hub
@@ -3550,21 +3909,52 @@ impl Game<'_> {
                 .filter(|g| host.hub.here(g) && !g.spectator())
             {
                 if let Some(m) = &g.menu
-                    && let Slots::Block(pos) = m.slots
+                    && m.slots == Slots::Block(pos)
                 {
-                    open(self, pos, 1);
+                    count = count.saturating_add(1);
                 }
             }
         }
-        if let Some(pos) = self.container.filter(|_| !self.spectator()) {
-            open(self, pos, 1);
+        if self.container == Some(pos) && !self.spectator() {
+            count = count.saturating_add(1);
         }
-        for (&pos, &(golems, _)) in &self.world.chest_openers {
-            open(self, pos, golems.max(0) as u32);
+        if let Some(&(golems, _)) = self.world.chest_openers.get(&pos) {
+            count = count.saturating_add(golems.max(0) as u32);
         }
+        count
+    }
+    /// `ContainerOpenersCounter.recheckOpeners` for the open mod containers of
+    /// the level in place: every five ticks while open (`CHECK_TICK_DELAY`),
+    /// recount openers and reconcile any drift (for example, a viewer switching
+    /// to spectator or the block disappearing), emitting `mod_container_viewers`
+    /// on changes and `container_open` / `container_close` on zero crossings.
+    pub(super) fn tick_mod_container_viewers(&mut self) {
         let dim = self.dim.id();
-        for (pos, previous, viewers) in viewer_changes(&mut self.mod_container_viewers, dim, now) {
-            self.native_mod_container_viewers(dim, [pos.0, pos.1, pos.2], viewers, previous);
+        let now = self.world.game_time;
+        let mut due: Vec<(i32, i32, i32)> = self
+            .mod_container_viewers
+            .iter()
+            .filter_map(|(&(d, pos), &(_, next_recheck))| {
+                (d == dim && now >= next_recheck).then_some(pos)
+            })
+            .collect();
+        if due.is_empty() {
+            return;
+        }
+        due.sort_unstable();
+        for pos in due {
+            let count = self.count_mod_container_openers(pos);
+            let Some((previous, count)) =
+                mod_container_recheck_entry(&mut self.mod_container_viewers, dim, pos, count, now)
+            else {
+                continue;
+            };
+            self.native_mod_container_viewers(dim, [pos.0, pos.1, pos.2], count, previous);
+            if let Some(event) =
+                mod_container_zero_crossing_event(previous, count, self.mod_menu_at(pos).is_some())
+            {
+                self.post_block_game_event(event, [pos.0, pos.1, pos.2], None, None);
+            }
         }
     }
     /// The menu type of the mod container at `key`, if it has one.
@@ -3723,15 +4113,23 @@ impl Game<'_> {
             self.drop_unreturned_tick_contents(pos, taken);
         }
     }
-    /// Menu button `id` on the mod container at `pos` (`clickMenuButton`),
-    /// with the acting player's cursor stack (`carried`, read and written).
+    /// Menu button `id` on mod menu `menu` (`clickMenuButton`), with optional
+    /// block entity at `block_pos` (only for `Slots::Block`, never borrowed via
+    /// an optional `context.pos` on a blockless menu) and the acting player's
+    /// cursor stack (`carried`, read and written).
     pub(super) fn mod_menu_button(
         &mut self,
-        context: mod_api::item::menu::MenuButtonContext,
+        menu: &str,
+        block_pos: Option<Pos>,
+        context: mod_api::item::menu::MenuButtonClickContext,
         carried: &mut Option<ItemStack>,
+        valid: impl FnOnce(&Self) -> bool,
     ) {
-        let pos = (context.pos[0], context.pos[1], context.pos[2]);
-        if self.mod_menu_at(pos).is_none() {
+        let Some(pos) = block_pos else {
+            self.api_menu_button(menu, &context, None, carried, None, valid);
+            return;
+        };
+        if self.mod_menu_at(pos) != Some(menu) {
             return;
         }
         let Some(BlockEntity::Mod(m)) = self.world.block_entities.get_mut(&pos) else {
@@ -3742,7 +4140,20 @@ impl Game<'_> {
         }
         let mut taken = std::mem::take(&mut **m);
         let items = taken.items.clone();
-        self.api_menu_button(&context, &mut taken, carried);
+        let legacy = mod_api::item::menu::MenuButtonContext {
+            player: context.player,
+            player_entity_id: context.player_entity_id,
+            pos: [pos.0, pos.1, pos.2],
+            id: context.id,
+        };
+        self.api_menu_button(
+            menu,
+            &context,
+            Some(&mut taken),
+            carried,
+            Some(&legacy),
+            valid,
+        );
         self.put_back_mod_block_entity(pos, taken, &items);
     }
     fn native_screen_cursor(&self, batch: &HudBatch) -> [f32; 2] {
@@ -3808,6 +4219,9 @@ impl Game<'_> {
             .collect();
         rows.extend(native.packages().iter().map(|package| {
             let m = &package.manifest;
+            if !m.default_enabled {
+                self.settings.mods.default_off.insert(m.id.clone());
+            }
             self.settings
                 .mods
                 .info
@@ -4239,7 +4653,7 @@ fn box_meets(b: &horizon_core::geometry::Aabb, min: [f64; 3], max: [f64; 3]) -> 
 }
 
 /// What `mod_screen_open(mod_id)` does over `screen` (`blocked`: an
-/// overlay, the title screen, no window or no player; `owner`'s own screen
+/// overlay, a loading world, no window or neither title nor player; `owner`'s own screen
 /// open): `None` opens it, `Some` answers without changing anything (true:
 /// `mod_id`'s is already open).
 fn mod_screen_opens(
@@ -4745,12 +5159,14 @@ mod tests {
                 registrar
                     .block_entity_part(&kind, Press)
                     .expect("native type");
-                registrar
-                    .block_entity_capability(&PROBE, &kind, |_, _| Some(Box::new(Marker(6300))));
+                registrar.block_entity_capability(&PROBE, &kind, |_, _, _, offer| {
+                    offer.offer(|_, _| Box::new(Marker(6300)));
+                });
                 record_key(&self.keys.shared, kind);
                 let vanilla = registrar.block_entity_type_key("minecraft:chest");
-                registrar
-                    .block_entity_capability(&PROBE, &vanilla, |_, _| Some(Box::new(Marker(26))));
+                registrar.block_entity_capability(&PROBE, &vanilla, |_, _, _, offer| {
+                    offer.offer(|_, _| Box::new(Marker(26)));
+                });
                 record_key(&self.keys.vanilla, vanilla);
                 if let Some(id) = self.unknown {
                     registrar.block_entity_type_key(id);
@@ -4912,7 +5328,7 @@ mod tests {
             use crate::game::api_values::TryIntoApi;
             let written = game.with_level(|_, level, ticks| {
                 LevelWriteHost::set_block(
-                    &mut super::super::mod_api_host::LevelTicks { level, ticks },
+                    &mut super::super::mod_api_host::LevelTicks::new(level, ticks),
                     [5, 64, 0],
                     first.try_into_api().unwrap(),
                     BlockUpdateFlags::NONE,
@@ -5374,7 +5790,7 @@ mod tests {
     /// screen, an overlay (the title screen, a book, loading, no window) or
     /// another mod's; opening it again is a no-op.
     #[test]
-    fn a_mod_screen_opens_only_over_the_world() {
+    fn a_mod_screen_opens_only_over_unblocked_playing_or_title() {
         use super::{Screen, mod_screen_opens};
         assert_eq!(mod_screen_opens(Screen::Playing, false, None, "a"), None);
         assert_eq!(
@@ -5728,16 +6144,28 @@ mod tests {
 
     #[test]
     fn native_breathing_stays_hookable() {
-        let source = include_str!("../../breathing.rs").replace("\r\n", "\n");
-        let hook = source.find("pub fn native_living_breathe(").unwrap();
-        // From its doc comment's first line, so an attribute above it counts.
-        let start = source[..hook].find("/// An entity's breathing").unwrap();
-        let body = &source[start..hook + source[hook..].find("\n}\n").unwrap()];
-        assert!(body.contains("#[inline(never)]"));
-        for line in body.lines() {
-            assert!(!line.contains("cfg"), "a cfg in the breathing hook: {line}");
-            for mac in ["!(", "![", "! {", "!{"] {
-                assert!(!line.contains(mac), "a macro in the breathing hook: {line}");
+        for (source, name, end) in [
+            (
+                include_str!("living_breathe.rs"),
+                "native_living_breathe",
+                "\n    }",
+            ),
+            (
+                include_str!("../../breathing.rs"),
+                "native_living_drown",
+                "\n}",
+            ),
+        ] {
+            let source = source.replace("\r\n", "\n");
+            let hook = source.find(&format!("fn {name}(")).unwrap();
+            let start = source[..hook].rfind("///").unwrap();
+            let body = &source[start..hook + source[hook..].find(end).unwrap()];
+            assert!(body.contains("#[inline(never)]"));
+            for line in body.lines() {
+                assert!(!line.contains("cfg"), "a cfg in {name}: {line}");
+                for mac in ["!(", "![", "! {", "!{"] {
+                    assert!(!line.contains(mac), "a macro in {name}: {line}");
+                }
             }
         }
     }
@@ -6194,12 +6622,14 @@ pub(super) mod particle_count_tests {
             value: 1,
             age: 0,
             on_ground: false,
+            support: Default::default(),
             count: 1,
             fire_ticks: 0,
             ticks: 0,
             health: 5,
             air: 300,
             following: None,
+            first_tick: false,
             size_answer: None,
         }
     }
@@ -6306,7 +6736,8 @@ pub(super) mod particle_count_tests {
                 );
                 game.native_render_gui_pre(&mut false);
                 assert_eq!(mod_api::prelude::EffectsClientHost::particle_count(game), 0);
-                let (mut after, _, _, _) = game.entity_geometry(camera, 0.0, None, Vec::new());
+                let (mut after, _, _, _) =
+                    game.entity_geometry(camera, 0.0, None, Vec::new(), &mut Vec::new());
                 game.client_particle_geometry(camera, 0.0, 70.0, &mut after);
                 assert!(
                     after.is_empty(),

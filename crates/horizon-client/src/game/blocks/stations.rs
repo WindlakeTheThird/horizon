@@ -790,7 +790,7 @@ impl Game<'_> {
             // the stonecutter's state (Game::menu_session).
             Kind::Cartography | Kind::Loom | Kind::Stonecutter => {}
         }
-        if s.kind == Kind::Smithing {
+        if s.kind == Kind::Smithing && self.remote.is_none() {
             self.prepare_smithing_answer(&mut s);
         }
         self.station = Some(s);
@@ -2593,7 +2593,7 @@ impl Game<'_> {
         let (mut out, due) = b.tick_to_brew(
             &world_stations!(self).brewing,
             world_items!(self),
-            self.res.providers(),
+            world_providers!(self),
             &|s| fuel.resolve(world_items!(self), s),
         );
         let started = was_idle && b.brew_time > 0;

@@ -7,7 +7,15 @@ import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
 import java.util.function.Predicate;
+import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.multiplayer.ClientPacketListener;
+import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
+import net.minecraft.world.TickRateManager;
+import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.EntityTypes;
+import net.minecraft.world.entity.InterpolationHandler;
+import net.minecraft.world.entity.decoration.ArmorStand;
 import net.minecraft.core.RegistryAccess;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
@@ -204,7 +212,55 @@ public final class VanillaPlayerTickOracle {
         return String.format(Locale.ROOT, "%016x", Double.doubleToRawLongBits(value));
     }
 
-    public static void main(String[] args) throws Exception {
+    private static void set(Class<?> owner, Object target, String name, Object value) throws Exception {
+        var field = owner.getDeclaredField(name);
+        field.setAccessible(true);
+        field.set(target, value);
+    }
+
+    /** Give commonTick the ordinary stationary client state without starting a renderer. */
+    private static void stationary(Entity entity, ClientLevel level, EntityType<?> type) throws Exception {
+        set(Entity.class, entity, "type", type);
+        set(Entity.class, entity, "level", level);
+        set(Entity.class, entity, "position", Vec3.ZERO);
+        set(Entity.class, entity, "interpolationHandler", InterpolationHandler.NO_OP);
+        set(Entity.class, entity, "passengers", com.google.common.collect.ImmutableList.of());
+    }
+
+    private static void counts(Path trace) throws Exception {
+        var runtime = Class.forName("sun.misc.Unsafe");
+        var instance = runtime.getDeclaredField("theUnsafe");
+        instance.setAccessible(true);
+        var unsafe = instance.get(null);
+        var allocate = runtime.getMethod("allocateInstance", Class.class);
+        var level = (ClientLevel) allocate.invoke(unsafe, ClientLevel.class);
+        set(net.minecraft.world.level.Level.class, level, "isClientSide", true);
+        var player = (LocalPlayer) allocate.invoke(unsafe, LocalPlayer.class);
+        stationary(player, level, EntityTypes.PLAYER);
+        // hasClientLoaded is false: the shipped LocalPlayer.tick returns before simulating input.
+        set(LocalPlayer.class, player, "connection", allocate.invoke(unsafe, ClientPacketListener.class));
+        var mount = (ArmorStand) allocate.invoke(unsafe, ArmorStand.class);
+        var other = (ArmorStand) allocate.invoke(unsafe, ArmorStand.class);
+        stationary(mount, level, EntityTypes.ARMOR_STAND);
+        stationary(other, level, EntityTypes.ARMOR_STAND);
+        level.tickNonPassenger(player);
+        mount.commonTick();
+        other.commonTick();
+        var running = List.of(player.tickCount, mount.tickCount, other.tickCount);
+        set(Entity.class, mount, "passengers", com.google.common.collect.ImmutableList.of(player));
+        var rate = new TickRateManager();
+        rate.setFrozen(true);
+        rate.tick();
+        for (Entity entity : List.of(player, mount, other)) {
+            if (!rate.isEntityFrozen(entity)) entity.commonTick();
+        }
+        var frozen = List.of(player.tickCount, mount.tickCount, other.tickCount);
+        var replacement = (LocalPlayer) allocate.invoke(unsafe, LocalPlayer.class);
+        var respawn = List.of(replacement.tickCount, mount.tickCount, other.tickCount);
+        Files.writeString(trace, List.of(running, frozen, respawn).toString());
+    }
+
+    static <T extends Scene> T newScene(Class<T> sceneType) throws Exception {
         ParityData.init();
         var runtime = Class.forName("sun.misc.Unsafe");
         var instance = runtime.getDeclaredField("theUnsafe");
@@ -215,7 +271,7 @@ public final class VanillaPlayerTickOracle {
         var debug = MinecraftServer.class.getDeclaredField("debugSubscribers");
         debug.setAccessible(true);
         debug.set(SERVER, new net.minecraft.util.debug.ServerDebugSubscribers(SERVER));
-        var scene = (Scene) allocate.invoke(unsafe, Scene.class);
+        var scene = sceneType.cast(allocate.invoke(unsafe, sceneType));
         scene.border = new net.minecraft.world.level.border.WorldBorder();
         scene.waypoints = new net.minecraft.server.waypoints.ServerWaypointManager();
         var biome = net.minecraft.core.Holder.Reference.createStandAlone(
@@ -231,6 +287,12 @@ public final class VanillaPlayerTickOracle {
             new net.minecraft.world.level.ChunkPos(0, 0),
             net.minecraft.world.level.chunk.UpgradeData.EMPTY,
             net.minecraft.world.level.LevelHeightAccessor.create(-64, 384), factory, null);
+        return scene;
+    }
+
+    public static void main(String[] args) throws Exception {
+        var scene = newScene(Scene.class);
+        if (args.length > 1) counts(Path.of(args[1]));
         var out = new StringBuilder("[");
         for (var row : CASES) {
             var actor = new Actor(scene);

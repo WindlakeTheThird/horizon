@@ -579,6 +579,11 @@ These bindings are Horizon's, as their `horizon_` names say, and change with the
   `output` may name a kept texture, which it draws at that texture's size.
 - An option's `resets = "view"` clears the view's kept resources when the player changes it, `"world"` all
   of them.
+- `option = "<option>"` on `[[post]]`, `[[before_world]]` and `[[resource]]`: the entry runs only while that
+  option is not 0. A raster `[[post]]` pass left out is omitted from the chain and its `output` stays zeroed; a
+  compute or `[[before_world]]` pass left out is skipped before pipeline creation. A disabled resource
+  has no GPU allocation. Passes that read, write or use a gated resource as their output must use the
+  same option. The last `[[post]]` entry cannot have `option`. The option needs no WGSL `override`.
 
 A pass lists every resource it uses: in `reads` this frame's `x` or last frame's `x_previous`, in `writes` (a
 compute pass's) `x`, once. An `output` is its pass's write. Its prelude declares only what it lists, so a name
@@ -930,6 +935,9 @@ The frame, as `frame` in every stage. Positions and directions are in world axes
 | `right_handed` | `u32` | 1296 | 1 when the Main Hand option is right, else 0. |
 | `first_person` | `u32` | 1300 | 1 in the first-person camera view, else 0. |
 | `held_item` | `vec2<u32>` | 1312 | The `[[entity_materials]]` ids of the items held in the main hand (x) and off hand (y), 1..65535, from the pack's first entry whose `items` name them; 0 where a hand is empty or no entry names its item. Only a pack whose files name `held_item` has this field. |
+| `selected_block` | `vec4<f32>` | 1328 | The selected block's corner relative to the camera, in world axes. `w` is 1 when a block is selected, and the entire vector is zero otherwise. |
+| `selected_block_material` | `u32` | 1344 | The pack's material ID for the selected block's particle sprite, or 0 if unassigned or no block is selected. |
+| `biome_key` | `u32` | 1360 | The pack's key for the biome at the camera (`[[biomes]]`): the `key` of the first entry naming that biome, 0 when none matches or the camera's chunk isn't loaded. Only a pack with `[[biomes]]` has this field. |
 
 ## Anti-aliasing
 
@@ -989,8 +997,10 @@ Each `[[options]]` entry sets the WGSL `override` of the same name when the pipe
 A pack runs only after it passes `horizon_shader_api::check` (the game when it loads a pack, the launcher before it
 installs one, the registry's CI): each stage is parsed and validated by naga, checked against its signature and
 the rules above, and translated for Vulkan (SPIR-V), Metal and DirectX 12 (HLSL) with its options at their
-defaults, minimums and maximums. Every option must be an `override` of its type in some stage; an `override`
-that is no option needs a default.
+defaults, minimums and maximums. Every option must be an `override` of its type in some stage unless it is read by
+`[shadow]`'s `resolution_option`, `distance_option` or `entities_option`, `[sky]`'s `moon_period_option` or
+`sun_path_rotation_option`, or the `option` of a `[[post]]`, `[[before_world]]` or `[[resource]]` entry.
+An `override` without a matching option needs a default.
 
 ## Tables and constants
 

@@ -1021,6 +1021,7 @@ pub enum Opt {
     MonochromeLogo,
     PanoramaSpeed,
     HideSplashTexts,
+    AllowModScreenReplacement,
     NarratorHotkey,
     RotateWithMinecarts,
     HighContrastBlockOutlines,
@@ -1038,6 +1039,11 @@ pub enum Opt {
     PadAdaptiveTriggers,
     PadLightbar,
     PadLookSensitivity,
+    /// The right stick as a compass: its angle turns the view at once and its
+    /// tilt pitches it (`flickstick`).
+    PadFlickStick,
+    /// How far a flick turns (`PadSettings::flick_stick_sensitivity`).
+    PadFlickStickSensitivity,
     PadPointerSpeed,
     PadScrollSpeed,
     PadRepeatDelay,

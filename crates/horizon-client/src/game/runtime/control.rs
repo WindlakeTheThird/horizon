@@ -1818,7 +1818,7 @@ impl Game<'_> {
             Screen::Mod => "mod",
             Screen::HudEditor => "hud-editor",
             Screen::Studio => "studio",
-            Screen::EmoteWheel => "emote-wheel",
+            Screen::Overlay(_) => self.overlay_control_name().unwrap_or("overlay"),
         }
     }
 
@@ -2069,7 +2069,12 @@ impl Game<'_> {
         // Primed TNT, falling blocks, projectiles, tridents and end crystals.
         status["projectiles"] = json!(self.projectiles_status());
         let mut fangs_vertices = Vec::new();
-        self.fangs_geometry(glam::DVec3::ZERO, 0.5, &mut fangs_vertices);
+        {
+            let mut draw = self.fangs_geometry(glam::DVec3::ZERO, 0.5);
+            for fangs in &self.fangs.list {
+                draw(fangs, &mut fangs_vertices);
+            }
+        }
         status["fangs_vertices"] = json!(fangs_vertices.len());
         status["maps"] = json!(self.maps_status());
         // The particles made so far, by type.

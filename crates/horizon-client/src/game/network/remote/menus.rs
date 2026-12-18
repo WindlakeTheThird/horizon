@@ -431,13 +431,14 @@ impl Game<'_> {
             Screen::DebugOptions => self.debug_options = None,
             Screen::Mod => {
                 self.native_mod_screen = None;
+                self.native_replaced_screen = None;
                 self.native_mod_screen_menu = None;
                 // The screen is actually removed now: its detached menu
                 // drops with it. (Kept by a veto, the early return above
                 // leaves both up until a later close removes them.)
                 self.mod_screen_detached_menu = None;
             }
-            Screen::EmoteWheel => self.close_emote_wheel(None),
+            Screen::Overlay(id) => self.overlay_dismissed(id),
             Screen::HudEditor => {
                 self.pvp.editor = None;
                 self.settings.save(&Self::options_path());
@@ -475,6 +476,9 @@ impl Game<'_> {
         // server-close path stores its fresh capture after this, every
         // other close or replacement leaves it dropped.
         self.native_mod_screen_menu = None;
+        if self.native_replaced_screen == Some(Screen::Inventory) {
+            self.native_replaced_screen = None;
+        }
         self.mod_screen_detached_menu = None;
         if let Some(r) = self.remote.as_mut() {
             r.menu.set(None);

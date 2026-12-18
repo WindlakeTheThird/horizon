@@ -341,14 +341,16 @@ impl Game<'_> {
         )
     }
     /// The entity's box (`Entity.getBoundingBox`): its lowest and highest
-    /// corner. A display's corners both equal its position. None for the kinds
-    /// whose box Horizon doesn't keep (markers, End crystals, the dragon); a
-    /// dragon part's is its own. API 379.
+    /// corner. Tracked client copies include End crystals and resized displays.
+    /// A dragon part has its own box. None if no box is available. API 379.
     pub(super) fn entity_bounding_box(&self, entity: EntityRef) -> Option<[[f64; 3]; 2]> {
-        if !self.is_logical_server()
-            && let Some(bounds) = self.native_client_display_bounds(entity)
-        {
-            return Some(corners(bounds));
+        if !self.is_logical_server() {
+            if let Some(bounds) = self.native_client_display_bounds(entity) {
+                return Some(corners(bounds));
+            }
+            if let Some(bounds) = self.native_client_tracked_bounds(entity) {
+                return Some(corners(bounds));
+            }
         }
         let t = self.native_entity_read_target(entity)?;
         // The player in place: a client's own, or on the server the player whose turn runs. That
@@ -383,6 +385,11 @@ impl Game<'_> {
     /// The height of the entity's eyes above its feet (`Entity.getEyeHeight`).
     /// API 379.
     pub(super) fn entity_eye_height(&self, entity: EntityRef) -> Option<f64> {
+        if !self.is_logical_server()
+            && let Some(eye) = self.native_client_tracked_eye_height(entity)
+        {
+            return Some(eye);
+        }
         Some(self.target_eye_height(self.native_entity_read_target(entity)?))
     }
     /// Where the entity's eyes are (`Entity.getEyePosition`). API
@@ -404,9 +411,9 @@ impl Game<'_> {
         let [yaw, pitch] = self.entity_rotation(entity)?;
         Some(turned_view_vector(yaw, pitch, -90.0))
     }
-    /// `Entity.mainSupportingBlockPos` of an entity on the ground: a player's own retained
-    /// support (never rescanning collisions), or the one `Entity.checkSupportingBlock` finds
-    /// under the box of any other standing entity.
+    /// `Entity.mainSupportingBlockPos` of an entity on the ground: a player's, guest's, or
+    /// nonliving body's retained support (never rescanning collisions), or the one
+    /// `Entity.checkSupportingBlock` finds under the box of a standing mob or armor stand.
     fn native_supporting_block(&self, entity: EntityRef, t: Target) -> Option<BlockPos> {
         if t == Target::Player
             && let Some(player) = &self.player
@@ -419,11 +426,11 @@ impl Game<'_> {
         if !self.entity_on_ground(entity)? {
             return None;
         }
-        let (position, bounds) = with_entity!(
-            self,
-            self.native_walk_entity(entity.id())?,
-            e => (e.position(), e.bounds())
-        );
+        let handle = self.native_walk_entity(entity.id())?;
+        if !matches!(handle, EntityHandle::Mob(_) | EntityHandle::ArmorStand(_)) {
+            return with_entity!(self, handle, e => e.move_support());
+        }
+        let (position, bounds) = with_entity!(self, handle, e => (e.position(), e.bounds()));
         self.supporting_block(position, bounds)
     }
     /// The block the entity stands on (`Entity.getOnPos`). API 379.
@@ -914,7 +921,10 @@ mod tests {
                 })
                 .unwrap()
             );
-            assert!(guest_sneaking(game), "the record keeps the acting guest's sneak");
+            assert!(
+                guest_sneaking(game),
+                "the record keeps the acting guest's sneak"
+            );
         });
     }
 

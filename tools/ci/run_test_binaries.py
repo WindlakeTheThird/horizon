@@ -6,7 +6,9 @@
 --job-mib is the memory one concurrent test binary may need (1 GiB by default). An explicit --jobs is used as given.
 
 The cargo command (without anything after its own `--`) is run once more with `--no-run
---message-format=json-render-diagnostics` to list the test executables, already built, so nothing compiles. Each
+--message-format=json-render-diagnostics` to list the test executables, already built, so nothing compiles.
+`--from-messages FILE` skips that listing pass: FILE holds the build pass's own
+`--message-format=json-render-diagnostics` output (CI emits it there), so Cargo runs once (#24216). Each
 binary runs from its package's directory with the arguments after `--`, the package's main CARGO_* variables
 (manifest dir and path, package name and version, crate name), CARGO, and a library path with the target's and the
 toolchain's libraries; this is close to `cargo test`'s environment, not all of it. Output goes to a temporary file per
@@ -61,6 +63,31 @@ import network_guard
 JOB_MIB = 1024
 
 
+def _host_memory_bytes() -> int:
+    if hasattr(os, "sysconf"):
+        return os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    if os.name == "nt":
+        import ctypes
+
+        class _MemoryStatusEx(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_uint32),
+                ("dwMemoryLoad", ctypes.c_uint32),
+                ("ullTotalPhys", ctypes.c_uint64),
+                ("ullAvailPhys", ctypes.c_uint64),
+                ("ullTotalPageFile", ctypes.c_uint64),
+                ("ullAvailPageFile", ctypes.c_uint64),
+                ("ullTotalVirtual", ctypes.c_uint64),
+                ("ullAvailVirtual", ctypes.c_uint64),
+                ("ullAvailExtendedVirtual", ctypes.c_uint64),
+            ]
+
+        status = _MemoryStatusEx(dwLength=ctypes.sizeof(_MemoryStatusEx))
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)) and status.ullTotalPhys > 0:
+            return int(status.ullTotalPhys)
+    return JOB_MIB << 20
+
+
 def runner_limits() -> tuple[int, int]:
     """(CPUs, memory bytes) this runner may use: its cgroup's quota on Linux, else the machine's own.
 
@@ -71,7 +98,7 @@ def runner_limits() -> tuple[int, int]:
     cpus = os.cpu_count() or 1
     if hasattr(os, "sched_getaffinity"):
         cpus = len(os.sched_getaffinity(0))
-    return cpus, os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    return cpus, _host_memory_bytes()
 
 
 def auto_jobs(cpus: int, memory: int, job_mib: int = JOB_MIB) -> int:
@@ -297,6 +324,24 @@ def confirm_slow_tests(times: list[tuple[float, str, str]], binaries: list[dict]
     return errors
 
 
+def listing_messages(args, command) -> tuple[int, str]:
+    """Cargo's listing output: the build pass's prebuilt messages, or a fresh listing pass.
+
+    A prebuilt file that cannot be read fails closed (status 1) rather than listing nothing."""
+    if args.from_messages is not None:
+        try:
+            return 0, Path(args.from_messages).read_text(errors="replace")
+        except OSError as error:
+            print(f"::error::reading the prebuilt cargo messages ({args.from_messages}) failed: {error}")
+            return 1, ""
+    listing = subprocess.run([*command, "--no-run", "--message-format=json-render-diagnostics"],
+                             stdout=subprocess.PIPE, text=True)
+    if listing.returncode:
+        print(f"::error::listing the test binaries failed (cargo exit {listing.returncode})")
+        return listing.returncode, ""
+    return 0, listing.stdout
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--network-guard", type=Path, help="Linux preload library; fail recorded inet and resolver calls, rerunning only a violating binary test by test")
@@ -306,6 +351,8 @@ def main(argv: list[str]) -> int:
                         "in MiB, for --jobs 0 (default: %(default)s)")
     parser.add_argument("--time-limits", metavar="WARN,FAIL", help="seconds: warn about a test over WARN, fail one "
                         "over FAIL (adds libtest's --report-time)")
+    parser.add_argument("--from-messages", type=Path, metavar="FILE", help="read the listing from FILE's prebuilt "
+                        "cargo --message-format=json-render-diagnostics output instead of running the listing pass")
     parser.add_argument("--no-data-skips", action="store_true", help="fail the run when a test prints the missing-"
                         "vanilla-data skip line: it returns early and counts as passed")
     parser.add_argument("cargo", nargs=argparse.REMAINDER,
@@ -337,12 +384,10 @@ def main(argv: list[str]) -> int:
         if any(not (value >= 0) for value in limits):
             parser.error("--time-limits needs non-negative WARN,FAIL (e.g. 2,5)")
         test_args = ["-Z", "unstable-options", "--report-time", *test_args]
-    listing = subprocess.run([*command, "--no-run", "--message-format=json-render-diagnostics"],
-                             stdout=subprocess.PIPE, text=True)
-    if listing.returncode:
-        print(f"::error::listing the test binaries failed (cargo exit {listing.returncode})")
-        return listing.returncode
-    binaries = sorted(test_binaries(listing.stdout), key=lambda b: os.path.getsize(b["executable"]) if os.path.exists(b["executable"]) else 0,
+    status, listing_text = listing_messages(args, command)
+    if status:
+        return status
+    binaries = sorted(test_binaries(listing_text), key=lambda b: os.path.getsize(b["executable"]) if os.path.exists(b["executable"]) else 0,
                       reverse=True)
     if not binaries:
         print("::error::cargo listed no test binaries: nothing would be tested")

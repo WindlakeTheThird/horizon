@@ -14,14 +14,17 @@ use super::{
         execute::{ExecState, Source},
     },
 };
+use horizon_assets::resource_source::{Resource, ResourceSource};
 use horizon_client::{
     command::{Arg, Context},
+    creative::Creative,
     datapack::{self, DataPack, DataStore, Function},
     save,
     scoreboard::bracketed,
     text::{self, Text},
 };
 use horizon_core::nbt::Tag;
+use horizon_world::pack_filter::PackFilter;
 use mod_api::__private::reload::ReloadStageError;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -132,6 +135,9 @@ impl TimerQueue {
     }
 }
 
+/// One successful server data reload, shared by every resident region.
+pub(super) type DataResources = Arc<[(ResourceSource, Option<PackFilter>)]>;
+
 #[derive(Default)]
 pub(super) struct FnState {
     pub store: DataStore,
@@ -140,6 +146,9 @@ pub(super) struct FnState {
     /// replaced.
     ticking: Option<Arc<[String]>>,
     packs: Vec<Arc<DataPack>>,
+    /// The published resource manager, lowest priority first. Keep each filter
+    /// with its source: it hides lower layers but never the pack's own files.
+    resources: DataResources,
     /// Enabled pack ids, in load order (later overrides earlier).
     enabled: Vec<String>,
     /// How many of `enabled` sit below the built-in pack (`PackStack::below_vanilla`).
@@ -185,6 +194,21 @@ impl FnState {
         self.ticking = None;
         self.permission = from.permission;
         self.loaded = true;
+    }
+    /// Resident regions do not necessarily return to the server between
+    /// commands. Take the new sources before consulting even a cached miss.
+    pub(super) fn refresh_resources(&mut self, global: &super::global_tick::GlobalTick) -> bool {
+        let current = global
+            .template_sources
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if Arc::ptr_eq(&self.resources, &current) {
+            return false;
+        }
+        let next = Arc::clone(&current);
+        drop(current);
+        self.resources = next;
+        true
     }
     /// Installs a reloaded store; what was resolved from the old one is dropped.
     fn replace_store(&mut self, store: DataStore) {
@@ -443,20 +467,18 @@ impl FnState {
         sources
     }
 
-    /// The highest selected source providing this data resource, `base` (the
-    /// built-in pack's layers, lowest first) at its place among the world's packs.
-    pub(super) fn data_resource<'a>(
-        &'a self,
-        name: &str,
-        base: &[&'a horizon_assets::resource_source::ResourceSource],
-    ) -> Option<horizon_assets::resource_source::Resource> {
-        self.selected_sources(base.iter().copied())
-            .into_iter()
-            .rev()
-            .find(|source| source.contains(name))
-            .map(|source| {
-                horizon_assets::resource_source::Resource::file(source.clone(), name.to_owned())
-            })
+    /// `FallbackResourceManager.getResource`: stop at the first provider or
+    /// blocking filter. A broken winning file is not a request for a lower one.
+    pub(super) fn data_resource(&self, name: &str) -> Option<Resource> {
+        for (source, filter) in self.resources.iter().rev() {
+            if source.contains(name) {
+                return Some(Resource::file(source.clone(), name.to_owned()));
+            }
+            if filter.as_ref().is_some_and(|f| f.hides_file(name)) {
+                break;
+            }
+        }
+        None
     }
 
     /// Enabled pack ids, in load order (later overrides earlier).
@@ -526,6 +548,14 @@ impl Game<'_> {
         // Populate static registries on first open; admission synchronizes pack IDs.
         self.build_registries();
         self.load_datapacks(enabled_features, PackLoad::OpenWorld)
+            .inspect_err(|error| {
+                if let ReloadStageError::DataSource(reason) = error {
+                    log::error!("{reason}");
+                    log::warn!(
+                        "Failed to load datapacks, can't proceed with server load. You can either fix your datapacks or reset to vanilla with --safeMode"
+                    );
+                }
+            })
     }
 
     pub(super) fn reload_datapacks(
@@ -602,16 +632,6 @@ impl Game<'_> {
         // `ReloadableServerRegistries.reload`: the candidate's registry references bind and
         // validate before anything is published, so a refusal keeps the live library, tables
         // and timer queue.
-        if let Err(error) = stack.validate() {
-            if self.fns.loaded {
-                log::error!("Failed to execute reload");
-            } else {
-                log::warn!(
-                    "Failed to load datapacks, can't proceed with server load. You can either fix your datapacks or reset to vanilla with --safeMode"
-                );
-            }
-            return Err(error);
-        }
         let prepared = self.begin_condition_reload(&stack, &resources)?;
         let context = self
             .prepare_loop_context(&resources)
@@ -626,6 +646,14 @@ impl Game<'_> {
             None
         };
         if let Some(root) = next_root {
+            if self.is_logical_server() {
+                let catalog = Creative::load(&resources).unwrap_or_else(|error| {
+                    log::warn!("Horizon: creative catalog unavailable: {error}");
+                    Creative::unavailable()
+                });
+                self.creative_screen
+                    .replace_catalog(catalog, &self.pack.names);
+            }
             self.options.resources = root.prepared().to_owned();
             self.pack.data_source = root.data().clone();
             self.pack.data_changes = root.data_changes().clone();
@@ -656,6 +684,10 @@ impl Game<'_> {
         self.fns.load_pending = true;
         if let Some(world) = world {
             self.install_world_tables(world);
+            if self.is_logical_server() {
+                self.creative_screen.invalidate_catalog();
+                self.refresh_creative_catalog();
+            }
         }
         self.build_native_commands(enabled_features);
         self.apply_server_reload(prepared, &stack);
@@ -677,7 +709,7 @@ impl Game<'_> {
     /// have to compile (`CommandFunction.fromLines`).
     pub(super) fn admit_store(&mut self, mut store: DataStore, stack: &PackStack) {
         // The predicate evaluator reads a `#tag` holder list as the bound tag's entries.
-        if let Ok(tags) = stack.validate() {
+        if let Some(tags) = stack.tags.get() {
             tags.expand_predicates(&mut store.predicates);
         }
         // The candidate's named predicates/modifiers must also be available to
@@ -693,13 +725,14 @@ impl Game<'_> {
         self.sync_damage_type_registry();
         // The same candidate the prepare step checked: on a world's first open its item tags
         // are not in the live tables yet.
-        let mut registries = match self.candidate_slot_source_registries(&store) {
-            Ok(registries) => registries,
-            Err(error) => {
-                log::error!("Horizon: slot sources changed after their check: {error}");
-                return;
-            }
-        };
+        let (mut registries, errors) = self.check_slot_sources(&store);
+        if !errors.is_empty() {
+            log::error!(
+                "Horizon: slot sources changed after their check: {}",
+                errors.join("\n")
+            );
+            return;
+        }
         registries.permission = self.fns.command_level();
         registries.functions = store.functions.keys().cloned().collect();
         registries.function_tags = store.function_tags.keys().cloned().collect();
@@ -718,6 +751,7 @@ impl Game<'_> {
         for (id, ids) in [
             ("minecraft:predicate", &registries.predicates),
             ("minecraft:item_modifier", &registries.item_modifiers),
+            ("minecraft:loot_table", &registries.loot_tables),
         ] {
             if let Some(entry) = registries.by_registry.get_mut(id) {
                 entry.ids.clone_from(ids);
@@ -745,6 +779,27 @@ impl Game<'_> {
         for (id, e) in &store.errors {
             log::warn!("Horizon: failed to load function {id}: {e}");
         }
+        // The built-in source already includes passive content. Without
+        // vanilla, only those content changes remain at vanilla's position
+        // among the world packs (`PackRepository.openAllSelected`).
+        let (below, above) = stack.enabled_split();
+        let builtin = stack.builtin.as_ref().unwrap_or(&stack.content);
+        let resources = below
+            .into_iter()
+            .chain(std::iter::once(builtin))
+            .chain(above)
+            .map(|pack| (pack.source().clone(), pack.filter()))
+            .collect();
+        if !self.regions.worker {
+            let mut published = self
+                .regions
+                .global
+                .template_sources
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *published = Arc::clone(&resources);
+        }
+        self.fns.resources = resources;
         self.fns.replace_store(store);
         self.sync_function_registries(stack);
     }
@@ -1992,14 +2047,10 @@ impl Game<'_> {
             datapack::selected_split(stack.packs.iter().map(Arc::as_ref), &self.with_vanilla());
         stack.enabled = enabled;
         stack.below_vanilla = below_vanilla;
-        if let Err(error) = stack.validate() {
-            log::error!("Failed to execute reload");
-            self.restore_pack_selection(previous);
-            return Err(Self::reload_failure(error));
-        }
         let prepared = match self.prepare_pack_condition_reload(&stack) {
             Ok(prepared) => prepared,
             Err(error) => {
+                log::error!("Failed to execute reload");
                 self.restore_pack_selection(previous);
                 return Err(Self::reload_failure(error));
             }
@@ -2039,7 +2090,7 @@ impl Game<'_> {
     }
 
     fn reload_failure(error: ReloadStageError) -> horizon_client::command::CommandError {
-        log::warn!("Horizon: {error}");
+        log::warn!("Failed to execute reload: {error}");
         horizon_client::command::CommandError::new(
             Text::translate("commands.reload.failure", &[])
                 .append(Text::literal(format!("\n{error}"))),
@@ -2981,19 +3032,23 @@ mod tests {
         }
         let scratch = Scratch(root);
         let archive = scratch.0.join("datapacks/templates.zip");
-        let publish = |marker: &str| {
+        let template = |marker: &str| {
             let named = nbt::NamedTag {
                 name: "".into(),
                 tag: Tag::compound([("marker", Tag::String(marker.into()))]),
             };
-            let bytes = Compression::Gzip
+            Compression::Gzip
                 .encode(&nbt::write_named(&named, Limits::templates()).unwrap())
-                .unwrap();
+                .unwrap()
+        };
+        let publish = |marker: &str| {
+            let bytes = template(marker);
             let next = archive.with_extension("next");
             let mut zip = zip::ZipWriter::new(std::fs::File::create(&next).unwrap());
             zip.start_file("pack.mcmeta", zip::write::SimpleFileOptions::default())
                 .unwrap();
-            zip.write_all(b"{}").unwrap();
+            zip.write_all(br#"{"pack":{"description":"Template test"}}"#)
+                .unwrap();
             zip.start_file(
                 "data/generation_test/structure/probe.nbt",
                 zip::write::SimpleFileOptions::default(),
@@ -3010,9 +3065,9 @@ mod tests {
             game.world_root = scratch.0.clone();
             game.set_allow_commands(true);
             game.reload_datapacks(false, &[]).unwrap();
-            let marker = |game: &Game<'_>| {
-                game.read_template_tag("generation_test:probe")
-                    .and_then(|tag| tag.get("marker").cloned())
+            let marker = |game: &mut Game<'_>| {
+                game.template_entry("generation_test:probe")
+                    .and_then(|entry| entry.tag.get("marker").cloned())
             };
             assert_eq!(marker(game), Some(Tag::String("old".into())));
             publish("new");
@@ -3020,6 +3075,31 @@ mod tests {
             assert_eq!(marker(game), None);
             assert!(game.run_command("datapack enable \"file/templates.zip\""));
             assert_eq!(marker(game), Some(Tag::String("new".into())));
+
+            let builtin = "minecraft:village/plains/houses/plains_small_house_7";
+            assert!(game.template_entry(builtin).is_some());
+            let upper = scratch.0.join("datapacks/upper");
+            std::fs::create_dir_all(&upper).unwrap();
+            std::fs::write(
+                upper.join("pack.mcmeta"),
+                r#"{"pack":{"description":"Hide lower templates"},
+                    "filter":{"block":[{"path":"^structure/.*[.]nbt$"}]}}"#,
+            )
+            .unwrap();
+            assert!(game.run_command("reload"));
+            assert_eq!(marker(game), None);
+            assert!(game.template_entry(builtin).is_none());
+            let own = upper.join("data/generation_test/structure");
+            std::fs::create_dir_all(&own).unwrap();
+            std::fs::write(own.join("probe.nbt"), template("own")).unwrap();
+            assert!(game.run_command("reload"));
+            assert_eq!(marker(game), Some(Tag::String("own".into())));
+            assert!(game.run_command("datapack disable \"file/upper\""));
+            assert_eq!(marker(game), Some(Tag::String("new".into())));
+            assert!(game.template_entry(builtin).is_some());
+            assert!(game.run_command("datapack enable \"file/upper\" before vanilla"));
+            assert_eq!(marker(game), Some(Tag::String("new".into())));
+            assert!(game.template_entry(builtin).is_some());
             assert!(
                 !scratch
                     .0

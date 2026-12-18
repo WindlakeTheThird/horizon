@@ -95,6 +95,15 @@ pub(crate) fn install() {
             menu_still_valid_listens: |menu| matches!(menu, "test:rules" | "minecraft:generic_9x3"),
             blockless_menu_still_valid: |_, _, _, _, _, _| {},
             blockless_menu_still_valid_listens: |_| false,
+            block_interaction_range: |context, _, pos, _, within| {
+                if context.setting("rules_mod", "reach").is_some() {
+                    if pos == horizon_core::position::BlockPos::new(10, 64, 0) {
+                        *within = true;
+                    } else if pos == horizon_core::position::BlockPos::new(2, 64, 0) {
+                        *within = false;
+                    }
+                }
+            },
             item_stacked_on_other: |context, event, canceled| {
                 *canceled = context.setting("rules_mod", "stack").is_some()
                     || (CANCEL_CARRIED.get()
@@ -107,20 +116,6 @@ pub(crate) fn install() {
                 }
             },
             living_heal_cause: |_, _, _, _| {},
-            living_breathe: |context, _, kind, air, can_breathe, consume, refill| {
-                if context.setting("rules_mod", "stack").is_some() {
-                    // A zombie's refill reports the air and maximum it was told.
-                    if kind == "minecraft:zombie" {
-                        *refill = air[0] + air[1];
-                    }
-                    // A cod breathes on land; a salmon loses all its air at once.
-                    *can_breathe = kind == "minecraft:cod";
-                    *consume = match kind {
-                        "minecraft:salmon" => i32::MAX,
-                        _ => *consume + 4,
-                    };
-                }
-            },
             player_login_profile: |player, name, properties| {
                 if mod_api::__private::listened(mod_api::HookId::PlayerLoginProfile) {
                     mod_api::dispatch_player_login_profile(player, name, properties);

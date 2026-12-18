@@ -1572,9 +1572,8 @@ impl Game<'_> {
         };
         // Pull any cross-region node hide first so replacing it refreshes local sight too.
         let synced = host.hub.sync_shared_names();
-        let had_node = host.hub.take_node_sight_dirty()
-            | synced
-            | host.hub.node_hidden.contains_key(&uuid);
+        let had_node =
+            host.hub.take_node_sight_dirty() | synced | host.hub.node_hidden.contains_key(&uuid);
         // Every hub of the server takes it (with regions on, the other regions at their next tick).
         // A level replaces any hide by a permission node (`player_hide_node`).
         host.hub.set_hidden(uuid, level);
@@ -1884,12 +1883,12 @@ impl Game<'_> {
             f(self);
             return true;
         };
-        self.as_guest(conn, f).is_some()
+        self.as_guest_in_own_level(conn, f).is_some()
     }
 
     /// Runs `f` with the player `uuid`'s state in place: theirs already when
     /// they are the acting player (the host, or a guest swapped in), else a
-    /// guest's through `as_guest`, including within another guest's turn.
+    /// guest's in their current level, including within another guest's turn.
     /// False when it didn't run: no such player here, or dead.
     pub(super) fn native_as_player(&mut self, uuid: u128, f: impl FnOnce(&mut Self)) -> bool {
         self.native_as_player_with(uuid, false, f)
@@ -1916,11 +1915,11 @@ impl Game<'_> {
         // UUID is `native_acting_id`'s fallback all the same (`player_lookup`'s order).
         if self.lan_acting_uuid != Some(uuid)
             && let Some((conn, dead)) = self.lan.as_ref().and_then(|host| {
-                let guest = host.hub.holder_guest(uuid, self.dim.id())?;
+                let guest = host.hub.holder_guest_any_level(uuid, self.dim.id())?;
                 Some((guest.conn, guest.dead))
             })
         {
-            return (allow_dead || !dead) && self.as_guest(conn, f).is_some();
+            return (allow_dead || !dead) && self.as_guest_in_own_level(conn, f).is_some();
         }
         if uuid == self.native_acting_id() {
             if self
@@ -2852,6 +2851,7 @@ mod tests {
             value: 3,
             age: 0,
             on_ground: true,
+            support: Default::default(),
             count: 1,
             fire_ticks: 0,
             ticks: 0,
@@ -2859,6 +2859,7 @@ mod tests {
             air: 300,
             no_gravity: true,
             following: None,
+            first_tick: false,
             size_answer: None,
         });
         let dimension = game.dim.id().to_owned();
@@ -7588,6 +7589,98 @@ pub(super) mod fake_action_tests {
                 game.as_guest(real_conn, |g| g.native_may_board(99)),
                 Some(true)
             );
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_mods_interaction_range_lets_a_player_act_on_a_far_block() {
+        use horizon_core::position::BlockPos;
+
+        struct RemoteReach;
+
+        #[mod_api::__subscriptions]
+        impl mod_api::Hooks for RemoteReach {
+            fn block_interaction_range(
+                &self,
+                _: &dyn mod_api::LoopContext,
+                event: &mut mod_api::BlockInteractionRangeEvent,
+            ) {
+                if event.pos == BlockPos::new(10, 63, 0) {
+                    event.within = true;
+                } else if event.pos == BlockPos::new(2, 63, 0) {
+                    event.within = false;
+                }
+            }
+        }
+
+        crate::entry::install_client_hooks();
+        super::super::native_entity_refs::tests::with_game(|game| {
+            let (player, fake_conn, _) = fake(game, Some("minecraft:oak_log"), 0);
+            let far = [10, 63, 0];
+            let beside = [10, 63, 1];
+            let near = [2, 63, 0];
+            place(game, far, "minecraft:stone");
+            place(game, beside, "minecraft:stone");
+            place(game, near, "minecraft:stone");
+
+            // Without a mod, the far block is out of reach for both actions and menus.
+            assert_eq!(
+                game.player_perform_action(player, on_top(far)),
+                Err(ActionRefused::OutOfReach)
+            );
+            {
+                let host = game.lan.as_ref().unwrap();
+                let guest = host.hub.guest(fake_conn).unwrap();
+                assert!(!guest.within_interaction_range(&host.hub.loop_context, far, 4.0));
+                assert!(guest.within_interaction_range(&host.hub.loop_context, near, 4.0));
+            }
+
+            // With a mod extending reach to `far` and refusing `near`:
+            let mods = vec![mod_api::ModEntry::new(
+                "remote_reach",
+                Box::new(RemoteReach),
+            )];
+            mod_platform::testing::with_mods(mods.into(), || {
+                {
+                    let host = game.lan.as_ref().unwrap();
+                    let guest = host.hub.guest(fake_conn).unwrap();
+                    assert!(guest.within_interaction_range(&host.hub.loop_context, far, 4.0));
+                    assert!(!guest.within_interaction_range(&host.hub.loop_context, beside, 4.0));
+                    assert!(!guest.within_interaction_range(&host.hub.loop_context, near, 4.0));
+                }
+                assert_eq!(
+                    game.player_perform_action(player, on_top(far)),
+                    Ok(ActionOutcome::Consumed),
+                    "mod allows using the far block"
+                );
+                let level = game.level(game.dim.id()).unwrap();
+                assert_eq!(
+                    game.level_block(level, [10, 64, 0])
+                        .and_then(mod_api::__private::block_key_id),
+                    Some("minecraft:oak_log")
+                );
+                assert_eq!(
+                    game.player_perform_action(player, on_top(near)),
+                    Err(ActionRefused::OutOfReach),
+                    "mod refuses using the near block"
+                );
+                assert_eq!(
+                    game.player_perform_action(player, PlayerAction::BreakBlock { pos: near }),
+                    Err(ActionRefused::OutOfReach),
+                    "mod refuses breaking the near block"
+                );
+                assert_eq!(
+                    game.player_perform_action(player, PlayerAction::BreakBlock { pos: far }),
+                    Ok(ActionOutcome::Consumed),
+                    "mod allows breaking the far block"
+                );
+                assert_eq!(
+                    game.level_block(level, far)
+                        .and_then(mod_api::__private::block_key_id),
+                    Some("minecraft:air")
+                );
+            });
         });
     }
 

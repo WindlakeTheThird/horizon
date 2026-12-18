@@ -614,7 +614,27 @@ impl TryIntoApi for horizon_client::crafting::RecipeRule {
                 result: result.try_into_api()?,
             },
             Self::RepairItem => mod_api::RecipeRule::RepairItem,
+            Self::Brewing {
+                input,
+                reagent,
+                result,
+            } => mod_api::RecipeRule::Brewing {
+                input: input.try_into_api()?,
+                reagent: reagent.try_into_api()?,
+                result: result.try_into_api()?,
+            },
         })
+    }
+}
+
+impl TryIntoApi for horizon_client::crafting::PotionIngredient {
+    type Api = mod_api::PotionIngredient;
+    type Error = StackReadError;
+    fn try_into_api(&self) -> Result<Self::Api, Self::Error> {
+        Ok(mod_api::PotionIngredient::new(
+            self.ingredient.try_into_api()?,
+            self.potions.clone(),
+        ))
     }
 }
 
@@ -886,6 +906,25 @@ impl TryIntoEngine<()> for mod_api::BlockEntityTypeDecl {
         })
     }
 }
+impl TryIntoApi for horizon_world::level::PlacementSource {
+    type Api = mod_api::PlacementSource;
+    type Error = StackReadError;
+    fn try_into_api(&self) -> Result<Self::Api, Self::Error> {
+        Ok(match *self {
+            Self::Player {
+                yaw,
+                pitch,
+                sneaking,
+            } => mod_api::PlacementSource::Player {
+                yaw,
+                pitch,
+                sneaking,
+            },
+            Self::Directional { direction } => mod_api::PlacementSource::Directional { direction },
+        })
+    }
+}
+
 impl TryIntoApi for horizon_world::level::PlacementContext {
     type Api = mod_api::PlacementContext;
     type Error = StackReadError;
@@ -899,9 +938,7 @@ impl TryIntoApi for horizon_world::level::PlacementContext {
         snapshot.hit_pos = self.hit_pos;
         snapshot.hit = [self.hit.x, self.hit.y, self.hit.z];
         snapshot.inside = self.inside;
-        snapshot.yaw = self.yaw;
-        snapshot.pitch = self.pitch;
-        snapshot.sneaking = self.sneaking;
+        snapshot.source = self.source.try_into_api()?;
         snapshot.replace_clicked = self.replace_clicked;
         Ok(snapshot)
     }

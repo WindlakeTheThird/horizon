@@ -669,6 +669,8 @@ struct BlockFile {
     #[serde(default)]
     scaffolding_collision: bool,
     #[serde(default)]
+    shapes_from_block_entity: bool,
+    #[serde(default)]
     suspicious_stew_effects: Vec<SuspiciousStewEffect>,
     #[serde(default = "yes")]
     item: bool,
@@ -769,6 +771,10 @@ pub struct Block {
     /// Whether this block uses scaffolding-style collision (stand on top, climb up, descend
     /// through like vanilla scaffolding).
     pub scaffolding_collision: bool,
+    /// Whether its block entity publishes its outline and collision (`BlockEntityShapes`, its
+    /// handle's `set_shapes`); the declared shapes stand until it does. Needs a block entity
+    /// type that owns the block. False when unset.
+    pub shapes_from_block_entity: bool,
     /// Suspicious stew effects supplied by this block (`SuspiciousEffectHolder`), in list order.
     pub suspicious_stew_effects: Vec<SuspiciousStewEffect>,
 }
@@ -809,8 +815,25 @@ pub enum GrowingPlantDirection {
 #[serde(deny_unknown_fields)]
 struct CreativeTabFile {
     title: String,
-    icon: String,
+    icon: CreativeTabIconFile,
     items: Vec<String>,
+    before: Option<String>,
+    after: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum CreativeTabIconFile {
+    Item(String),
+    Stack(CreativeTabIconStack),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreativeTabIconStack {
+    id: String,
+    #[serde(default)]
+    components: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize, PartialEq, horizon_mod_api_macros::Wire)]
@@ -819,13 +842,15 @@ struct CreativeTabFile {
 struct FluidFile {
     sprite: Option<String>,
     tint: Option<u32>,
+    bucket_item: Option<String>,
+    light_level: Option<u8>,
     world: Option<WorldFluid>,
 }
 
 /// What makes a fluid exist in the world: a block holding it, as `minecraft:water`'s does, and
 /// how it flows. Each value defaults to water's, in `data/<id>/horizon/fluid/` as in code
 /// (`Registrar::declare_world_fluid`).
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, horizon_mod_api_macros::Wire)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, horizon_mod_api_macros::Wire)]
 #[wire(crate = ::mod_vocab::wire)]
 #[serde(default, deny_unknown_fields)]
 pub struct WorldFluid {
@@ -838,8 +863,10 @@ pub struct WorldFluid {
     /// Whether two sources make a third (`FlowingFluid.canConvertToSource`). Off by default:
     /// water's comes from a game rule, which a mod's fluid does not read.
     pub source_conversion: bool,
-    /// Whether it has a filled bucket, the item `<id>_bucket`.
+    /// Whether it registers a filled bucket item (`<id>_bucket` unless `bucket_item` overrides it).
     pub bucket: bool,
+    /// The flowing form's id in the fluid's namespace (`<namespace>:flowing_<path>` when unset).
+    pub flowing: Option<String>,
 }
 impl Default for WorldFluid {
     fn default() -> Self {
@@ -849,11 +876,13 @@ impl Default for WorldFluid {
             slope_find_distance: 4,
             source_conversion: false,
             bucket: true,
+            flowing: None,
         }
     }
 }
 impl WorldFluid {
-    /// Refuses values the simulation cannot run: no step, no spread, or an unbounded search.
+    /// Refuses values the simulation cannot run: no step, no spread, an unbounded search, or an
+    /// invalid flowing identifier.
     pub fn check(&self) -> Result<(), String> {
         if self.tick_delay < 1 {
             return Err("tick_delay is 1 or more".into());
@@ -863,6 +892,11 @@ impl WorldFluid {
         }
         if !(1..=4).contains(&self.slope_find_distance) {
             return Err("slope_find_distance is 1 to 4".into());
+        }
+        if let Some(flowing) = &self.flowing
+            && !namespaced_id(flowing)
+        {
+            return Err("flowing is a namespaced identifier (namespace:path)".into());
         }
         Ok(())
     }
@@ -880,26 +914,36 @@ pub struct FluidLook {
     pub sprite: Option<String>,
     /// `0xAARRGGBB`.
     pub tint: Option<u32>,
+    /// The filled bucket item's id (`Fluid.getBucket`), when declared explicitly.
+    pub bucket_item: Option<String>,
+    /// Emitted light level (`FluidType.getLightLevel`), 0 to 15.
+    pub light_level: u8,
     /// How it exists in the world; none for a fluid only a tank holds.
     pub world: Option<WorldFluid>,
 }
 impl FluidLook {
-    /// The registry name of its flowing form: `<namespace>:flowing_<path>`.
+    /// The registry name of its flowing form: `world.flowing` when declared, else
+    /// `<namespace>:flowing_<path>`.
     pub fn flowing_id(&self) -> String {
+        if let Some(flowing) = self.world.as_ref().and_then(|w| w.flowing.as_deref()) {
+            return flowing.to_owned();
+        }
         match self.id.split_once(':') {
             Some((namespace, path)) => format!("{namespace}:flowing_{path}"),
             None => format!("flowing_{}", self.id),
         }
     }
-    /// The filled bucket a world fluid has.
+    /// The generated filled bucket item a world fluid registers when `world.bucket` is true.
     pub fn bucket_id(&self) -> Option<String> {
-        self.world
-            .filter(|world| world.bucket)
-            .map(|_| format!("{}_bucket", self.id))
+        self.world.as_ref().filter(|world| world.bucket).map(|_| {
+            self.bucket_item
+                .clone()
+                .unwrap_or_else(|| format!("{}_bucket", self.id))
+        })
     }
     /// The block a world fluid is in the world: water's behaviour and states under its own id.
     pub fn world_block(&self) -> Option<Block> {
-        self.world.map(|_| Block {
+        self.world.as_ref().map(|_| Block {
             id: self.id.clone(),
             template: "minecraft:water".into(),
             ..Block::default()
@@ -939,7 +983,63 @@ pub struct CreativeTab {
     pub id: String,
     pub title: String,
     pub icon: String,
+    /// The icon stack's components compound, absent for an item-id-only icon.
+    pub icon_components: Option<horizon_core::nbt::Tag>,
     pub items: Vec<String>,
+    /// An optional custom tab this one precedes.
+    pub before: Option<String>,
+    /// An optional custom tab this one follows.
+    pub after: Option<String>,
+}
+
+/// Orders custom tabs by their declared constraints. Unavailable anchors in
+/// other packages add no edges. Prefer the original order whenever multiple
+/// tabs are ready to be placed; tab IDs and vanilla positions never change.
+pub fn sort_creative_tabs(tabs: &mut [&CreativeTab]) -> Result<(), String> {
+    if !tabs.iter().any(|t| t.before.is_some() || t.after.is_some()) {
+        return Ok(());
+    }
+    let indices: BTreeMap<_, _> = tabs
+        .iter()
+        .enumerate()
+        .map(|(i, tab)| (tab.id.as_str(), i))
+        .collect();
+    let mut successors = vec![Vec::new(); tabs.len()];
+    let mut incoming = vec![0; tabs.len()];
+    let mut edge = |before: usize, after: usize| {
+        successors[before].push(after);
+        incoming[after] += 1;
+    };
+    for (i, tab) in tabs.iter().enumerate() {
+        if let Some(&j) = tab.before.as_deref().and_then(|id| indices.get(id)) {
+            edge(i, j);
+        }
+        if let Some(&j) = tab.after.as_deref().and_then(|id| indices.get(id)) {
+            edge(j, i);
+        }
+    }
+    let mut ready: BTreeSet<_> = (0..tabs.len()).filter(|&i| incoming[i] == 0).collect();
+    let mut ordered = Vec::with_capacity(tabs.len());
+    while let Some(i) = ready.pop_first() {
+        ordered.push(tabs[i]);
+        for &j in &successors[i] {
+            incoming[j] -= 1;
+            if incoming[j] == 0 {
+                ready.insert(j);
+            }
+        }
+    }
+    if ordered.len() != tabs.len() {
+        let blocked = tabs
+            .iter()
+            .zip(incoming)
+            .filter_map(|(tab, n)| (n > 0).then_some(tab.id.as_str()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(format!("creative tab ordering cycle blocks: {blocked}"));
+    }
+    tabs.copy_from_slice(&ordered);
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -1755,6 +1855,7 @@ impl Content {
                 sign_text_glow: file.sign_text_glow,
                 base_block: file.base_block,
                 scaffolding_collision: file.scaffolding_collision,
+                shapes_from_block_entity: file.shapes_from_block_entity,
                 suspicious_stew_effects: file.suspicious_stew_effects,
             };
             check_block(&block).map_err(|e| format!("{name}: {e}"))?;
@@ -1847,21 +1948,88 @@ impl Content {
         for (tab, name) in tabs {
             let file: CreativeTabFile =
                 serde_json::from_slice(&reader.read(&name)?).map_err(|e| format!("{name}: {e}"))?;
+            if !namespaced_id(&tab) {
+                return Err(format!(
+                    "{name}: expected a valid creative tab id (namespace:path)"
+                ));
+            }
             let id_like = |s: &str| {
                 s.split_once(':')
                     .is_some_and(|(n, p)| !n.is_empty() && !p.is_empty())
             };
-            if !id_like(&file.icon) || !file.items.iter().all(|i| id_like(i)) {
-                return Err(format!(
-                    "{name}: icon and items are item ids (namespace:path)"
-                ));
+            let (icon, icon_components) = match file.icon {
+                CreativeTabIconFile::Item(id) if id_like(&id) => (id, None),
+                CreativeTabIconFile::Item(_) => {
+                    return Err(format!(
+                        "{name}: icon and items are item ids (namespace:path)"
+                    ));
+                }
+                CreativeTabIconFile::Stack(stack) => {
+                    if !namespaced_id(&stack.id) {
+                        return Err(format!(
+                            "{name}: icon.id must be a valid item id (namespace:path)"
+                        ));
+                    }
+                    check_components(&stack.components, &[])
+                        .map_err(|e| format!("{name}: icon: {e}"))?;
+                    let components = if stack.components.is_empty() {
+                        None
+                    } else {
+                        let fields = stack
+                            .components
+                            .iter()
+                            .map(|(key, value)| (key.as_str(), value));
+                        let map = horizon_core::json_nbt::json_fields_to_compound(fields, 1)
+                            .map_err(|e| format!("{name}: icon.components: {e}"))?;
+                        Some(horizon_core::nbt::Tag::Compound(map))
+                    };
+                    (stack.id, components)
+                }
+            };
+            if !file.items.iter().all(|i| id_like(i)) {
+                return Err(format!("{name}: items are item ids (namespace:path)"));
+            }
+            for (field, anchor) in [("before", &file.before), ("after", &file.after)] {
+                if let Some(anchor) = anchor
+                    && (!namespaced_id(anchor) || anchor.starts_with("minecraft:"))
+                {
+                    return Err(format!(
+                        "{name}: {field} must name a custom tab (namespace:path)"
+                    ));
+                }
             }
             self.creative_tabs.push(CreativeTab {
                 id: tab,
                 title: file.title,
-                icon: file.icon,
+                icon,
+                icon_components,
                 items: file.items,
+                before: file.before,
+                after: file.after,
             });
+        }
+        if self
+            .creative_tabs
+            .iter()
+            .any(|t| t.before.is_some() || t.after.is_some())
+        {
+            let mut tabs: Vec<_> = self.creative_tabs.iter().collect();
+            let ids: BTreeSet<_> = tabs.iter().map(|t| t.id.as_str()).collect();
+            for tab in &tabs {
+                for (field, anchor) in [("before", &tab.before), ("after", &tab.after)] {
+                    if let Some(anchor) = anchor
+                        && let Some((namespace, _)) = anchor.split_once(':')
+                        && manifest.owned_namespaces().any(|owned| owned == namespace)
+                        && !ids.contains(anchor.as_str())
+                    {
+                        return Err(format!(
+                            "{}: {field} names undeclared creative tab {anchor:?}",
+                            tab.id
+                        ));
+                    }
+                }
+            }
+            sort_creative_tabs(&mut tabs)?;
         }
         let mut fluid_names = BTreeSet::new();
         let mut block_ids: BTreeSet<String> = self.blocks.iter().map(|b| b.id.clone()).collect();
@@ -1874,13 +2042,46 @@ impl Content {
                     "{name}: sprite is an atlas sprite id (namespace:path)"
                 ));
             }
+            let light_level = file.light_level.unwrap_or(0);
+            if light_level > 15 {
+                return Err(format!("{name}: light_level is 0 to 15"));
+            }
+            let fluid_namespace = fluid.split_once(':').map(|(ns, _)| ns).unwrap_or("");
+            if let Some(bucket_item) = &file.bucket_item {
+                if !namespaced_id(bucket_item) {
+                    return Err(format!(
+                        "{name}: bucket_item is a namespaced identifier (namespace:path)"
+                    ));
+                }
+                if file.world.as_ref().is_some_and(|w| w.bucket)
+                    && bucket_item.split_once(':').map(|(ns, _)| ns) != Some(fluid_namespace)
+                {
+                    return Err(format!(
+                        "{name}: bucket_item {bucket_item:?} must be in namespace {fluid_namespace:?} when world.bucket is true"
+                    ));
+                }
+            }
             if let Some(world) = &file.world {
                 world.check().map_err(|e| format!("{name}: world: {e}"))?;
+                if let Some(flowing) = &world.flowing {
+                    if flowing.split_once(':').map(|(ns, _)| ns) != Some(fluid_namespace) {
+                        return Err(format!(
+                            "{name}: world.flowing {flowing:?} must be in namespace {fluid_namespace:?}"
+                        ));
+                    }
+                    if flowing == &fluid {
+                        return Err(format!(
+                            "{name}: world.flowing cannot be the fluid's own id {fluid:?}"
+                        ));
+                    }
+                }
             }
             let look = FluidLook {
                 id: fluid,
                 sprite: file.sprite,
                 tint: file.tint,
+                bucket_item: file.bucket_item,
+                light_level,
                 world: file.world,
             };
             // Every registry name a fluid takes: its id, and its flowing form if it flows.
@@ -3020,6 +3221,7 @@ capabilities = ["registries"]
                 sign_text_glow: None,
                 base_block: None,
                 scaffolding_collision: false,
+                shapes_from_block_entity: false,
                 suspicious_stew_effects: Vec::new(),
             }]
         );
@@ -4536,8 +4738,8 @@ capabilities = ["registries"]
         let content = hmod("world-fluid", MANIFEST_TEXT, files).unwrap();
         let oil = content.fluids.iter().find(|f| f.id == "ruby:oil").unwrap();
         assert_eq!(oil.flowing_id(), "ruby:flowing_oil");
-        assert_eq!(oil.world.unwrap().tick_delay, 20);
-        assert!(!oil.world.unwrap().source_conversion);
+        assert_eq!(oil.world.as_ref().unwrap().tick_delay, 20);
+        assert!(!oil.world.as_ref().unwrap().source_conversion);
         let block = content.blocks.iter().find(|b| b.id == "ruby:oil").unwrap();
         assert_eq!(block.template, "minecraft:water");
         assert!(!block.item, "the fluid's block has no block item");
@@ -4573,6 +4775,72 @@ capabilities = ["registries"]
                 .unwrap_err()
                 .contains("declared twice")
         );
+    }
+
+    #[test]
+    fn fluids_declare_custom_bucket_flowing_id_and_light_level() {
+        let files: &[(&str, &[u8])] = &[
+            (
+                "data/ruby/horizon/fluid/xp_still.json",
+                br#"{"bucket_item":"ruby:xp_bucket","light_level":12,"world":{"flowing":"ruby:xp_flowing"}}"#,
+            ),
+            (
+                "data/ruby/horizon/fluid/tank_xp.json",
+                br#"{"bucket_item":"other:tank_xp_bucket","light_level":10}"#,
+            ),
+            (
+                "data/ruby/horizon/fluid/custom_world.json",
+                br#"{"bucket_item":"other:custom_bucket","light_level":15,"world":{"bucket":false}}"#,
+            ),
+        ];
+        let content = hmod("custom-fluid", MANIFEST_TEXT, files).unwrap();
+        let xp = content
+            .fluids
+            .iter()
+            .find(|f| f.id == "ruby:xp_still")
+            .unwrap();
+        assert_eq!(xp.flowing_id(), "ruby:xp_flowing");
+        assert_eq!(xp.bucket_id().as_deref(), Some("ruby:xp_bucket"));
+        assert_eq!(xp.light_level, 12);
+        assert!(content.items.iter().any(|i| i.id == "ruby:xp_bucket"));
+        assert!(!content.items.iter().any(|i| i.id == "ruby:xp_still_bucket"));
+
+        let tank_xp = content
+            .fluids
+            .iter()
+            .find(|f| f.id == "ruby:tank_xp")
+            .unwrap();
+        assert_eq!(tank_xp.bucket_item.as_deref(), Some("other:tank_xp_bucket"));
+        assert_eq!(tank_xp.bucket_id(), None);
+        assert_eq!(tank_xp.light_level, 10);
+
+        let custom_world = content
+            .fluids
+            .iter()
+            .find(|f| f.id == "ruby:custom_world")
+            .unwrap();
+        assert_eq!(
+            custom_world.bucket_item.as_deref(),
+            Some("other:custom_bucket")
+        );
+        assert_eq!(custom_world.bucket_id(), None);
+        assert_eq!(custom_world.light_level, 15);
+
+        for (bad_json, expected) in [
+            (br#"{"light_level":16}"#.as_slice(), "light_level"),
+            (br#"{"bucket_item":"no_namespace"}"#, "bucket_item"),
+            (
+                br#"{"bucket_item":"other:xp_bucket","world":{"bucket":true}}"#,
+                "bucket_item",
+            ),
+            (br#"{"world":{"flowing":"no_namespace"}}"#, "flowing"),
+            (br#"{"world":{"flowing":"other:xp_flowing"}}"#, "flowing"),
+            (br#"{"world":{"flowing":"ruby:bad"}}"#, "flowing"),
+        ] {
+            let bad: &[(&str, &[u8])] = &[("data/ruby/horizon/fluid/bad.json", bad_json)];
+            let err = hmod("bad-custom-fluid", MANIFEST_TEXT, bad).unwrap_err();
+            assert!(err.contains(expected), "{err}");
+        }
     }
 
     #[test]
@@ -4626,12 +4894,16 @@ capabilities = ["registries"]
                     id: "ruby:bare".into(),
                     sprite: None,
                     tint: None,
+                    bucket_item: None,
+                    light_level: 0,
                     world: None,
                 },
                 FluidLook {
                     id: "ruby:steam".into(),
                     sprite: Some("ruby:gui/fluids/steam".into()),
                     tint: Some(4291343520),
+                    bucket_item: None,
+                    light_level: 0,
                     world: None,
                 },
             ]
@@ -4664,11 +4936,77 @@ capabilities = ["registries"]
                 id: "ruby:gems".into(),
                 title: "Ruby Gems".into(),
                 icon: "ruby:ruby".into(),
+                icon_components: None,
                 items: vec!["ruby:ruby".into(), "minecraft:diamond".into()],
+                before: None,
+                after: None,
             }]
         );
         let e = tab(r#"{"title": "Gems", "icon": "ruby", "items": []}"#).unwrap_err();
         assert!(e.contains("item ids"), "{e}");
+    }
+
+    #[test]
+    fn creative_tab_icon_stacks_and_ordering_use_namespaced_keys() {
+        let tab = |fields: &str| {
+            let json = format!(r#"{{"title":"Gems","items":[],{fields}}}"#);
+            hmod(
+                "tab-icon",
+                MANIFEST_TEXT,
+                &[("data/ruby/horizon/creative_tab/gems.json", json.as_bytes())],
+            )
+        };
+        let content = tab(
+            r#""icon":{"id":"ruby:ruby","components":{"minecraft:custom_name":{"text":"Gems"}}},"before":"other:first","after":"other:last""#,
+        )
+        .unwrap();
+        let tab_info = &content.creative_tabs[0];
+        assert_eq!(tab_info.icon, "ruby:ruby");
+        assert_eq!(
+            tab_info
+                .icon_components
+                .as_ref()
+                .and_then(|components| components.get("minecraft:custom_name")),
+            Some(&horizon_core::nbt::Tag::Compound(BTreeMap::from([(
+                "text".into(),
+                horizon_core::nbt::Tag::String("Gems".into()),
+            )])))
+        );
+        assert_eq!(tab_info.before.as_deref(), Some("other:first"));
+        assert_eq!(tab_info.after.as_deref(), Some("other:last"));
+
+        for (fields, error) in [
+            (r#""icon":{"id":"not namespaced"}"#, "icon.id"),
+            (
+                r#""icon":{"id":"ruby:ruby","components":{"custom_name":"Gems"}}"#,
+                "component \"custom_name\"",
+            ),
+            (r#""icon":"ruby:ruby","before":"Bad:tab""#, "before"),
+            (r#""icon":"ruby:ruby","after":"minecraft:search""#, "after"),
+            (r#""icon":"ruby:ruby","after":"ruby:missing""#, "undeclared"),
+        ] {
+            assert!(tab(fields).unwrap_err().contains(error), "{fields}");
+        }
+    }
+
+    #[test]
+    fn creative_tab_ordering_rejects_a_cycle_within_a_package() {
+        let files: &[(&str, &[u8])] = &[
+            (
+                "data/ruby/horizon/creative_tab/a.json",
+                br#"{"title":"A","icon":"ruby:ruby","items":[],"before":"ruby:b"}"#,
+            ),
+            (
+                "data/ruby/horizon/creative_tab/b.json",
+                br#"{"title":"B","icon":"ruby:ruby","items":[],"before":"ruby:a"}"#,
+            ),
+        ];
+        let error = hmod("tab-cycle", MANIFEST_TEXT, files).unwrap_err();
+        assert!(error.contains("ordering cycle"), "{error}");
+        assert!(
+            error.contains("ruby:a") && error.contains("ruby:b"),
+            "{error}"
+        );
     }
 
     /// An archive entry is checked under the name every reader sees: one with `\`, a leading

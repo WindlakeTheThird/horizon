@@ -104,7 +104,7 @@ horizon-client game::block_use_completion_tests::resource_gated_block_use_order_
 horizon-client game::block_use_completion_tests::resource_gated_map_on_banner_fires_once_and_toggles_the_real_marker lib daily resources
 horizon-client game::boarding::tests::retained_passengers_occupy_seats_in_boarding_order lib daily resources
 horizon-client game::boat_leads::tests::command_view_uses_live_and_pending_boat_leashes_not_raw_tags lib daily resources
-horizon-client game::boat_leads::tests::non_guest_holder_branches_keep_their_existing_velocity_sources lib daily resources
+horizon-client game::boat_leads::tests::non_guest_holder_branches_use_their_known_movement_sources lib daily resources
 horizon-client game::boat_passengers::boat_callback_review_tests::boat_ejection_does_not_snap_a_rider_discarded_by_its_callback lib daily resources
 horizon-client game::boat_passengers::boat_callback_review_tests::boat_ejection_preserves_a_later_passengers_callback_reparenting lib daily resources
 horizon-client game::boat_passengers::off_level_tests::retained_boat_passenger_occupies_a_seat_without_being_positioned lib daily resources
@@ -268,6 +268,7 @@ horizon-client game::commands::global_selector_order_tests::actual_registered_gl
 horizon-client game::commands::item_count_predicate_tests::command_and_entity_stacks_are_built_against_the_world_prototypes lib daily resources
 horizon-client game::commands::item_count_predicate_tests::component_equality_reads_the_effective_value lib daily resources
 horizon-client game::commands::item_count_predicate_tests::count_equality_uses_live_stack_bounds_and_command_flow lib daily resources
+horizon-client game::commands::item_count_predicate_tests::overstacked_contained_stacks_are_malformed_on_the_command_path lib daily resources
 horizon-client game::commands::item_count_predicate_tests::saved_player_stacks_load_against_the_world_prototypes lib daily resources
 horizon-client game::commands::item_damage_range_tests::actual_chest_damage_range_uses_live_damage_and_effective_presence lib daily resources
 horizon-client game::commands::items::builtin_component_delivery_tests::h283_actual_command_inventory_bridge_encodes_four_builtin_components lib daily resources
@@ -367,6 +368,7 @@ horizon-client game::core_tests::wind_charge_burst_tests::a_nether_charge_bursts
 horizon-client game::core_tests::wind_charge_burst_tests::a_wind_charge_kill_of_a_mob_deals_the_wind_charge_damage_type lib daily resources
 horizon-client game::creaking::nested_spawn_tests::lifted_heart_callback_keeps_nested_spawns_until_the_next_pass lib daily resources
 horizon-client game::create_fluid_source_tests::a_mod_keeps_one_source_from_counting lib daily resources
+horizon-client game::creative_catalog_tests::native_creative_catalog_game_dispatch lib daily resources
 horizon-client game::creative_hotbar::saved_row_tests::saving_a_toolbar_keeps_the_others_as_saved lib daily resources
 horizon-client game::creative_hotbar::saved_row_tests::saved_toolbar_stacks_are_the_worlds lib daily resources
 horizon-client game::creator_mod_id_tests::a_part_names_the_mod_that_made_the_stack lib daily resources
@@ -461,6 +463,7 @@ horizon-client game::creatures::mob_subscription_tests::empty_mod_never_defers_t
 horizon-client game::creatures::projectile_batch_tests::a_projectile_removed_in_its_impact_hook_stays_removed_after_replay lib daily resources
 horizon-client game::creatures::projectile_batch_tests::canceled_impacts_keep_projectile_batch_joins_and_survivor_order lib daily resources
 horizon-client game::creatures::projectile_batch_tests::no_impact_expiration_retires_only_the_expired_owner lib daily resources
+horizon-client game::creatures::pufferfish_player::pufferfish_sting_tests::a_fish_spawning_after_an_absent_touch_stings_on_the_next_touch lib daily resources
 horizon-client game::creatures::pufferfish_player::pufferfish_sting_tests::a_silent_fish_damages_and_poisons_without_the_sting lib daily resources
 horizon-client game::creatures::pufferfish_player::pufferfish_sting_tests::the_sting_event_goes_out_once_per_accepted_hit lib daily resources
 horizon-client game::creatures::retained_limits_tests::interrupted_refusal_stays_latched_until_empty lib daily resources
@@ -501,6 +504,7 @@ horizon-client game::debug_renderer_tests::debug_renderer_respawn_invalidates_un
 horizon-client game::debug_renderer_tests::debug_renderer_same_value_reduced_info_off_invalidates lib daily resources
 horizon-client game::debug_renderer_tests::debug_renderer_same_value_reduced_info_on_invalidates lib daily resources
 horizon-client game::debug_renderer_tests::debug_renderer_second_login_invalidates_first_world_view lib daily resources
+horizon-client game::debug_renderer_tests::hitbox_replacement_keeps_other_gizmos_and_reads_the_client_view lib daily resources
 horizon-client game::debug_renderer_tests::the_renderer_list_refreshes_with_the_selection_and_leaves_nothing_behind lib daily resources
 horizon-client game::dedicated::console_command_hook_tests::a_mod_hears_and_cancels_a_console_line lib daily resources
 horizon-client game::dedicated::console_source_tests::the_console_runs_as_the_server_not_the_player_in_place lib daily resources
@@ -2502,6 +2506,8 @@ horizon-client game::shield::durability_tests::a_damage_item_part_changes_the_we
 horizon-client game::shield::durability_tests::shield_break_clears_the_active_use lib daily resources
 horizon-client game::shield::ram_tests::a_shield_halves_the_push_of_a_ram lib daily resources
 horizon-client game::shoulders::mod_parrot_tests::a_mod_parrot_type_rides_a_shoulder_as_itself lib daily resources
+horizon-client game::shoulders::mod_parrot_tests::switching_to_spectator_puts_the_shoulder_parrot_back_in_the_world lib daily resources
+horizon-client game::shoulders::mod_parrot_tests::switching_to_spectator_within_twenty_ticks_keeps_the_shoulder_parrot lib daily resources
 horizon-client game::sign_edit::sign_edit_tests::a_dye_is_refused_while_another_player_edits_the_sign lib daily resources
 horizon-client game::sign_edit::sign_edit_tests::a_placed_sign_with_a_translated_line_opens_no_editor lib daily resources
 horizon-client game::sign_edit::sign_edit_tests::a_sign_lets_its_editor_go_when_they_walk_away_or_leave lib daily resources
@@ -2598,6 +2604,7 @@ horizon-client game::sulfur_bucket_tests::no_pickup_without_an_empty_bucket_or_o
 horizon-client game::sulfur_bucket_tests::the_sulfur_bucket_carries_the_live_cube_s_age_lock_and_body lib daily resources
 horizon-client game::sulfur_cubes::off_level_tests::power_does_not_prime_a_frozen_sulfur_cube lib daily resources
 horizon-client game::sulfur_prime_phase_tests::a_cube_loaded_with_a_tnt_body_on_power_primes_on_its_second_tick lib daily resources
+horizon-client game::sulfur_prime_phase_tests::a_fuse_discarded_cube_drops_its_lead_and_spawns_its_oozing_slimes lib daily resources
 horizon-client game::sulfur_prime_phase_tests::a_tnt_body_taken_off_this_tick_still_primes_with_its_cached_fuse lib daily resources
 horizon-client game::sulfur_prime_phase_tests::a_warmed_cube_primes_on_the_first_powered_tick lib daily resources
 horizon-client game::sulfur_prime_phase_tests::control_a_primed_cube_on_power_is_not_primed_again lib daily resources

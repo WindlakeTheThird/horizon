@@ -967,7 +967,7 @@ fn parse_exploits(
     }
 }
 
-/// `server.toml`'s `[exploits]` (docs/server.md): opt-in toggles to patch vanilla item-duplication
+/// `server.toml`'s `[exploits]` (docs/server.md): opt-in toggles to patch vanilla duplication
 /// exploits. All default to `false` (1:1 vanilla 26.3 parity) without the file or section, and
 /// (with an error logged) when the section is invalid.
 fn load_exploits() -> horizon_server_files::exploits::Exploits {
@@ -981,10 +981,11 @@ fn load_exploits() -> horizon_server_files::exploits::Exploits {
                 log(
                     "INFO",
                     &format!(
-                        "Exploit toggles active (server.toml [exploits]): disable_rail_duplication={}, disable_carpet_duplication={}, disable_gravity_block_duplication={}",
+                        "Exploit toggles active (server.toml [exploits]): disable_rail_duplication={}, disable_carpet_duplication={}, disable_gravity_block_duplication={}, disable_tnt_duplication={}",
                         exploits.disable_rail_duplication,
                         exploits.disable_carpet_duplication,
                         exploits.disable_gravity_block_duplication,
+                        exploits.disable_tnt_duplication,
                     ),
                 );
             }
@@ -1666,6 +1667,22 @@ pub(super) const SLOW_TICK_MS: f32 = 250.0;
 const OVERLOAD_WARNING_INTERVAL: Duration = Duration::from_secs(15);
 /// server.properties' line for `server.toml`'s `admin_feedback_to_ops` (horizon-server writes it).
 const ADMIN_FEEDBACK_PROPERTY: &str = "horizon-admin-feedback-to-ops";
+/// Optional 64-bit salt mixed into placed-feature decoration seeding (`0` / unset = vanilla).
+const FEATURE_SEED_SALT_PROPERTY: &str = "horizon-feature-seed-salt";
+
+fn parse_feature_seed_salt(raw: Option<&str>) -> std::result::Result<i64, &'static str> {
+    let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(0);
+    };
+    if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        return u64::from_str_radix(hex, 16)
+            .map(|v| v as i64)
+            .map_err(|_| "invalid hex 64-bit integer");
+    }
+    text.parse::<i64>()
+        .or_else(|_| text.parse::<u64>().map(|v| v as i64))
+        .map_err(|_| "invalid 64-bit integer")
+}
 
 /// The saved stems use qualified registry ids, like `LevelStem.CODEC`'s output.
 fn preset_dimensions(json: &str) -> Result<Tag> {
@@ -2327,6 +2344,16 @@ impl Game<'_> {
         drop(finished);
         self.emergency_save = None;
         drop(registered);
+        // `Main.main` returns normally on a refused data load. Preserve the
+        // failure through lifecycle teardown, but don't report a game crash.
+        if let Err(error) = &result
+            && matches!(
+                error.downcast_ref::<mod_api::__private::reload::ReloadStageError>(),
+                Some(mod_api::__private::reload::ReloadStageError::DataSource(_))
+            )
+        {
+            return Ok(());
+        }
         result
     }
 
@@ -2346,6 +2373,53 @@ impl Game<'_> {
     pub(super) fn share_emergency(&self, streaming: &horizon_client::streaming::Streaming) {
         if let Some(emergency) = &self.emergency_save {
             streaming.register_emergency(emergency.stop.clone());
+        }
+    }
+
+    /// `MinecraftServer.logFullTickTime` into `DedicatedServer`'s
+    /// `tickTimeLogger`, a `RemoteSampleLogger`: `useSample` broadcasts the
+    /// tick-time sample (`ClientboundDebugSamplePacket`) to the connections
+    /// subscribed to `dedicated_server_tick_time`, permission gate included,
+    /// and only while someone is subscribed (`isTickTimeLoggingEnabled`).
+    /// The integrated server's logger is the local one, so this never runs
+    /// there. `started`/`method` are the tick's start and its measured
+    /// duration, logged exactly as the integrated loop logs into the same
+    /// chart logger.
+    pub(in crate::game) fn emit_dedicated_tick_sample(
+        &mut self,
+        started: Instant,
+        method: Duration,
+    ) {
+        if !self.is_dedicated_server() {
+            return;
+        }
+        let conns = match self.lan.as_ref() {
+            Some(host) => host.hub.debug_subscriber_conns(
+                horizon_protocol::packets::play::debug_subscription::DEDICATED_SERVER_TICK_TIME,
+            ),
+            None => Vec::new(),
+        };
+        if conns.is_empty() {
+            // Logging is disabled, but vanilla still advances the full-tick
+            // clock (`logFullTickTime`'s `lastTickNanos`), so the next
+            // subscribed sample does not span the whole unsubscribed gap.
+            self.debug_charts.note_tick(started);
+            return;
+        }
+        self.debug_charts.log_tick(started, method);
+        let Some(sample) = self.debug_charts.tick_times.latest_sample() else {
+            return;
+        };
+        let packet = horizon_protocol::packets::play::Clientbound::DebugSample(
+            horizon_protocol::packets::play::DebugSample {
+                sample: sample.to_vec(),
+                kind: horizon_protocol::packets::play::remote_debug_sample_type::TICK_TIME,
+            },
+        );
+        if let Some(host) = self.lan.as_ref() {
+            for conn in conns {
+                host.hub.send_to(conn, &packet);
+            }
         }
     }
 
@@ -2562,6 +2636,19 @@ impl Game<'_> {
         // `max-world-size` limits every level's border (`MinecraftServer.createLevels`): set before
         // the world's levels read their borders.
         self.levels.set_absolute_max_size(props.max_world_size);
+        let feature_seed_salt = parse_feature_seed_salt(props.raw.get(FEATURE_SEED_SALT_PROPERTY))
+            .map_err(|why| {
+                format!(
+                    "{FEATURE_SEED_SALT_PROPERTY}: {why}; use a decimal or 0x-prefixed hexadecimal 64-bit integer, or remove the line"
+                )
+            })?;
+        self.levels.set_feature_seed_salt(feature_seed_salt);
+        if feature_seed_salt != 0 {
+            log(
+                "INFO",
+                "Feature decoration seed salting enabled (horizon-feature-seed-salt)",
+            );
+        }
         // The registries the server sends are read on a helper thread while the world prepares, as
         // single player's server thread does (`integrated::serve`): they need only the item data.
         // `adopt` keeps them only for a world without data packs of its own.
@@ -2574,7 +2661,8 @@ impl Game<'_> {
             game_mode == 1,
             None,
             Arc::new(crate::game::api_values::game_rule_registry()),
-        )?;
+        )?
+        .with_feature_seed_salt(feature_seed_salt);
         request.initial_packs = initial_packs;
         let prepared = self.prepare_world_and_rules(request)?;
         *startup_began = true;
@@ -3013,7 +3101,10 @@ impl Game<'_> {
                         state.pause_when_empty_seconds
                     ),
                 );
-                self.save_game_if_storage_healthy(true)?;
+                // The pause transition is an autosave, not a forced /save-all.
+                if auto_save(&state) {
+                    self.save_game_if_storage_healthy(true)?;
+                }
             }
             if !paused && !auto_save(&state) {
                 // `MinecraftServer.autoSave` keeps its schedule while every level's
@@ -3023,7 +3114,8 @@ impl Game<'_> {
                     self.ticks_until_autosave = self.next_autosave_interval() + 1;
                 }
             }
-            // MinecraftServer.tickServer: while paused only the connections run.
+            // `MinecraftServer.tickServer`: a pause keeps connections running.
+            // Horizon also collects outstanding chunk work without simulation.
             // `MinecraftServer.runServer` catches what the tick throws, writes the crash
             // report and still stops the server (saves). A panic here does the same.
             let prelude_span = stretch.span("server_prelude");
@@ -3065,6 +3157,10 @@ impl Game<'_> {
                     break;
                 }
             }
+            // The tick method's measured span, for the tick-time sample
+            // logged at the end of the turn below (logFullTickTime's
+            // partials are read off the same span in vanilla).
+            let tick_method = began.elapsed();
             if !paused {
                 // Parallel Tick's Auto decides here, between ticks, how the next one runs, as it
                 // does on the integrated server. A paused tick does no work to measure, so it feeds
@@ -3103,6 +3199,9 @@ impl Game<'_> {
             // MinecraftServer.tickServer records each tick's time, for /tick query (and the status).
             let took = tick_start.elapsed();
             self.clock.record(took);
+            // logFullTickTime: the tick-time sample goes to the connections
+            // subscribed to it, as RemoteSampleLogger.useSample sends it.
+            self.emit_dedicated_tick_sample(began, tick_method);
             super::health::record_tick(took);
             if let Some(host) = self.lan.as_mut() {
                 host.hub.anticheat_record_tick_duration(took);
@@ -3156,6 +3255,10 @@ impl Game<'_> {
         let deadline = Instant::now() + Duration::from_secs(600);
         if self.is_dedicated_server() {
             if self.level.spawn.is_none() {
+                // `setInitialSpawn`'s `PREPARE_GLOBAL_SPAWN` start, as
+                // `LoggingLevelLoadListener` logs it (a dedicated server has
+                // no load view to hear the stage).
+                log("INFO", "Selecting global world spawn...");
                 let [x, y, z] = loop {
                     if self.stopped_by_a_crash() {
                         return Err("a worker panicked while the world was loading".into());
@@ -3174,16 +3277,21 @@ impl Game<'_> {
                 self.level.world_spawn.get_or_insert([x, y, z]);
                 // setInitialSpawn's bonus chest, by the spawn just found, from the
                 // world's saved `bonus_chest`. Its chunk loads first (getChunk(FULL)),
-                // and so do the four beside it: a side torch's support can lie there,
-                // and vanilla's level loads that chunk when the torch reads it.
+                // and so does the 3x3 around it: a side torch's support can lie in a
+                // neighbouring chunk, and a data-pack replacement for the
+                // `bonus_chest` feature — placed through the live sim, which drops
+                // writes to unloaded chunks — can reach a diagonal one, where
+                // vanilla's level loads the chunk on read/write.
                 let bonus_chest = self
                     .level
                     .world_gen(&self.world_root)
                     .is_some_and(|g| g.bonus_chest);
                 if !self.spawn_hook_cancelled && bonus_chest {
-                    for [dx, dz] in [[0, 0], [-1, 0], [1, 0], [0, -1], [0, 1]] {
-                        let key = ((x >> 4) + dx, (z >> 4) + dz);
-                        self.streaming.load_full_chunk(&mut self.world, key);
+                    for dx in -1..=1 {
+                        for dz in -1..=1 {
+                            let key = ((x >> 4) + dx, (z >> 4) + dz);
+                            self.streaming.load_full_chunk(&mut self.world, key);
+                        }
                     }
                     self.place_bonus_chest([x, y, z])?;
                 }
@@ -4994,16 +5102,18 @@ mod tests {
                 disable_rail_duplication: true,
                 disable_carpet_duplication: false,
                 disable_gravity_block_duplication: false,
+                disable_tnt_duplication: false,
             })
         );
         assert_eq!(
             parse_exploits(
-                "[exploits]\ndisable_rail_duplication = true\ndisable_carpet_duplication = true\ndisable_gravity_block_duplication = true\n"
+                "[exploits]\ndisable_rail_duplication = true\ndisable_carpet_duplication = true\ndisable_gravity_block_duplication = true\ndisable_tnt_duplication = true\n"
             ),
             Ok(Exploits {
                 disable_rail_duplication: true,
                 disable_carpet_duplication: true,
                 disable_gravity_block_duplication: true,
+                disable_tnt_duplication: true,
             })
         );
         for bad in [
@@ -5977,5 +6087,22 @@ mod force_upgrade_tests {
             error.to_string().contains("native Horizon chunk storage"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn feature_seed_salt_property_parses_decimal_hex_and_rejects_garbage() {
+        use super::parse_feature_seed_salt;
+        assert_eq!(parse_feature_seed_salt(None), Ok(0));
+        assert_eq!(parse_feature_seed_salt(Some("   ")), Ok(0));
+        assert_eq!(parse_feature_seed_salt(Some("-42")), Ok(-42));
+        assert_eq!(
+            parse_feature_seed_salt(Some("0x5A17BEEF12345678")),
+            Ok(0x5A17_BEEF_1234_5678_u64 as i64)
+        );
+        assert_eq!(
+            parse_feature_seed_salt(Some("18446744073709551615")),
+            Ok(-1)
+        );
+        assert!(parse_feature_seed_salt(Some("not-a-salt")).is_err());
     }
 }

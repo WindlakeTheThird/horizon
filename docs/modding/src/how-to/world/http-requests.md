@@ -7,7 +7,7 @@ that checks a ban list, posts a status or reads a web API uses it. Nothing is al
 
 ## Allowing it
 
-The mod asks in its own manifest. This is the same kind of flag as `world_control` and `level_reset`: the
+The mod asks in its own manifest. This is the same kind of flag as `world_control`, `level_reset` and `level_unload`: the
 `capabilities` list is what a content mod adds to the world and stays `["registries"]`. The game reads the flag from
 the native package it loaded for the mod, so it is native-only: a wasm mod that implements `http_response` is refused
 at load.

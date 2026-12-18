@@ -112,6 +112,27 @@ impl horizon_world::level::LevelAccess for FireOddsView<'_, '_> {
 }
 
 impl mod_api::LevelHost for FireOddsView<'_, '_> {
+    fn block_entity_data(&self, entity: mod_api::BlockEntityRef) -> Option<mod_api::Compound> {
+        use mod_api::__private::game::Fields;
+        let fields = entity.fields();
+        if fields.level != self.level {
+            return None;
+        }
+        let [x, y, z] = fields.position;
+        let key = (x, y, z);
+        if self.world.block_entities.generation(&key) != Some(fields.generation) {
+            return None;
+        }
+        let block_entity = self.world.block_entities.get(&key)?;
+        let block = &self
+            .game
+            .pack
+            .assets
+            .registry
+            .state(self.world.block(x, y, z))?
+            .name;
+        super::native_block_entity_refs::save_without_metadata(self.world, key, block_entity, block)
+    }
     fn block_state(&self, [x, y, z]: [i32; 3]) -> Option<mod_api::BlockState> {
         use super::api_values::TryIntoApi;
         self.world.block(x, y, z).try_into_api().ok()
@@ -157,6 +178,9 @@ impl mod_api::LevelHost for FireOddsView<'_, '_> {
     }
     fn tags(&self) -> &dyn mod_api::Tags {
         self
+    }
+    fn block_states(&self) -> mod_api::BlockStates<'_> {
+        mod_api::BlockStates::of(self.game)
     }
     fn fluid_state(&self, [x, y, z]: [i32; 3]) -> Option<mod_api::FluidState> {
         self.world
@@ -209,6 +233,16 @@ impl mod_api::LevelHost for FireOddsView<'_, '_> {
     }
     fn enabled_features(&self) -> mod_api::FeatureFlags {
         mod_api::FeatureFlags::new(self.game.enabled_feature_ids().clone())
+    }
+    fn has_item_capability(&self, pos: [i32; 3], side: Option<mod_api::Direction>) -> Option<bool> {
+        crate::game::machines::native_items::world_has_item_capability(
+            self.world,
+            self.game.pack.assets.registry,
+            Some(self.level),
+            self,
+            pos,
+            side,
+        )
     }
 }
 
@@ -971,17 +1005,40 @@ impl Game<'_> {
             point: hit.point,
             inside: hit.inside,
         };
-        let (state, sound, loot, durability, particle, _) = self.block_transform_in(
-            stack,
-            &hit,
-            super::TransformContext {
+        let (state, sound, loot, durability, particle, .., update_from_neighbors) =
+            self.block_transform_in(
+                stack,
+                &hit,
+                super::TransformContext {
+                    world,
+                    player: Some(player.entity().id()),
+                    hand,
+                    blocking,
+                    simulated: true,
+                },
+            )?;
+        // Execution adjusts the new state to its neighbours when the
+        // transform asks (`Block.updateFromNeighbourShapes` in
+        // `use_block_transformer`), so the preview must report that adjusted
+        // state. The adjustment runs on a read-only view of the level's
+        // world with throwaway ticks: scheduled ticks and random draws stay
+        // in the preview, as `DryLevel` keeps them for a client's guess.
+        let state = if update_from_neighbors {
+            let mut view = super::native_level_world::RainView {
                 world,
-                player: Some(player.entity().id()),
-                hand,
-                blocking,
-                simulated: true,
-            },
-        )?;
+                facts: self.res.facts(),
+                biomes: world_biomes!(self),
+                dimension: super::Dim::from_id(level.dimension_id()).level(),
+                raining: self.level_is_raining(level).unwrap_or(false),
+                random: horizon_core::random::LegacyRandom::new(0),
+            };
+            let mut ticks = horizon_world::level::Ticks::default();
+            self.res
+                .behaviours()
+                .update_from_neighbour_shapes(&mut view, &mut ticks, block_pos(pos), state)
+        } else {
+            state
+        };
         use crate::game::api_values::TryIntoApi;
         Some(BlockTransformPreview::new(
             state.try_into_api().ok()?,
@@ -1129,6 +1186,21 @@ impl Game<'_> {
         let state = self.level_block_state(level, pos)?;
         self.native_level_signals(level, |s| s.is_redstone_conductor(state, block_pos(pos)))
     }
+    /// `BlockState.isRedstoneConductor(level, pos)` for the block at `pos` in
+    /// this game's own level, through the redstone engine's query
+    /// ([`Self::level_is_redstone_conductor`]): an opening shulker box does
+    /// not conduct, which the state's static flag alone cannot say. The flag
+    /// answers where the level has no handle or the chunk is not held.
+    pub(in crate::game) fn own_block_conducts_redstone(&self, pos: [i32; 3]) -> bool {
+        let flag = self.res.behaviours().facts(self.world.block(pos[0], pos[1], pos[2])).flags
+            & horizon_world::level::data::state_flags::CONDUCTOR
+            != 0;
+        let Some(level) = self.level(self.dim.id()) else {
+            return flag;
+        };
+        self.level_is_redstone_conductor(level, pos)
+            .unwrap_or(flag)
+    }
     /// Validate `level`, `pos` and `state` for a read-only block query on either side,
     /// guarding against nested queries.
     fn native_level_block_query<R>(
@@ -1215,6 +1287,18 @@ impl Game<'_> {
         self.native_level_read_world(level)
             .is_some_and(|w| w.is_loaded_at(pos[0], pos[1], pos[2]))
     }
+    pub(super) fn level_has_item_capability(
+        &self,
+        level: LevelRef,
+        pos: [i32; 3],
+        side: Option<mod_api::Direction>,
+    ) -> Option<bool> {
+        use mod_api::LevelHost;
+        if !self.level_in_place(level) {
+            return None;
+        }
+        super::native_level_signals::ReadLevel { game: self, level }.has_item_capability(pos, side)
+    }
     /// Whether `pos` is inside a village (`ServerLevel.isVillage`: within one section of an
     /// occupied village POI section, using the same occupied POI sections as raid logic).
     /// Reads already-loaded chunks only, without loading chunks or adding tickets.
@@ -1252,10 +1336,10 @@ impl Game<'_> {
             .is_loaded_at(pos[0], pos[1], pos[2])
             .then(|| world_brightness(world, layer, pos))
     }
-    /// `BlockAndTintGetter.canSeeSky`: the sky light at `pos` is full. None as for
-    /// `level_brightness`.
+    /// `BlockAndLightGetter.canSeeSky`: sky light is 15 (false without a sky layer).
     pub(super) fn level_can_see_sky(&self, level: LevelRef, pos: [i32; 3]) -> Option<bool> {
-        Some(self.level_brightness(level, LightLayer::Sky, pos)? >= 15)
+        let world = self.native_level_view_world(level)?;
+        Some(super::native_viewed_levels::world_can_see_sky(world, pos))
     }
     /// `LevelReader.canSeeSkyFromBelowWater`: at and above the level's sea level `canSeeSky`;
     /// below it, the sky seen at sea level and nothing on the way down that dampens light but
@@ -1327,7 +1411,7 @@ impl Game<'_> {
         {
             return false;
         }
-        self.after_commit(super::transactions::After::Capabilities((x, y, z)));
+        self.after_commit_here(super::transactions::After::Capabilities((x, y, z)));
         true
     }
     /// Apply one brush stroke to the brushable block entity at `pos` on `face`
@@ -1628,6 +1712,17 @@ impl Game<'_> {
         let dim = super::Dim::from_id(level.dimension_id());
         self.dimension_type_of(dim).default_clock.as_ref()?;
         Some(self.command_clock_time(&self.level_clock_name(dim)))
+    }
+    /// The displayed client level's configured tick rate
+    /// (`ClientLevel.tickRateManager().tickrate()`), including while frozen.
+    pub(super) fn level_tick_rate(
+        &self,
+        level: LevelRef,
+    ) -> Result<Option<f32>, mod_api::LevelReadError> {
+        if self.native_client_level() != Some(level) {
+            return Ok(None);
+        }
+        Ok(Some(self.clock.rate()))
     }
 }
 
@@ -4305,10 +4400,116 @@ mod environment_read_tests {
             game.connect_local(client, "EnvironmentReadTest").unwrap();
             game.remote.as_mut().unwrap().logged_in = true;
             let level = game.level("minecraft:overworld").unwrap();
+            paint_biome(game, "minecraft:pale_garden");
+            let pos = [8.5, 64.0, 8.5];
             assert_eq!(
-                level.environment_float(game, "visual/sky_light_factor", [8.5, 64.0, 8.5]),
+                level.environment_float(game, "audio/music_volume", pos),
+                Some(0.0),
+                "the client's copy of the biome"
+            );
+            paint_biome(game, "minecraft:plains");
+            assert_eq!(
+                level.environment_float(game, "audio/music_volume", pos),
+                Some(1.0)
+            );
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn environment_values_are_typed_and_answer_for_a_clients_level() {
+        use crate::game::execution_role::ExecutionRole;
+        use horizon_protocol::connection::Pipe;
+        use mod_api::{EnvironmentValue as V, MoonPhase};
+
+        with_game(|game| {
+            let pos = [8.5, 64.0, 8.5];
+            let overworld = game.level("minecraft:overworld").unwrap();
+            paint_biome(game, "minecraft:plains");
+            game.world.weather.rain_level = (0.0, 0.0);
+            game.world.weather.thunder_level = (0.0, 0.0);
+            let read =
+                |game: &crate::game::Game<'_>, id: &str| overworld.environment_value(game, id, pos);
+            // Noon of the first day, then a day later: data/minecraft/timeline/moon.json.
+            game.world.day_time = 6000;
+            assert_eq!(
+                read(game, "visual/moon_phase"),
+                Some(V::MoonPhase(MoonPhase::FullMoon))
+            );
+            game.world.day_time = 4 * 24000 + 6000;
+            assert_eq!(
+                read(game, "minecraft:visual/moon_phase"),
+                Some(V::MoonPhase(MoonPhase::NewMoon))
+            );
+            game.world.day_time = 6000;
+            assert_eq!(
+                read(game, "visual/sky_light_factor"),
+                Some(V::Float(1.0)),
+                "a float as environment_float reads it"
+            );
+            // plains.json: #78a7ff, untouched at noon.
+            let plains = [0x78, 0xa7, 0xff].map(|c: u8| f32::from(c) / 255.0);
+            assert_eq!(read(game, "visual/sky_color"), Some(V::Rgb(plains)));
+            assert!(matches!(read(game, "visual/cloud_color"), Some(V::Rgba(_))));
+            assert_eq!(
+                read(game, "gameplay/water_evaporates"),
+                Some(V::Bool(false))
+            );
+            assert!(matches!(
+                read(game, "gameplay/eyeblossom_open"),
+                Some(V::TriState(_))
+            ));
+            assert_eq!(read(game, "gameplay/monsters_burn"), Some(V::Bool(true)));
+            for id in [
+                "audio/ambient_sounds",
+                "audio/background_music",
+                "gameplay/villager_activity",
+                "visual/nothing",
+                "other:visual/sky_color",
+            ] {
+                assert_eq!(read(game, id), None, "{id}");
+            }
+            game.enter_level(Dim::Nether).unwrap();
+            let nether = game.level("minecraft:the_nether").unwrap();
+            assert_eq!(
+                nether.environment_value(game, "gameplay/water_evaporates", pos),
+                Some(V::Bool(true))
+            );
+            assert_eq!(
+                read(game, "visual/sky_color"),
+                Some(V::Rgb(plains)),
+                "a parked level"
+            );
+            game.enter_level(Dim::Overworld).unwrap();
+
+            game.options.execution_role = ExecutionRole::Client;
+            game.options.dedicated = None;
+            let (client, _server) = Pipe::pair();
+            game.connect_local(client, "EnvironmentValueTest").unwrap();
+            assert_eq!(read(game, "visual/sky_color"), None, "not logged in yet");
+            game.remote.as_mut().unwrap().logged_in = true;
+            paint_biome(game, "minecraft:desert");
+            let level = game.level("minecraft:overworld").unwrap();
+            let read =
+                |game: &crate::game::Game<'_>, id: &str| level.environment_value(game, id, pos);
+            assert!(
+                matches!(read(game, "visual/fog_color"), Some(V::Rgb(_))),
+                "the client's own level"
+            );
+            assert_eq!(
+                read(game, "gameplay/water_evaporates"),
+                Some(V::Bool(false))
+            );
+            assert_eq!(
+                read(game, "gameplay/monsters_burn"),
                 None,
-                "server only"
+                "an attribute a server does not send"
+            );
+            assert!(
+                nether
+                    .environment_value(game, "visual/fog_color", pos)
+                    .is_none(),
+                "only the level the client is in"
             );
         });
     }

@@ -298,67 +298,115 @@ pub fn owned_by(owner: Option<[i32; 4]>, uuid: [i32; 4]) -> bool {
 /// (`isPassenger`), on a lead or holding one's data until it is found after
 /// loading (`mayBeLeashed`), or an owner who is a spectator.
 fn unable_to_move_to_owner(m: &Mob, w: &MobWorld) -> bool {
+    movement_blocked(m) || owner_view(m, w).is_some_and(|p| p.spectator)
+}
+fn movement_blocked(m: &Mob) -> bool {
     m.extra.sitting
         || m.extra.passenger
         || m.extra.leash.is_some()
         || m.extra.leash_pending.is_some()
-        || owner_view(m, w).is_some_and(|p| p.spectator)
 }
 /// `TamableAnimal.tryToTeleportToOwner`: ten tries around the owner.
 fn teleport_to_owner(m: &mut Mob, w: &MobWorld) {
     let Some((at, _, _)) = owner(m, w) else {
         return;
     };
-    let base = [
-        at.x.floor() as i32,
-        at.y.floor() as i32,
-        at.z.floor() as i32,
-    ];
-    for _ in 0..10 {
+    let pet = PetTeleport::new(m);
+    if let Some(to) = pet.landing(w, at, teleport_offsets(m)) {
+        super::living::teleports::snap_to_with(m, to, w.section_writer.clone());
+        m.nav_stop();
+    }
+}
+
+/// Pets with a FollowOwnerGoal that can follow a player outside their local view.
+pub fn mobile_pet_owner(m: &Mob) -> Option<[i32; 4]> {
+    if !m.extra.tame
+        || m.removed
+        || !m.alive()
+        || m.no_ai
+        || movement_blocked(m)
+        || m.extra.mount.is_some()
+        || !matches!(m.species(), Species::Wolf | Species::Cat | Species::Parrot)
+    {
+        return None;
+    }
+    m.extra.owner
+}
+
+/// Draw lazily for a local owner. Across regions the pet sends the ten attempts
+/// together so only the owner's thread needs to read the destination blocks.
+pub fn teleport_offsets(m: &mut Mob) -> impl Iterator<Item = [i32; 3]> + '_ {
+    (0..10).filter_map(move |_| {
         let xd = m.random.next_int_bound(7).unwrap_or(0) - 3;
         let zd = m.random.next_int_bound(7).unwrap_or(0) - 3;
         if xd.abs() < 2 && zd.abs() < 2 {
-            continue;
+            return None;
         }
         let yd = m.random.next_int_bound(3).unwrap_or(0) - 1;
-        let p = [base[0] + xd, base[1] + yd, base[2] + zd];
-        if can_teleport_to(m, w, p) {
-            super::living::teleports::snap_to_with(
-                m,
+        Some([xd, yd, zd])
+    })
+}
+
+/// The part of a pet needed to check a landing in the owner's world.
+pub struct PetTeleport {
+    half: f64,
+    height: f64,
+    flies: bool,
+}
+
+impl PetTeleport {
+    pub fn new(m: &Mob) -> Self {
+        Self {
+            half: f64::from(m.width()) / 2.0,
+            height: f64::from(m.height()),
+            flies: m.species() == Species::Parrot,
+        }
+    }
+
+    pub fn landing(
+        &self,
+        w: &MobWorld,
+        at: Vec3,
+        offsets: impl IntoIterator<Item = [i32; 3]>,
+    ) -> Option<Vec3> {
+        let base = [
+            at.x.floor() as i32,
+            at.y.floor() as i32,
+            at.z.floor() as i32,
+        ];
+        offsets.into_iter().find_map(|[xd, yd, zd]| {
+            let p = [base[0] + xd, base[1] + yd, base[2] + zd];
+            self.can_teleport_to(w, p).then(|| {
                 Vec3::new(
                     f64::from(p[0]) + 0.5,
                     f64::from(p[1]),
                     f64::from(p[2]) + 0.5,
-                ),
-                w.section_writer.clone(),
-            );
-            m.nav_stop();
-            return;
+                )
+            })
+        })
+    }
+
+    /// `TamableAnimal.canTeleportTo`: walkable, not on leaves unless flying, no collision.
+    fn can_teleport_to(&self, w: &MobWorld, p: [i32; 3]) -> bool {
+        let below = w.facts.get(w.world.block(p[0], p[1] - 1, p[2]));
+        if !below.full_collision || (!self.flies && below.name.ends_with("_leaves")) {
+            return false;
         }
+        let here = w.facts.get(w.world.block(p[0], p[1], p[2]));
+        if here.fluid != crate::blocks::Fluid::None {
+            return false;
+        }
+        let half = self.half;
+        let (x, y, z) = (
+            f64::from(p[0]) + 0.5,
+            f64::from(p[1]),
+            f64::from(p[2]) + 0.5,
+        );
+        w.no_collision(Aabb::new(
+            Vec3::new(x - half, y, z - half),
+            Vec3::new(x + half, y + self.height, z + half),
+        ))
     }
-}
-/// `TamableAnimal.canTeleportTo`: walkable, not on leaves (unless it can
-/// fly, `Parrot.canFlyToOwner`), no collision.
-fn can_teleport_to(m: &Mob, w: &MobWorld, p: [i32; 3]) -> bool {
-    let below = w.facts.get(w.world.block(p[0], p[1] - 1, p[2]));
-    let flies = m.species() == Species::Parrot;
-    if !below.full_collision || (!flies && below.name.ends_with("_leaves")) {
-        return false;
-    }
-    let here = w.facts.get(w.world.block(p[0], p[1], p[2]));
-    if here.fluid != crate::blocks::Fluid::None {
-        return false;
-    }
-    let half = f64::from(m.width()) / 2.0;
-    let (x, y, z) = (
-        f64::from(p[0]) + 0.5,
-        f64::from(p[1]),
-        f64::from(p[2]) + 0.5,
-    );
-    w.no_collision(Aabb::new(
-        Vec3::new(x - half, y, z - half),
-        Vec3::new(x + half, y + f64::from(m.height()), z + half),
-    ))
 }
 fn owner_distance_sqr(m: &Mob, w: &MobWorld) -> Option<f64> {
     owner(m, w).map(|(at, _, _)| m.distance_sqr(at))
@@ -1137,7 +1185,7 @@ pub fn tint(m: &Mob, partial: f32) -> u32 {
     let c = (shade * 255.0) as u32;
     0xFF00_0000 | c << 16 | c << 8 | c
 }
-/// `Wolf.getTexture`.
+/// `Wolf.getTexture`: the variant's baby or adult assets, tame, angry or wild.
 pub fn texture(m: &Mob) -> &'static str {
     const WILD: [&str; 9] = [
         "entity/wolf/wolf",
@@ -1205,6 +1253,18 @@ pub fn texture(m: &Mob) -> &'static str {
         "entity/wolf/wolf_chestnut_angry_baby",
         "entity/wolf/wolf_striped_angry_baby",
     ];
+    // The server's entry: a pack's wolf draws its own textures.
+    if let Some(look) = super::finalize::variant_look(m) {
+        use super::pack_variants::VariantLook;
+        let kind = if m.extra.tame {
+            VariantLook::TAME
+        } else if angry(m) {
+            VariantLook::ANGRY
+        } else {
+            VariantLook::WILD
+        };
+        return look.texture(m.is_baby(), kind);
+    }
     let i = (m.extra.variant as usize).min(8);
     match (m.extra.tame, angry(m), m.is_baby()) {
         (true, _, true) => TAME_BABY[i],
@@ -1884,7 +1944,12 @@ pub fn cat_variant(w_moon_full: bool, r: &mut impl RandomSource) -> u8 {
     let n = if w_moon_full { 11 } else { 10 };
     r.next_int_bound(n).unwrap_or(0) as u8
 }
+/// `CatVariant.assetInfo`: the server's entry's texture, else the game's own
+/// entry's.
 pub fn cat_texture(m: &Mob) -> &'static str {
+    if let Some(look) = super::finalize::variant_look(m) {
+        return look.texture(m.is_baby(), 0);
+    }
     const ADULT: [&str; 11] = [
         "entity/cat/cat_tabby",
         "entity/cat/cat_black",
@@ -3367,6 +3432,13 @@ mod texture_table_tests {
 
     #[test]
     fn wolf_texture_table_matches_every_variant_mood_and_age() {
+        // The built-in tables are the fallback when no variant registry has
+        // been synced: keep a parallel test's installed looks (process-global)
+        // out, and clear any a finished one left behind.
+        let _looks = crate::mobs::pack_variants::looks_test_guard();
+        crate::mobs::pack_variants::install_synced_looks(
+            &horizon_protocol::registry::Dynamic::default(),
+        );
         const EXPECTED_BASES: [&str; 9] = [
             "wolf",
             "wolf_spotted",
@@ -3382,7 +3454,9 @@ mod texture_table_tests {
         let mut wolf = kind();
         Arc::make_mut(&mut wolf).species = Species::Wolf;
         let mut m = Mob::new(1, wolf, Vec3::ZERO, 0.0);
-        for variant in (0u8..=10).chain([255]) {
+        // Past the game's own entries only 255: the indices after them are the
+        // entries packs add (`pack_variants`), which draw with their own textures.
+        for variant in (0u8..=8).chain([255]) {
             m.extra.variant = variant;
             let base = EXPECTED_BASES[usize::from(variant).min(EXPECTED_BASES.len() - 1)];
             for (tame, anger, mood) in [
@@ -3410,6 +3484,11 @@ mod texture_table_tests {
 
     #[test]
     fn cat_texture_table_matches_every_variant_and_age() {
+        // As the wolf table above: no synced looks may stand.
+        let _looks = crate::mobs::pack_variants::looks_test_guard();
+        crate::mobs::pack_variants::install_synced_looks(
+            &horizon_protocol::registry::Dynamic::default(),
+        );
         const EXPECTED_STEMS: [&str; 11] = [
             "tabby",
             "black",
@@ -3427,7 +3506,9 @@ mod texture_table_tests {
         let mut cat = kind();
         Arc::make_mut(&mut cat).species = Species::Cat;
         let mut m = Mob::new(1, cat, Vec3::ZERO, 0.0);
-        for variant in (0u8..=12).chain([255]) {
+        // Past the game's own entries only 255: the indices after them are the
+        // entries packs add (`pack_variants`), which draw with their own textures.
+        for variant in (0u8..=10).chain([255]) {
             m.extra.variant = variant;
             let stem = EXPECTED_STEMS[usize::from(variant).min(EXPECTED_STEMS.len() - 1)];
             for baby in [false, true] {

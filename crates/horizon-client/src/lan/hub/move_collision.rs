@@ -1,7 +1,7 @@
 //! The collision part of `ServerGamePacketListenerImpl.handlePlayerPositionChange`, through the
 //! guest's collision exclusions (arismoko/horizon#3717): a mod's boxes in which the level's blocks don't stop the
 //! player are the same boxes its client moves it through.
-use super::{Guest, Hub, TickCtx};
+use super::{BlockCollisionRegistry, Guest, Hub, TickCtx, World};
 use crate::collisions::{EntityCollisions, SceneCollisions};
 use crate::lan::pullback::Cause;
 use horizon_core::geometry::{Aabb, Axis, COLLISION_EPSILON, ShapeOp, Vec3, VoxelShape};
@@ -38,7 +38,7 @@ impl Hub {
         // Entity.collide: the level's blocks, the entities that `canBeCollidedWith` the
         // player and the world border's walls (`CollisionGetter.borderCollision`, at the
         // player's x and z before the move).
-        let mut scene = EntityCollisions {
+        let scene = EntityCollisions {
             blocks: SceneCollisions {
                 world: ctx.world,
                 binding,
@@ -74,23 +74,7 @@ impl Hub {
             !owner
                 && crate::move_gate::move_check_allowed(&self.loop_context, g.uuid, &g.name, reason)
         };
-        // A move with no exclusions pays this one check.
-        if g.collision_exclusions.is_empty() {
-            return check_move(g, to, requested, movement, overridden, &allow, &mut scene);
-        }
-        let boxes = g.collision_exclusions.boxes();
-        check_move(
-            g,
-            to,
-            requested,
-            movement,
-            overridden,
-            &allow,
-            &mut Excluding {
-                world: &mut scene,
-                boxes,
-            },
-        )
+        check_scene_move(g, to, requested, movement, overridden, &allow, scene)
     }
 
     /// Whether guest `i`'s box at `at` rests on something: the same collision as a move's,
@@ -120,6 +104,143 @@ impl Hub {
             },
         )
     }
+
+    /// A relative teleport by `delta` to `to`, keeping the player's rotation and motion
+    /// (`Relative.ALL`: X, Y, Z, Y_ROT, X_ROT, DELTA_X, DELTA_Y, DELTA_Z, ROTATE_DELTA).
+    /// Used by `EntityRef::displace` so the client adds `delta` to its own position without
+    /// snapping back over recent client-side movement or losing its look or velocity.
+    pub fn displace_guest(&mut self, i: usize, to: [f64; 3], delta: [f64; 3]) {
+        use horizon_protocol::packets::play::relative::{
+            DELTA_X, DELTA_Y, DELTA_Z, ROTATE_DELTA, X, X_ROT, Y, Y_ROT, Z,
+        };
+        self.reset_flying_ticks(i);
+        let relatives = X | Y | Z | Y_ROT | X_ROT | DELTA_X | DELTA_Y | DELTA_Z | ROTATE_DELTA;
+        self.teleport_offset(i, Some(to), relatives, delta);
+    }
+
+    /// `ServerGamePacketListenerImpl.teleport`: store the absolute destination
+    /// for confirmation, but send `offset` on relative position axes.
+    pub(super) fn teleport_offset(
+        &mut self,
+        i: usize,
+        position: Option<[f64; 3]>,
+        relatives: i32,
+        offset: [f64; 3],
+    ) {
+        use horizon_protocol::packets::play::{self, Clientbound as C};
+        let ticks = self.ticks;
+        self.guests.update(i, |g| {
+            g.teleport_tick = ticks;
+            g.held_ticket_chunk = Some(g.ticket_chunk()); // teleport has no move
+            g.pending_move = None;
+            g.movement_boundary = None;
+            g.clear_player_displacements();
+            if let Some(p) = position {
+                g.position = p;
+                (g.previous_position, g.first_good) = (p, p); // connection.resetPosition
+            }
+            g.last_reported = (g.position, [g.yaw, g.pitch]);
+            // A launch's path starts where its release found the player: after a teleport the
+            // hub has none to follow (the replay judges what is left of the spin).
+            g.riptide_launch = None;
+            g.teleport_counter = g.teleport_counter.wrapping_add(1) & 0x7FFF_FFFF;
+            let id = g.teleport_counter;
+            g.awaiting_teleport = Some((id, g.position));
+            use play::relative::{DELTA_X, DELTA_Y, DELTA_Z};
+            g.awaiting_keeps_motion = relatives & (DELTA_X | DELTA_Y | DELTA_Z) != 0;
+            let turn = relatives & (play::relative::Y_ROT | play::relative::X_ROT) != 0;
+            let at =
+                std::array::from_fn(|k| [g.position[k], offset[k]][(relatives >> k & 1) as usize]);
+            g.send(&C::PlayerPosition(play::PlayerPosition {
+                teleport: id,
+                position: at,
+                delta: [0.0; 3],
+                yaw: if turn { 0.0 } else { g.yaw },
+                pitch: if turn { 0.0 } else { g.pitch },
+                relatives,
+            }));
+        });
+    }
+
+    /// A mod displaced the player while their already-validated walking report
+    /// was in the move hook. Validate its translated remainder in the new scene
+    /// without firing that hook or the movement gate a second time.
+    pub fn recheck_displaced_report(
+        &mut self,
+        conn: u32,
+        world: &World,
+        binding: &BlockCollisionRegistry<'_>,
+        border: &horizon_core::geometry::border::BorderGeometry,
+    ) {
+        let Some(i) = self.guests.connection_index(conn) else {
+            return;
+        };
+        let g = &self.guests[i];
+        let Some(pending) = g.pending_move.as_ref() else {
+            return;
+        };
+        let to = pending.report.to;
+        let [x, y, z] = g.position;
+        let requested = Vec3::new(to[0] - x, to[1] - y, to[2] - z);
+        if g.spectator() {
+            return;
+        }
+        let scene = EntityCollisions {
+            blocks: SceneCollisions {
+                world,
+                binding,
+                subject: None,
+            },
+            entities: &self.entity_colliders,
+            border: Some((border, [x, z])),
+        };
+        let (_, refusal, stands) =
+            check_scene_move(g, to, requested, requested, false, &|_| false, scene);
+        self.guests.update(i, |g| {
+            if let Some(pending) = g.pending_move.as_mut() {
+                if refusal.is_some() {
+                    // Keep any look change. Walking cannot be written through
+                    // a block just because it was valid before the displacement.
+                    pending.report.to = g.position;
+                    g.last_reported.0 = g.position;
+                    pending.report.flags = (pending.report.flags & !1) | u8::from(g.on_ground);
+                    pending.report.stands = g.rests_on_ground;
+                    pending.report.floating = false;
+                    pending.report.on_ground = g.on_ground;
+                    pending.report.glide_support = g.rests_on_ground;
+                } else {
+                    pending.report.stands = stands;
+                    pending.report.floating &= !stands;
+                }
+            }
+        });
+    }
+}
+
+fn check_scene_move(
+    g: &Guest,
+    to: [f64; 3],
+    requested: Vec3,
+    movement: Vec3,
+    overridden: bool,
+    allow: &dyn Fn(mod_api::MoveFail) -> bool,
+    mut scene: impl BlockCollisionWorld<Error = io::Error> + EntityMovementWorld<Error = io::Error>,
+) -> (bool, Option<Cause>, bool) {
+    if g.collision_exclusions.is_empty() {
+        return check_move(g, to, requested, movement, overridden, allow, &mut scene);
+    }
+    check_move(
+        g,
+        to,
+        requested,
+        movement,
+        overridden,
+        allow,
+        &mut Excluding {
+            world: &mut scene,
+            boxes: g.collision_exclusions.boxes(),
+        },
+    )
 }
 
 /// [`Hub::supported`] against `world`'s blocks.

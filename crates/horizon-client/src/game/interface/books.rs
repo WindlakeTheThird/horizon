@@ -406,6 +406,7 @@ impl Game<'_> {
             level: None,
             block: None,
             cart: None,
+            block_name: None,
         };
         self.with_source(source, |g| g.resolve_book_pages(&mut written));
         book.data_mut().written = Some(written);
@@ -1495,13 +1496,7 @@ impl Game<'_> {
             self.world.block_entities.get(&key),
             Some(BlockEntity::Lectern(l)) if l.book.is_some()
         );
-        let in_reach = self.eye_position().is_some_and(|eye| {
-            horizon_client::lan::guest::within_block_range(
-                eye,
-                self.reach() + 4.0,
-                [key.0, key.1, key.2],
-            )
-        });
+        let in_reach = self.within_block_interaction_range([key.0, key.1, key.2], 4.0);
         if !has_book || !in_reach {
             self.close_book();
             return;

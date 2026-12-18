@@ -220,6 +220,7 @@ impl<'a> Draw<'a> {
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                         | wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 })
                 .create_view(&Default::default())
         };
@@ -518,6 +519,7 @@ impl<'a> Draw<'a> {
                     format: F::Rgba8Unorm,
                     usage: wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 },
                 wgpu::util::TextureDataOrder::LayerMajor,
                 data,
@@ -548,6 +550,7 @@ impl<'a> Draw<'a> {
                     format: F::Rgba8Unorm,
                     usage: wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 },
                 wgpu::util::TextureDataOrder::LayerMajor,
                 &levels,
@@ -807,6 +810,7 @@ impl<'a> Draw<'a> {
                 | wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = frame.create_view(&Default::default());
         let mut encoder = self.device.create_command_encoder(&Default::default());
@@ -945,8 +949,19 @@ fn native_model_and_fluid_store_linear_light_and_keep_coverage() {
     };
     let mut draw = Draw::new(&device, &queue, true, &globals, 180);
     draw.raw = true;
-    for (entry, coverage) in [("fs_native_model", 1.0), ("fs_native_fluid", 180.0 / 255.0)] {
+    for (entry, extra, coverage) in [
+        ("fs_native_model", None, 1.0),
+        (
+            "fs_native_model",
+            Some(("NATIVE_MODEL_TRANSLUCENT", 1.0)),
+            180.0 / 255.0,
+        ),
+        ("fs_native_fluid", None, 180.0 / 255.0),
+    ] {
         draw.constants.clear();
+        if let Some(constant) = extra {
+            draw.constants.push(constant);
+        }
         let gamma = draw.render(true, entry, 0, 0, [0.0; 4]);
         draw.constants.push(("FRAME_LINEAR", 1.0));
         let linear = draw.render(true, entry, 0, 0, [0.0; 4]);

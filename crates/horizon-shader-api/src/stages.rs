@@ -642,11 +642,16 @@ const RAY_ENABLE: &str = "enable wgpu_ray_query;\n";
 /// `text` as the prelude of a pack that names `RAY_ENTITY` (`entities`) has it, or as every
 /// other pack's: a line marked `+|` is only the first's, one marked `-|` only the others'. The
 /// marks go, so the others' prelude is the same as before the entity layer, byte for byte.
-fn layered(text: &str, entities: bool) -> String {
+/// Lines marked `*|` access the scene's entity bindings, which terrain-only passes omit
+/// even in packs that expose `RayHit.entity`.
+fn layered(text: &str, entities: bool, entity_bindings: bool) -> String {
     let (keep, drop) = if entities { ("+|", "-|") } else { ("-|", "+|") };
     text.split_inclusive('\n')
         .filter(|line| !line.starts_with(drop))
-        .map(|line| line.strip_prefix(keep).unwrap_or(line))
+        .filter_map(|line| match line.strip_prefix("*|") {
+            Some(code) => entity_bindings.then_some(code),
+            None => Some(line.strip_prefix(keep).unwrap_or(line)),
+        })
         .collect()
 }
 
@@ -863,9 +868,9 @@ macro_rules! ray_hit {
 -|            vec4<f32>(0.0), 0u@shaded_tint@);
 +|            false, vec4<f32>(0.0), 0u@shaded_tint@);
     }
-+|    if hit.instance_index >= horizon_ray_space.translucent_instances {
-+|        return horizon_ray_entity_hit(hit, origin, direction);
-+|    }
+*|    if hit.instance_index >= horizon_ray_space.translucent_instances {
+*|        return horizon_ray_entity_hit(hit, origin, direction);
+*|    }
     let t = horizon_ray_triangle(hit.instance_custom_data, hit.primitive_index, hit.barycentrics);
     let a = horizon_ray_corner(t.corners.x);
     let e1 = horizon_ray_corner(t.corners.y) - a;
@@ -1043,9 +1048,9 @@ fn horizon_ray_tangent(t: horizon_RayTriangle, e1: vec3<f32>, e2: vec3<f32>, nor
 // where its texel's alpha is 0.5 or more. Translucent terrain's (terrain.wgsl's
 // `fs_translucent`): every texel but a clear one, alpha below 0.01, stops it.
 fn horizon_ray_stops(c: RayIntersection) -> bool {
-+|    if c.instance_index >= horizon_ray_space.translucent_instances {
-+|        return horizon_ray_entity_stops(c);
-+|    }
+*|    if c.instance_index >= horizon_ray_space.translucent_instances {
+*|        return horizon_ray_entity_stops(c);
+*|    }
     let t = horizon_ray_triangle(c.instance_custom_data, c.primitive_index, c.barycentrics);
     let layer = horizon_ray_word(t.corners.x, 4u) & 0xffffu;
     if c.instance_index >= horizon_ray_space.solid_instances {
@@ -1813,6 +1818,7 @@ impl StageKind {
             false,
             false,
             false,
+            false,
             OptionalFrameFields::default(),
             false,
             false,
@@ -1838,7 +1844,9 @@ impl StageKind {
     /// (`OptionalFrameFields`): the flash fields, when a file names either one, the nearest
     /// bolt, when a file names it, the dynamic lights, when a file names either one, the
     /// boss bar field, when a file names `boss_battle`, the player state fields, when a file
-    /// names any field in that group, and the held item ids, when a file names `held_item`.
+    /// names any field in that group, the held item IDs, when a file names `held_item`,
+    /// the selected block and its material, when a file names either one, and the biome key
+    /// for packs with `[[biomes]]`.
     /// `looks`: a terrain hit reads its quad's look (`RAY_LOOKS`), for a stage that
     /// reads one (`check::RAY_LOOK_FIELDS`). With `lights` (the pack's files name the light
     /// functions, `names_lights`) the light sources are there. With `step` (the pack has
@@ -1851,6 +1859,7 @@ impl StageKind {
         rays: bool,
         kept: bool,
         entities: bool,
+        entity_bindings: bool,
         fog: bool,
         shaded: bool,
         moon_phase: bool,
@@ -1928,21 +1937,22 @@ impl StageKind {
             StageKind::Sky | StageKind::Weather | StageKind::Tonemap => {}
         }
         if rays {
+            let layers = |text: &str| layered(text, entities, entity_bindings);
             out += &crate::inputs::shaded(&ray_hit(entities), shaded);
             let looks = looks && tracing == Tracing::Scene;
             let scene = match tracing {
                 Tracing::Scene => looked(RAY_SCENE, looks),
                 _ => RAY_STUB.to_owned(),
             };
-            out += &shaded_entries(&layered(&scene, entities), shaded);
+            out += &shaded_entries(&layers(&scene), shaded);
             if looks {
                 out += RAY_LOOKS;
                 out += &look_shade("horizon_ray_look_shade");
             }
-            if tracing == Tracing::Scene && entities {
+            if tracing == Tracing::Scene && entity_bindings {
                 out += &shaded_entries(RAY_ENTITY_SCENE, shaded);
             }
-            out += &layered(RAY_LAYERS, entities);
+            out += &layers(RAY_LAYERS);
             if lights {
                 out += match tracing {
                     Tracing::Scene => RAY_LIGHTS_SCENE,
@@ -1955,7 +1965,7 @@ impl StageKind {
                     Tracing::Scene => looked(RAY_STEP_SCENE, looks),
                     _ => RAY_STEP_STUB.to_owned(),
                 };
-                out += &shaded_entries(&layered(&step, entities), shaded);
+                out += &shaded_entries(&layers(&step), shaded);
             }
             // The material stage's renderer, or the check's stand-in, reads the LabPBR maps.
             if self != StageKind::Material {
@@ -1966,7 +1976,7 @@ impl StageKind {
                 };
                 out += POST_PBR;
             }
-            out += &layered(RAY_PBR, entities);
+            out += &layers(RAY_PBR);
         }
         out
     }
@@ -2327,8 +2337,7 @@ pub(crate) const TRACE_NAMES: [&str; 4] =
     ["trace", "trace_any", "trace_layers", "trace_any_layers"];
 
 /// Whether the files of `pack`, a pack with `[ray_tracing]`, name `RAY_ENTITY` anywhere outside
-/// a comment, dead code included: only then do its traced stages have the entity layer, and does
-/// the renderer build it.
+/// a comment, dead code included. This determines the pack-wide `RayHit` type.
 pub fn names_ray_entity(pack: &Pack) -> bool {
     let named = |file: &str| {
         let text = pack.source(file).unwrap_or_default();
@@ -2646,11 +2655,23 @@ pub(crate) fn compose_traced(
             ],
         ),
         held_item: files_name(pack, &["held_item"]),
+        selection: files_name(pack, &["selected_block", "selected_block_material"]),
+        biome_key: !pack.manifest.biomes.is_empty(),
     };
     let lit = names_lit_tint(pack);
     // Only the stages whose own files name them: a pass that doesn't has no binding 80.
     let lights = rays && lights_on(pack) && names_lights(files.iter().map(source));
     let step = rays && step_on(pack) && names_step(files.iter().map(source));
+    // A disabled pass can be the only file naming RAY_ENTITY. Keep the pack's
+    // RayHit layout in other passes, but trace and trace_any only hit terrain.
+    // Keep the bindings for layered calls even with a dynamic mask.
+    let entity_bindings = entities
+        && (step
+            || files.iter().map(source).any(|text| {
+                identifiers(text).iter().any(|(_, name)| {
+                    matches!(*name, "RAY_ENTITY" | "trace_layers" | "trace_any_layers")
+                })
+            }));
     // Read off the stage as the stub builds it, which has the same files and `RayHit`.
     let looks = rays
         && tracing == Tracing::Scene
@@ -2660,6 +2681,7 @@ pub(crate) fn compose_traced(
         rays,
         kept,
         entities,
+        entity_bindings,
         fog,
         shaded,
         moon_phase,

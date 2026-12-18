@@ -151,11 +151,17 @@ impl Game<'_> {
             }));
             self.tutorial_destroy(state, 0.0);
             // startDestroyBlock: BlockState.attack on the client, so a redstone
-            // ore's dust (RedStoneOreBlock.attack) comes before the break.
+            // ore's dust (RedStoneOreBlock.attack) comes before the break,
+            // and interact lights the ore locally as predicted.
             self.redstone_ore_particles(hit.pos);
+            self.predict_redstone_ore_lit(hit.pos, state, seq);
             if progress >= 1.0 {
                 // startDestroyBlock: instant survival breaks have no destroy delay.
                 if !debug_stick {
+                    // The break removes the state attack just lit: its sound,
+                    // particles and block-change event start from lit, not from
+                    // the unlit state captured above.
+                    let state = self.world.block(hit.pos[0], hit.pos[1], hit.pos[2]);
                     self.predict_break(hit.pos, state, seq);
                 }
                 return true;
@@ -326,7 +332,7 @@ impl Game<'_> {
             let clicked = self.world.block(hit.pos[0], hit.pos[1], hit.pos[2]);
             let old = registry.state(clicked);
             let waxes = old
-                .and_then(|old| self.res.transformers().waxed(registry, old))
+                .and_then(|old| self.transformers().waxed(registry, old))
                 .is_some();
             if waxes {
                 self.level_event_at(3003, hit.pos, 0);
@@ -347,7 +353,7 @@ impl Game<'_> {
                 }
             }
             waxes
-        } else if let Some((_, sound, _, _, particle, _)) = self.block_transform(stack, hit) {
+        } else if let Some((_, sound, _, _, particle, ..)) = self.block_transform(stack, hit) {
             self.transform_particle(&particle, hit.pos);
             self.play_client_local_sound(
                 LevelSound::new(&sound, at, 1.0, 1.0).in_source(mod_api::SoundSource::Blocks),

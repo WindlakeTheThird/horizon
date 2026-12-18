@@ -458,6 +458,16 @@ impl BlockEntityDrawContext for GameBlockEntityDrawContext<'_, '_> {
         self.game
             .native_draw_quad(&mut *self.surface, sprite, corners, uv, tint)
     }
+    fn textured_quad(
+        &mut self,
+        render_type: RenderTypeRef,
+        corners: [[f32; 3]; 4],
+        uv: [[f32; 2]; 4],
+        tint: u32,
+    ) -> bool {
+        self.game
+            .native_draw_textured_quad(&mut *self.surface, render_type, corners, uv, tint)
+    }
     fn cube(
         &mut self,
         from: [f32; 3],
@@ -546,8 +556,16 @@ impl BlockEntityDrawContext for GameBlockEntityDrawContext<'_, '_> {
         model: ModelRef,
         options: TerrainModelOptions<'_>,
     ) -> Result<(), TerrainModelError> {
+        self.terrain_model_colored(model, options, u32::MAX)
+    }
+    fn terrain_model_colored(
+        &mut self,
+        model: ModelRef,
+        options: TerrainModelOptions<'_>,
+        color: u32,
+    ) -> Result<(), TerrainModelError> {
         self.game
-            .native_draw_terrain_model(&mut *self.surface, model, options)
+            .native_draw_terrain_model(&mut *self.surface, model, options, color)
     }
     fn text_width(&self, text: &Text) -> Result<f32, mod_api::text::TextFormError> {
         let text = text.try_into_engine(&())?;

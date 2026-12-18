@@ -1240,6 +1240,7 @@ fn guests_see_each_other_and_the_world_entities() {
         watching: false,
         hidden: None,
         tracking_range: None,
+        general: false,
     };
     let first = thread::spawn(move || {
         let mut bot = connect(port, "Alex", false)?;
@@ -1799,7 +1800,7 @@ fn a_synced_mod_block_entity_reaches_the_chunks_players_once_a_tick() {
     .unwrap();
     s.hub.encoder = ChunkEncoder::new(states, &builtin, &[], &[]);
     // A machine shows whether it runs; one without `on` shows nothing.
-    s.hub.encoder.mod_update_tag = Some(|_, entity| {
+    s.hub.encoder.mod_update_tag = Some(|_, _, entity| {
         let on = entity.nbt.get(&JavaString::from("on"))?.clone();
         Some(Compound::from([(JavaString::from("on"), on)]))
     });

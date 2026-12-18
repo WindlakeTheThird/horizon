@@ -1144,6 +1144,15 @@ impl Game<'_> {
                 &[&"Item cannot be both damageable and stackable"],
             ));
         }
+        // ItemStack.validateComponents' contained-stack rules, after the
+        // damageable rule: an over-size child in the container, the bundle
+        // contents (or an overflowing bundle weight), or the charged
+        // projectiles is malformed with that rule's message.
+        if let Some(message) =
+            horizon_client::item_data::strict_contained_violation(&stack, self.items())
+        {
+            return Err(err("arguments.item.malformed", &[&message]));
+        }
         Ok(stack)
     }
     /// ItemInput.createItemStack: read-only view of the two prototype components used by this command
@@ -3260,7 +3269,7 @@ mod registered_slot_source_read_tests {
         game.ensure_datapacks();
         assert_eq!(
             game.fns
-                .data_resource("data/parity/slot_source/first_three.json", &[])
+                .data_resource("data/parity/slot_source/first_three.json")
                 .unwrap()
                 .read()
                 .unwrap(),

@@ -1117,6 +1117,15 @@ pub trait PlayersClientBackendMut {
         settings: RecipeBookSettings,
     ) -> bool;
     /// Side: client.
+    /// Sets the local player's stored body yaw (`LivingEntity.setYBodyRot`)
+    /// without wrapping or overwriting `previous_body_yaw`. Returns `Ok(false)`
+    /// for a stale, non-local, or fake handle, outside a logged-in client
+    /// world, or for a non-finite `yaw`, and `Err(LevelWriteError::Unavailable)`
+    /// outside a writable phase.
+    #[access(WorldOnly)]
+    fn player_set_body_yaw(&mut self, player: PlayerRef, yaw: f32)
+    -> Result<bool, LevelWriteError>;
+    /// Side: client.
     /// Runs every mod's `anvil_update` listeners for the local client player at `pos` with
     /// `update`'s inputs, vanilla result and starting edits (`CommonHooks.onAnvilUpdate`).
     /// Returns `Some(updated)` with the listeners' edits, or `None` when a listener cancelled,
@@ -1520,17 +1529,15 @@ pub trait PlayersBackendMut {
     /// on a click or shift-click on those slots, and an `ItemPlace::MenuSlot` write, go through
     /// that storage's own handler, journalled; the client sees ordinary synced slots, mirrored
     /// after each click and each write through an `ItemPlace` of that storage, never each tick.
-    /// A slot past `places` stays the mods' own (`native_menu_clicked`). The menu closes once a
-    /// place stops resolving (the backpack left the hand or the mod place, the entity is gone)
-    /// or a held or mod place's stack is no longer the one bound when the slots were backed,
-    /// checked before each click and at each change notice. A `MenuSlotPlace::HeldItem` locks
-    /// the inventory slot holding that stack while the menu is open, and a click that would take
-    /// a `MenuSlotPlace::ModItem` place's stack out of its place is undone, so neither can go
-    /// into itself. Backing again replaces the
-    /// places; a slot no longer backed (an empty list, a shorter one) is emptied, never left
-    /// holding the copy it showed. A [`MenuSlotBackRefusal`], and nothing changes, for a player
-    /// not online or a window that is not their open menu, a menu that is not a blockless mod
-    /// menu, more places than its container slots, or a place that doesn't resolve now.
+    /// A slot past `places` stays the mods' own (`native_menu_clicked`). [`MenuSlotPlace::Result`]
+    /// marks a take-only result slot; input changes fire `MenuPart::menu_slot_changed`. The menu
+    /// closes once a place stops resolving or a held/mod place's bound stack changes, checked
+    /// before each click and at each change notice. A `MenuSlotPlace::HeldItem` locks its hotbar
+    /// slot while open, and a click taking a `MenuSlotPlace::ModItem` stack out of its place is
+    /// undone, so neither can go into itself. Backing again replaces the places; a slot no longer
+    /// backed (an empty or shorter list) is emptied, never left holding the copy it showed. A
+    /// [`MenuSlotBackRefusal`], and nothing changes, for an offline player, wrong window,
+    /// non-blockless mod menu, more places than container slots, or an unresolved place.
     #[access(WorldOnly)]
     fn player_back_mod_menu_slots(
         &mut self,
@@ -1972,6 +1979,39 @@ pub trait PlayersBackendMut {
         pos: [i32; 3],
         into_inventory: bool,
     ) -> bool;
+    /// Side: server.
+    /// Whether breaking the block at `pos` as this player would be stopped without changing the
+    /// level (`CommonHooks.fireBlockBreak`, asked where `ServerPlayerGameMode.destroyBlock` asks
+    /// it). Runs the player's break checks (a held item's `can_destroy_block`,
+    /// `blockActionRestricted` — spectator or adventure without a matching tool — and game master
+    /// blocks without the permission) and then `break_block` listeners as this player, without
+    /// removing the block or wearing the tool. Answers `Some(true)` when a check refuses the break
+    /// or a `break_block` listener cancels it, and `Some(false)` when it would proceed. A held
+    /// debug stick answers `Some(true)` as in vanilla (`DebugStickItem.canDestroyBlock`), without
+    /// selecting a property on the held stack. Shares the nesting limit of `destroy_block` (eight breaks or
+    /// asks inside one another on the server thread): a listener that asks again at the limit is
+    /// refused (`Some(true)`). None for a stale handle, a player who isn't here, is dead or is in
+    /// another level than the one in place, an unloaded block, and on a client.
+    #[access(WorldOnly)]
+    fn player_break_canceled(&mut self, player: PlayerRef, pos: [i32; 3]) -> Option<bool>;
+    /// Side: server.
+    /// Whether an `entity_place` listener would cancel this player placing `state` at `pos`
+    /// against the block at `pos` shifted by `face`'s opposite (`EventHooks.onBlockPlace`). Posts
+    /// `entity_place` as a single placement by this player of `state` at `pos` against that
+    /// neighbour, and answers `Some(true)` when a listener cancels it and `Some(false)` otherwise.
+    /// Nothing is placed and no game placement rule is checked (use `may_use_item_at` for the
+    /// game's own rule). Shares the nesting limit of `destroy_block` (eight breaks or asks inside
+    /// one another on the server thread): a listener that asks again at the limit is refused
+    /// (`Some(true)`). None for a stale handle, a player who isn't here, is dead or is in another
+    /// level than the one in place, an unloaded block, an unknown state, and on a client.
+    #[access(WorldOnly)]
+    fn player_place_canceled(
+        &mut self,
+        player: PlayerRef,
+        pos: [i32; 3],
+        face: BlockFace,
+        state: BlockState,
+    ) -> Option<bool>;
     /// Side: both.
     /// Simulate one client movement tick for this server player or fake player without
     /// changing it. Refuses stale, absent, dead, spectator or riding players and invalid
@@ -2428,10 +2468,11 @@ pub trait PlayersBackendMut {
     /// Side: server.
     /// Sets whether a server player or guest is sneaking (`Player#setSneaking`): the shift-key
     /// state the crouching pose and hitbox follow, as a guest's own sneak key sets it. A fake
-    /// player takes it too, which is how a bot is shown crouched. False for a stale handle, a
+    /// player takes it too, which is how a fake player is shown crouched. False for a stale handle, a
     /// client, or a player the server does not hold in place.
     #[access(WorldOnly)]
     fn player_set_sneaking(&mut self, player: PlayerRef, sneaking: bool) -> bool;
+    /// Side: server.
     /// Runs every mod's `anvil_update` listeners for `player` at `pos` with `update`'s inputs,
     /// vanilla result and starting edits, in that player's turn (`CommonHooks.onAnvilUpdate`).
     /// Returns `Some(updated)` with the listeners' edits, or `None` when a listener cancelled,
@@ -2460,4 +2501,22 @@ pub trait PlayersBackendMut {
         pos: [i32; 3],
         include_data: bool,
     ) -> Option<ItemStack>;
+    /// Side: both.
+    /// `BlockBehaviour.getDestroyProgress(state, player, level, pos)` with `Player.getDestroySpeed`
+    /// and the `can_harvest_block`, `player_harvest_check` and `player_break_speed` hooks: the
+    /// share of `state` one tick of mining at `pos` removes using the player's selected hotbar
+    /// slot (never the offhand), efficiency, effects, block-break speed, submerged mining and the
+    /// on-ground penalty. Returns `0.0` for an unbreakable state (hardness `-1.0`); `pos` need not
+    /// currently hold `state`. On a client, answers for the local player only. Returns `None` for
+    /// a stale, unavailable or dead player, an unknown state, a level other than the one in place
+    /// (or than the player's own level), or a call from inside a `can_harvest_block`,
+    /// `player_harvest_check` or `player_break_speed` listener.
+    #[access(WorldOnly)]
+    fn player_destroy_progress(
+        &mut self,
+        player: PlayerRef,
+        level: LevelRef,
+        pos: [i32; 3],
+        state: BlockState,
+    ) -> Option<f32>;
 }

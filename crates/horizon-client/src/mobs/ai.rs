@@ -22,7 +22,7 @@ use super::{
     undead,
 };
 use crate::blocks::Fluid;
-use crate::breathing::{Breath, breathe, drown, own_air};
+use crate::breathing::{AirStep, Breath};
 use crate::first_person::SwingAnimation;
 use crate::health::DamageLevel;
 use crate::powder_snow::particle_velocity as powder_snow_particle_velocity;
@@ -1121,10 +1121,30 @@ pub(super) fn drop_invalid_player_target(m: &mut Mob, w: &MobWorld) {
         }
     }
 }
-/// A tick either completed or paused at the fox's inline consumption boundary.
+/// A mob's decided breathing update for this tick.
+#[derive(Clone, Copy, Debug)]
+pub struct MobAirDecision {
+    pub step: AirStep,
+    /// True for axolotls and nautiluses (drying out damage), false for drowning.
+    pub dry_out: bool,
+}
+
+/// State carried across an inline `living_breathe` pause in `base_tick`.
+#[derive(Clone, Copy, Debug)]
+pub struct BreathingPause {
+    pub mob: u32,
+    pub decision: MobAirDecision,
+    known_speed: Vec3,
+    fire: f32,
+    lava: bool,
+    contact_at: (Aabb, u64),
+}
+
+/// A tick either completed or paused at an inline owning-host boundary.
 #[derive(Debug)]
 pub enum TickProgress {
     Complete(bool),
+    Breathing(BreathingPause),
     Consumption {
         decision: super::fox::Consumption,
         /// The base-tick snapshot, before contact ignition or listener writes.
@@ -1139,14 +1159,21 @@ pub fn tick(
     level: &mut DamageLevel<'_>,
     events: &mut Vec<MobEvent>,
 ) -> bool {
-    match tick_until_consumption(m, w, level, events) {
-        TickProgress::Complete(kept) => kept,
-        TickProgress::Consumption {
-            decision,
-            was_on_fire,
-        } => {
-            super::fox::apply_consumption(&decision, w, m, level, events);
-            resume_after_consumption(m, w, level, was_on_fire, events)
+    let mut progress = tick_until_consumption(m, w, level, events);
+    loop {
+        match progress {
+            TickProgress::Complete(kept) => return kept,
+            TickProgress::Breathing(pause) => {
+                let answer = Some(pause.decision.step.breath);
+                progress = resume_after_breathing(m, w, level, pause, answer, events);
+            }
+            TickProgress::Consumption {
+                decision,
+                was_on_fire,
+            } => {
+                super::fox::apply_consumption(&decision, w, m, level, events);
+                return resume_after_consumption(m, w, level, was_on_fire, events);
+            }
         }
     }
 }
@@ -1202,7 +1229,49 @@ pub fn tick_until_consumption(
     if m.species() == Species::Strider {
         super::strider::pre_tick(m, w, events);
     }
-    let was_on_fire = base_tick(m, w, level, events);
+    let was_on_fire = match base_tick_until_breathing(m, w, level, events, known_speed) {
+        BaseTickProgress::Done(was_on_fire) => was_on_fire,
+        BaseTickProgress::Breathing(pause) => return TickProgress::Breathing(pause),
+    };
+    after_base_tick(m, w, level, was_on_fire, known_speed, events)
+}
+
+/// Resume a mob after its paused `living_breathe` hook, finishing `base_tick`
+/// and the rest of the tick (which for a fox may pause again at consumption).
+pub fn resume_after_breathing(
+    m: &mut Mob,
+    w: &MobWorld,
+    level: &mut DamageLevel<'_>,
+    pause: BreathingPause,
+    answer: Option<Breath>,
+    events: &mut Vec<MobEvent>,
+) -> TickProgress {
+    if m.removed {
+        return TickProgress::Complete(false);
+    }
+    if let Some(breath) = answer {
+        apply_mob_air(m, w, level, events, pause.decision, breath);
+    }
+    let was_on_fire = finish_base_tick(
+        m,
+        w,
+        level,
+        events,
+        pause.fire,
+        pause.lava,
+        pause.contact_at,
+    );
+    after_base_tick(m, w, level, was_on_fire, pause.known_speed, events)
+}
+
+fn after_base_tick(
+    m: &mut Mob,
+    w: &MobWorld,
+    level: &mut DamageLevel<'_>,
+    was_on_fire: bool,
+    known_speed: Vec3,
+    events: &mut Vec<MobEvent>,
+) -> TickProgress {
     if m.impulse_grace_time > 0 {
         m.impulse_grace_time -= 1;
     }
@@ -1249,7 +1318,13 @@ pub fn tick_until_consumption(
             was_on_fire,
         };
     }
-    TickProgress::Complete(ai_and_finish_tick(m, w, level, was_on_fire, events))
+    let kept = ai_and_finish_tick(m, w, level, was_on_fire, events);
+    // LivingEntity.tick, after aiStep: a sleeper's xRot is 0 — whatever
+    // the tick's look control turned its head toward.
+    if super::villager::sleeping(m) {
+        m.head_pitch = 0.0;
+    }
+    TickProgress::Complete(kept)
 }
 
 /// Resume a fox after its item effect, before the living AI/movement step.
@@ -2228,43 +2303,154 @@ pub(super) fn in_rain(m: &Mob, w: &MobWorld) -> bool {
 fn noai_refill_air(air: i32, max: i32) -> i32 {
     if air < max { (air + 4).min(max) } else { air }
 }
-/// `LivingEntity.baseTick` refills a breather's air by 4, then
-/// `Axolotl.handleAirSupply` (unless the mob has no AI): water or rain fills
-/// it, anywhere else it runs down from the pre-tick value, and at -20 the
-/// axolotl dries out.
-fn axolotl_air_supply(m: &mut Mob, w: &MobWorld, level: &mut DamageLevel<'_>) {
-    // NoAI scope: a dead NoAI axolotl keeps its air (`base_tick` only
-    // reaches the AI handler below while alive).
-    if !m.alive() {
-        return;
+/// Decide `LivingEntity.baseTick` / `Axolotl` / `Nautilus` / `WaterAnimal` air
+/// update for `m`. NoAI axolotls and nautiluses refill inline without firing
+/// `living_breathe`, returning `None`.
+fn decide_mob_air(m: &mut Mob, w: &MobWorld) -> Option<MobAirDecision> {
+    if m.species() == Species::Axolotl {
+        // NoAI scope: a dead NoAI axolotl keeps its air (`base_tick` only
+        // reaches the AI handler below while alive).
+        if !m.alive() {
+            return None;
+        }
+        if m.no_ai {
+            m.air = noai_refill_air(m.air, super::axolotl::MAX_AIR);
+            return None;
+        }
+        let breathes = m.fluids.in_water || in_rain(m, w);
+        let max = super::axolotl::MAX_AIR;
+        return Some(MobAirDecision {
+            step: AirStep {
+                air: m.air,
+                max_air: max,
+                breath: Breath {
+                    can_breathe: breathes,
+                    consume: 1,
+                    refill: max,
+                },
+                own_air: true,
+            },
+            dry_out: true,
+        });
     }
-    if m.no_ai {
-        m.air = noai_refill_air(m.air, super::axolotl::MAX_AIR);
-        return;
+    if m.species() == Species::Nautilus {
+        const MAX_AIR: i32 = 300;
+        // NoAI scope: a dead NoAI nautilus keeps its air (`base_tick` only
+        // reaches the AI handler below while alive).
+        if !m.alive() {
+            return None;
+        }
+        if m.no_ai {
+            m.air = noai_refill_air(m.air, MAX_AIR);
+            return None;
+        }
+        let wet = m.fluids.in_water;
+        return Some(MobAirDecision {
+            step: AirStep {
+                air: m.air,
+                max_air: MAX_AIR,
+                breath: Breath {
+                    can_breathe: wet,
+                    consume: 1,
+                    refill: MAX_AIR,
+                },
+                own_air: true,
+            },
+            dry_out: true,
+        });
     }
-    let breathes = m.fluids.in_water || in_rain(m, w);
-    let (cx, max) = (w.loop_context, super::axolotl::MAX_AIR);
-    if let Some(damage) = own_air(cx, m.id, &m.kind.id, &mut m.air, breathes, max) {
-        m.damage(level, damage, Damage::of(DamageKind::DryOut));
+    if m.kind.flags.needs_water {
+        let wet = m.fluids.in_water;
+        return Some(MobAirDecision {
+            step: AirStep {
+                air: m.air,
+                max_air: 300,
+                breath: Breath {
+                    can_breathe: wet,
+                    consume: 1,
+                    refill: 300,
+                },
+                own_air: true,
+            },
+            dry_out: false,
+        });
     }
+    // LivingEntity.baseTick / MobEffectUtil: bubble columns and breathing
+    // effects protect submerged mobs. Nautilus alone holds air rather
+    // than refilling it; Water Breathing or Conduit Power still refill.
+    let submerged = m.fluids.eye_in_water
+        && w.block_name(
+            m.position.x.floor_i32(),
+            m.eye_y().floor_i32(),
+            m.position.z.floor_i32(),
+        ) != "minecraft:bubble_column";
+    let water_breathing =
+        m.has_effect("minecraft:water_breathing") || m.has_effect("minecraft:conduit_power");
+    let nautilus = m.has_effect("minecraft:breath_of_the_nautilus");
+    let drowns = submerged && !can_breathe_under_water(m, w) && !water_breathing && !nautilus;
+    let held = submerged && nautilus && !water_breathing;
+    let max = m.max_air_supply();
+    // `decreaseAirSupply` runs, and draws, only while the mob drowns.
+    let consume = if keeps_its_air(m) {
+        0
+    } else if drowns {
+        decrease_air_supply(m, w)
+    } else {
+        1
+    };
+    let vanilla = Breath {
+        can_breathe: !drowns,
+        consume,
+        // `increaseAirSupply`: four a tick, except the dolphin's own, which
+        // hands back the whole 4800 maximum however little air it has.
+        refill: if drowns || held {
+            0
+        } else if m.species() == Species::Dolphin {
+            max.saturating_sub(m.air)
+        } else {
+            4
+        },
+    };
+    Some(MobAirDecision {
+        step: AirStep {
+            air: m.air,
+            max_air: max,
+            breath: vanilla,
+            own_air: false,
+        },
+        dry_out: false,
+    })
 }
-/// `Nautilus.baseTick`: `LivingEntity.baseTick` refills the air of this
-/// water breather, then, unless it has no AI, `Nautilus.handleAirSupply`
-/// takes it back out of water, where the nautilus dries out.
-fn nautilus_air_supply(m: &mut Mob, w: &MobWorld, level: &mut DamageLevel<'_>) {
-    const MAX_AIR: i32 = 300;
-    // NoAI scope: a dead NoAI nautilus keeps its air (`base_tick` only
-    // reaches the AI handler below while alive).
-    if !m.alive() {
+
+fn apply_mob_air(
+    m: &mut Mob,
+    w: &MobWorld,
+    level: &mut DamageLevel<'_>,
+    events: &mut Vec<MobEvent>,
+    decision: MobAirDecision,
+    answer: Breath,
+) {
+    let Some(drowning) =
+        decision
+            .step
+            .finish(w.loop_context, m.id, &m.kind.id, &mut m.air, answer, true)
+    else {
         return;
+    };
+    if !decision.step.own_air {
+        events.push(MobEvent::Drown {
+            mob: m.id,
+            at: [m.position.x, m.position.y, m.position.z],
+            bubbles: drowning.bubbles,
+        });
     }
-    if m.no_ai {
-        m.air = noai_refill_air(m.air, MAX_AIR);
-        return;
-    }
-    let (cx, wet) = (w.loop_context, m.fluids.in_water);
-    if let Some(damage) = own_air(cx, m.id, &m.kind.id, &mut m.air, wet, MAX_AIR) {
-        m.damage(level, damage, Damage::of(DamageKind::DryOut));
+    if let Some(damage) = drowning.damage {
+        let kind = if decision.dry_out {
+            DamageKind::DryOut
+        } else {
+            DamageKind::Drown
+        };
+        m.damage(level, damage, Damage::of(kind));
     }
 }
 #[cfg(test)]
@@ -2375,13 +2561,51 @@ fn decrease_air_supply(m: &mut Mob, w: &MobWorld) -> i32 {
     i32::from(!(bonus > 0.0 && m.random.next_double() >= 1.0 / (bonus + 1.0)))
 }
 
-/// Entity.baseTick + LivingEntity.baseTick + Mob.baseTick.
+enum BaseTickProgress {
+    Done(bool),
+    Breathing(BreathingPause),
+}
+
+#[cfg(test)]
 fn base_tick(
     m: &mut Mob,
     w: &MobWorld,
     level: &mut DamageLevel<'_>,
     events: &mut Vec<MobEvent>,
 ) -> bool {
+    match base_tick_until_breathing(m, w, level, events, Vec3::ZERO) {
+        BaseTickProgress::Done(was_on_fire) => was_on_fire,
+        BaseTickProgress::Breathing(pause) => {
+            apply_mob_air(
+                m,
+                w,
+                level,
+                events,
+                pause.decision,
+                pause.decision.step.breath,
+            );
+            finish_base_tick(
+                m,
+                w,
+                level,
+                events,
+                pause.fire,
+                pause.lava,
+                pause.contact_at,
+            )
+        }
+    }
+}
+
+/// Entity.baseTick + LivingEntity.baseTick + Mob.baseTick, pausing before
+/// applying air when a mod listens to `living_breathe`.
+fn base_tick_until_breathing(
+    m: &mut Mob,
+    w: &MobWorld,
+    level: &mut DamageLevel<'_>,
+    events: &mut Vec<MobEvent>,
+    known_speed: Vec3,
+) -> BaseTickProgress {
     if m.first_tick {
         super::villager::refresh_sleeping_position(m, w);
     }
@@ -2409,9 +2633,9 @@ fn base_tick(
     if m.species() == Species::Drowned {
         super::undead::drowned_update_swimming(m, w);
     }
-    let fire = crate::motion::environment::fire_contact(w.world, w.registry, m.bounds());
+    let contact_at = (m.bounds(), w.world.revision);
+    let fire = crate::motion::environment::fire_contact(w.world, w.registry, contact_at.0);
     let lava = m.fluids.in_lava;
-    let contact_at = m.position;
     if fire > 0.0 {
         m.ticks_frozen = 0;
     }
@@ -2444,76 +2668,34 @@ fn base_tick(
             m.damage(level, 1.0, Damage::of(DamageKind::InWall));
         }
         // Air supply and drowning (WaterAnimal.handleAirSupply for aquatic mobs).
-        // Nautilus.baseTick: NoAI skips only the custom handler; the
-        // superclass Breath/drown path must still process its air.
-        if m.species() == Species::Axolotl {
-            axolotl_air_supply(m, w, level);
-        } else if m.species() == Species::Nautilus {
-            nautilus_air_supply(m, w, level);
-        } else if m.kind.flags.needs_water {
-            let (cx, wet) = (w.loop_context, m.fluids.in_water);
-            if let Some(damage) = own_air(cx, m.id, &m.kind.id, &mut m.air, wet, 300) {
-                m.damage(level, damage, Damage::of(DamageKind::Drown));
-            }
-        } else {
-            // LivingEntity.baseTick / MobEffectUtil: bubble columns and breathing
-            // effects protect submerged mobs. Nautilus alone holds air rather
-            // than refilling it; Water Breathing or Conduit Power still refill.
-            let submerged = m.fluids.eye_in_water
-                && w.block_name(
-                    m.position.x.floor_i32(),
-                    m.eye_y().floor_i32(),
-                    m.position.z.floor_i32(),
-                ) != "minecraft:bubble_column";
-            let water_breathing = m.has_effect("minecraft:water_breathing")
-                || m.has_effect("minecraft:conduit_power");
-            let nautilus = m.has_effect("minecraft:breath_of_the_nautilus");
-            let drowns =
-                submerged && !can_breathe_under_water(m, w) && !water_breathing && !nautilus;
-            let held = submerged && nautilus && !water_breathing;
-            let max = m.max_air_supply();
-            // `decreaseAirSupply` runs, and draws, only while the mob drowns.
-            let consume = if keeps_its_air(m) {
-                0
-            } else if drowns {
-                decrease_air_supply(m, w)
-            } else {
-                1
-            };
-            let vanilla = Breath {
-                can_breathe: !drowns,
-                consume,
-                // `increaseAirSupply`: four a tick, except the dolphin's own, which
-                // hands back the whole 4800 maximum however little air it has.
-                refill: if drowns || held {
-                    0
-                } else if m.species() == Species::Dolphin {
-                    max.saturating_sub(m.air)
-                } else {
-                    4
-                },
-            };
-            let breath = breathe(w.loop_context, m.id, &m.kind.id, m.air, max, vanilla);
-            if let Some(drowning) = drown(
-                w.loop_context,
-                m.id,
-                &m.kind.id,
-                &mut m.air,
-                max,
-                breath,
-                true,
-            ) {
-                events.push(MobEvent::Drown {
+        if let Some(decision) = decide_mob_air(m, w) {
+            if mod_api::__private::listened(mod_api::HookId::LivingBreathe) {
+                return BaseTickProgress::Breathing(BreathingPause {
                     mob: m.id,
-                    at: [m.position.x, m.position.y, m.position.z],
-                    bubbles: drowning.bubbles,
+                    decision,
+                    known_speed,
+                    fire,
+                    lava,
+                    contact_at,
                 });
-                if let Some(damage) = drowning.damage {
-                    m.damage(level, damage, Damage::of(DamageKind::Drown));
-                }
             }
+            apply_mob_air(m, w, level, events, decision, decision.step.breath);
         }
     }
+    BaseTickProgress::Done(finish_base_tick(
+        m, w, level, events, fire, lava, contact_at,
+    ))
+}
+
+fn finish_base_tick(
+    m: &mut Mob,
+    w: &MobWorld,
+    level: &mut DamageLevel<'_>,
+    events: &mut Vec<MobEvent>,
+    fire: f32,
+    lava: bool,
+    contact_at: (Aabb, u64),
+) -> bool {
     if m.species() == Species::Illusioner {
         super::illusioner::tick(m, events);
     }
@@ -2532,7 +2714,8 @@ fn base_tick(
     // lava ignites to the full 160 / 300 ticks and its hit lands after the
     // invulnerable time of that tick has already dropped.
     let was_on_fire = m.fire_ticks > 0;
-    let (fire, lava) = if m.position == contact_at {
+    // A breathing callback can change a block, teleport or resize the mob.
+    let (fire, lava) = if (m.bounds(), w.world.revision) == contact_at {
         (fire, lava)
     } else {
         (
@@ -3006,12 +3189,24 @@ fn hurt_teleports(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
 }
 impl Mob {
     /// LivingEntity.isPushable (and the push it takes from `Entity.push(Entity)`):
-    /// bats and shulkers are never moved by others, nor is a mob on a climbable
-    /// block (`onClimbable`, cached by the last tick) unless its own
-    /// `isPushable` says otherwise (`Parrot.isPushable` is a plain true),
-    /// nor a ridden horse (`AbstractHorse.isPushable` is `!isVehicle`).
+    /// a mob whose position is not entity-ticking is refused first (mobs
+    /// never override `isAlwaysTicking`), bats and shulkers are never moved
+    /// by others, nor is a mob on a climbable block (`onClimbable`, cached
+    /// by the last tick) unless its own `isPushable` says otherwise
+    /// (`Parrot.isPushable` is a plain true), nor a ridden horse
+    /// (`AbstractHorse.isPushable` is `!isVehicle`). The ticking gate is
+    /// LivingEntity's own: the two overrides that never call super --
+    /// `Parrot.isPushable` (a plain true) and `AbstractHorse.isPushable`
+    /// (`!isVehicle`, the equines) -- bypass it entirely, while Creaking's
+    /// and Warden's overrides call super and keep it. The audited
+    /// `isPushable` declarations are Bat's and the armor stand's constant
+    /// false (neither a pushable mob here), the vehicles' plain true
+    /// (not mobs), and those five.
     pub fn pushable(&self) -> bool {
         self.alive()
+            && (self.entity_ticking
+                || self.species() == Species::Parrot
+                || super::equine::is_equine(self.species()))
             && !matches!(self.species(), Species::Bat | Species::Shulker)
             && (!self.on_climbable || self.species() == Species::Parrot)
             && (self.species() != Species::Creaking || super::creaking::can_move(self))
@@ -3158,10 +3353,12 @@ pub(super) fn push_entities(
 /// adds or removes types), burns in daylight. It runs with or without AI
 /// (`NoAI` only skips `serverAiStep`).
 fn burn_undead(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
-    if m.alive()
-        && w.entity_type_is("minecraft:burn_in_daylight", &m.kind.id)
-        && sun_burn_tick(m, w)
-    {
+    // `sun_burn_tick` refuses at once when monsters do not burn (night, a
+    // fixed-time dimension), so the tag lookup below is too.
+    if !m.alive() || !w.monsters_burn {
+        return;
+    }
+    if w.entity_type_is("minecraft:burn_in_daylight", &m.kind.id) && sun_burn_tick(m, w) {
         if m.item_by_slot(m.sun_protection_slot()).is_some() {
             events.push(MobEvent::SunProtectionWear { mob: m.id });
         } else {
@@ -3179,9 +3376,21 @@ fn sun_burn_tick(m: &mut Mob, w: &MobWorld) -> bool {
         m.eye_y().floor_i32(),
         m.position.z.floor_i32(),
     );
-    let br = w.brightness(x, y, z);
+    let (br, sees_sky) = w.brightness_and_can_see_sky(x, y, z);
+    // Not `br <= 0.5`: NaN brightness (an extreme `ambient_light`) must also
+    // reject here, with no RNG draw, as `br > 0.5 && ...` did before.
+    if br.partial_cmp(&0.5) != Some(std::cmp::Ordering::Greater) {
+        return false;
+    }
+    // The draw vanilla makes exactly when the light is bright enough. The
+    // wet tests after it are pure world reads (rain probes, the powder-snow
+    // block scan) with no draws of their own, so asking them only when the
+    // light and the draw pass changes no observable result.
+    if m.random.next_float() * 30.0 >= (br - 0.4) * 2.0 {
+        return false;
+    }
     let wet = m.fluids.in_water || in_rain(m, w) || in_powder_snow(m, w) || m.was_in_powder_snow;
-    br > 0.5 && m.random.next_float() * 30.0 < (br - 0.4) * 2.0 && !wet && w.can_see_sky(x, y, z)
+    !wet && sees_sky
 }
 // Keep the actual selectors (including partially updated goal state) attached to
 // their mob even when a goal callback unwinds. Drop does not invoke goal code.
@@ -4274,11 +4483,10 @@ pub fn accepts_damage(
     }
 }
 /// Reactions after taking damage (sounds, anger).
-pub fn after_hurt(m: &mut Mob, source: &Damage, attack: &crate::health::Attack) {
+pub fn after_hurt(m: &mut Mob, source: &Damage) {
     m.ai.no_action_time = 0;
     match m.species() {
         Species::Armadillo => super::armadillo::after_hurt(m, source),
-        Species::Warden => super::warden::hurt(m, source, attack),
         Species::Nautilus | Species::ZombieNautilus => super::nautilus::after_hurt(m, source),
         Species::Zombie
         | Species::Husk
@@ -6202,6 +6410,87 @@ mod warden_push_tests {
             "vanilla data is missing"
         );
     }
+
+    /// `LivingEntity.isPushable` refuses a mob whose position is not
+    /// entity-ticking (mobs never override `isAlwaysTicking`): a ticking
+    /// neighbour's push never reaches it, where the same mob in a ticking
+    /// chunk takes the push. `Parrot.isPushable` (a plain true) and
+    /// `AbstractHorse.isPushable` (`!isVehicle`) never call super, so they
+    /// bypass the gate: a parrot and an unridden horse outside ticking
+    /// chunks stay pushable, a ridden horse stays unpushable.
+    #[test]
+    #[ignore = "daily"]
+    fn a_mob_outside_entity_ticking_chunks_refuses_pushes() {
+        let mut test_level = crate::health::TestLevel::new(0);
+        let level = &mut test_level.level();
+        assert!(
+            with_test_world(&[], |world, types| {
+                let mob = |id, x| {
+                    Mob::new(
+                        id,
+                        std::sync::Arc::new(types.types["minecraft:cow"].clone()),
+                        Vec3::new(x, 64.0, 0.5),
+                        0.0,
+                    )
+                };
+                let pushes_to = |events: &[MobEvent], id: u32| {
+                    events.iter().any(|e| {
+                        matches!(
+                            e,
+                            MobEvent::Push {
+                                target: Who::Mob(t),
+                                ..
+                            } if *t == id
+                        )
+                    })
+                };
+                for ticking in [false, true] {
+                    let mut pusher = mob(1, 0.5);
+                    let mut target = mob(2, 1.0);
+                    target.entity_ticking = ticking;
+                    assert_eq!(target.pushable(), ticking, "ticking {ticking}");
+                    assert_eq!(
+                        target.seen(None, &crate::items::Items::empty()).pushable,
+                        ticking,
+                        "ticking {ticking}"
+                    );
+                    let others = [target.seen(None, &crate::items::Items::empty())];
+                    let mut w = world.clone();
+                    w.others = &others;
+                    let mut events = Vec::new();
+                    push_entities(&mut pusher, &w, level, &mut events);
+                    assert_eq!(
+                        pushes_to(&events, 2),
+                        ticking,
+                        "the ticking pusher pushes the target iff it ticks: {events:?}"
+                    );
+                }
+                for (kind, ridden, expected) in [
+                    ("minecraft:parrot", false, true),
+                    ("minecraft:horse", false, true),
+                    ("minecraft:horse", true, false),
+                ] {
+                    let mut m = Mob::new(
+                        3,
+                        std::sync::Arc::new(types.types[kind].clone()),
+                        Vec3::new(0.5, 64.0, 0.5),
+                        0.0,
+                    );
+                    m.entity_ticking = false;
+                    if ridden {
+                        m.rider = Some(super::super::equine::Rider::default());
+                    }
+                    assert_eq!(m.pushable(), expected, "{kind} ridden {ridden}");
+                    assert_eq!(
+                        m.seen(None, &crate::items::Items::empty()).pushable,
+                        expected,
+                        "{kind} ridden {ridden}"
+                    );
+                }
+            }),
+            "vanilla data is missing"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -6434,6 +6723,125 @@ mod bed_wake_tests {
             out = Some(m);
         });
         out
+    }
+
+    /// `LivingEntity.tick`: a sleeper's xRot is 0, every tick it stays
+    /// asleep — a pitch held when it lay down does not ride into the bed.
+    #[test]
+    #[ignore = "daily"]
+    fn a_sleeping_villagers_head_pitch_is_zeroed_each_tick() {
+        let build = |world: &mut crate::world::World,
+                     registry: &horizon_world::registry::BlockRegistry| {
+            world.chunks.insert(
+                (0, 0),
+                std::sync::Arc::new(crate::chunk::Chunk::empty(0, 0)),
+            );
+            let stone = registry.default_state("minecraft:stone").unwrap();
+            for x in 0..12 {
+                for z in 0..12 {
+                    world.set(x, 63, z, stone).unwrap();
+                }
+            }
+            let mut bed = registry
+                .state(registry.default_state("minecraft:red_bed").unwrap())
+                .unwrap()
+                .clone();
+            bed.properties.insert("facing".into(), "north".into());
+            bed.properties.insert("occupied".into(), "false".into());
+            for (part, z) in [("head", 0), ("foot", 1)] {
+                bed.properties.insert("part".into(), part.into());
+                world.set(0, 64, z, registry.id(&bed).unwrap()).unwrap();
+            }
+        };
+        let ran = crate::mobs::world::with_built_test_world(&[], build, |w, types| {
+            let types = [(
+                "minecraft:villager".to_owned(),
+                std::sync::Arc::new(types.types["minecraft:villager"].clone()),
+            )]
+            .into_iter()
+            .collect();
+            let input = horizon_core::nbt::parse_snbt(
+                r#"{id:"minecraft:villager",Pos:[0.5d,64.5625d,0.5d],Rotation:[0f,23f],Health:20f,NoAI:1b,NoGravity:1b,PersistenceRequired:1b,sleeping_pos:[I;0,64,0],Motion:[0d,0d,0d]}"#,
+            )
+            .unwrap()
+            .0;
+            let mut m =
+                crate::entity_nbt::mob_from_nbt(&input, &types, 241, Some(w.registry)).unwrap();
+            assert!(super::super::villager::sleeping(&m));
+            assert_eq!(m.head_pitch, 23.0, "loaded looking down");
+            let mut fixture = crate::health::TestLevel::new(0);
+            let mut events = Vec::new();
+            assert!(m.tick(w, &mut fixture.level(), &mut events));
+            assert!(
+                super::super::villager::sleeping(&m),
+                "still asleep in its bed"
+            );
+            assert_eq!(m.head_pitch, 0.0, "the sleeper's xRot is 0");
+        });
+        assert!(ran, "prepared Mob/bed world must actually run");
+    }
+
+    /// `LivingEntity.tick` zeroes the sleeper's xRot after `aiStep`, so a
+    /// look target the tick's look control pitched the sleeping head
+    /// toward does not hold the pitch either.
+    #[test]
+    #[ignore = "daily"]
+    fn an_ai_sleepers_head_pitch_stays_zero_under_a_look_target() {
+        let build = |world: &mut crate::world::World,
+                     registry: &horizon_world::registry::BlockRegistry| {
+            world.chunks.insert(
+                (0, 0),
+                std::sync::Arc::new(crate::chunk::Chunk::empty(0, 0)),
+            );
+            let stone = registry.default_state("minecraft:stone").unwrap();
+            for x in 0..12 {
+                for z in 0..12 {
+                    world.set(x, 63, z, stone).unwrap();
+                }
+            }
+            let mut bed = registry
+                .state(registry.default_state("minecraft:red_bed").unwrap())
+                .unwrap()
+                .clone();
+            bed.properties.insert("facing".into(), "north".into());
+            bed.properties.insert("occupied".into(), "false".into());
+            for (part, z) in [("head", 0), ("foot", 1)] {
+                bed.properties.insert("part".into(), part.into());
+                world.set(0, 64, z, registry.id(&bed).unwrap()).unwrap();
+            }
+        };
+        let ran = crate::mobs::world::with_built_test_world(&[], build, |w, types| {
+            let types = [(
+                "minecraft:villager".to_owned(),
+                std::sync::Arc::new(types.types["minecraft:villager"].clone()),
+            )]
+            .into_iter()
+            .collect();
+            let input = horizon_core::nbt::parse_snbt(
+                r#"{id:"minecraft:villager",Pos:[0.5d,64.5625d,0.5d],Rotation:[0f,0f],Health:20f,NoGravity:1b,PersistenceRequired:1b,sleeping_pos:[I;0,64,0],Motion:[0d,0d,0d]}"#,
+            )
+            .unwrap()
+            .0;
+            let mut m =
+                crate::entity_nbt::mob_from_nbt(&input, &types, 242, Some(w.registry)).unwrap();
+            assert!(super::super::villager::sleeping(&m));
+            assert!(!m.no_ai, "an AI sleeper: its brain and look control run");
+            // A target below and ahead: the tick's look control pitches
+            // the head down toward it.
+            m.look_at([0.5, 60.0, 5.5]);
+            let mut fixture = crate::health::TestLevel::new(0);
+            let mut events = Vec::new();
+            assert!(m.tick(w, &mut fixture.level(), &mut events));
+            assert!(
+                super::super::villager::sleeping(&m),
+                "still asleep in its bed"
+            );
+            assert_eq!(
+                m.head_pitch, 0.0,
+                "the post-aiStep zero wins over the look control"
+            );
+        });
+        assert!(ran, "prepared Mob/bed world must actually run");
     }
 
     #[test]
@@ -7280,6 +7688,42 @@ mod burn_and_rose_tests {
         assert!(ran, "vanilla data is missing");
     }
 
+    /// NaN brightness (an `ambient_light` that overflows to infinity at light
+    /// level 15, where the curve is 1) rejects in `isSunBurnTick` without
+    /// consuming the draw, as the `br > 0.5 && ...` form did: `br <= 0.5`
+    /// would let NaN through to the draw and the ignition.
+    #[test]
+    #[ignore = "daily"]
+    fn nan_brightness_keeps_a_zombie_from_burning_without_a_draw() {
+        let ran = crate::mobs::world::with_built_test_world(
+            &[],
+            build_with("minecraft:powder_snow"),
+            |w, types| {
+                let mut dt = (*w.dimension_type).clone();
+                dt.ambient_light = f32::INFINITY;
+                let mut day = w.clone();
+                day.monsters_burn = true;
+                day.dimension_type = &dt;
+                let mut m = zombie(types);
+                m.position = Vec3::new(3.5, 64.0, 3.5);
+                let eye = (
+                    m.position.x.floor_i32(),
+                    m.eye_y().floor_i32(),
+                    m.position.z.floor_i32(),
+                );
+                assert!(day.brightness(eye.0, eye.1, eye.2).is_nan());
+                assert!(!sun_burn_tick(&mut m, &day));
+                let mut untouched = zombie(types);
+                assert_eq!(
+                    m.random.next_float(),
+                    untouched.random.next_float(),
+                    "no draw consumed"
+                );
+            },
+        );
+        assert!(ran, "vanilla data is missing");
+    }
+
     /// `PowderSnowBlock.entityInside`: a mob that is already burning destroys
     /// the powder snow (`mobGriefing`) and is put out, once, and then no longer
     /// catches fire there in daylight.
@@ -8068,7 +8512,7 @@ mod iron_golem_push_tests {
                 got.push((
                     m.attrs.attack_damage,
                     events.iter().find_map(|e| match e {
-                        MobEvent::AttackPlayer(amount, _)
+                        MobEvent::AttackPlayer(amount, ..)
                         | MobEvent::AttackPlayerWithEffect { amount, .. } => Some(*amount),
                         _ => None,
                     }),

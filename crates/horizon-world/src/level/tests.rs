@@ -117,6 +117,8 @@ pub(crate) struct TestLevel {
     pub disable_rail_duplication: bool,
     /// `server.toml` `[exploits] disable_carpet_duplication`.
     pub disable_carpet_duplication: bool,
+    /// `server.toml` `[exploits] disable_tnt_duplication`.
+    pub disable_tnt_duplication: bool,
 }
 impl TestLevel {
     pub(super) fn new(b: &Behaviours) -> Self {
@@ -177,6 +179,7 @@ impl TestLevel {
             creaking_active: None,
             disable_rail_duplication: false,
             disable_carpet_duplication: false,
+            disable_tnt_duplication: false,
         }
     }
 }
@@ -190,6 +193,9 @@ impl LevelAccess for TestLevel {
     }
     fn disable_carpet_duplication(&self) -> bool {
         self.disable_carpet_duplication
+    }
+    fn disable_tnt_duplication(&self) -> bool {
+        self.disable_tnt_duplication
     }
     fn cake_can_eat(&self, vanilla: bool) -> bool {
         self.cake_asks.set(self.cake_asks.get() + 1);
@@ -595,14 +601,15 @@ fn block_observation_follows_successful_commits_only() {
                 .push(Observation::Block(pos, old, new));
         }
         fn observe_neighbor_changed(
-            &self,
+            &mut self,
             _: &mut Ticks,
             _: BlockPos,
             _: BlockStateId,
             _: BlockId,
             _: bool,
-        ) {
+        ) -> bool {
             self.seen.borrow_mut().push(Observation::Neighbor);
+            false
         }
     }
     let f = fixture();
@@ -686,15 +693,16 @@ fn neighbor_observation_follows_dispatch_order() {
             self.inner.game_time()
         }
         fn observe_neighbor_changed(
-            &self,
+            &mut self,
             _: &mut Ticks,
             pos: BlockPos,
             state: BlockStateId,
             changed: BlockId,
             moved: bool,
-        ) {
+        ) -> bool {
             assert_eq!(self.block_state(pos), state);
             self.seen.borrow_mut().push((pos, state, changed, moved));
+            false
         }
     }
     let f = fixture();
@@ -752,14 +760,15 @@ impl LevelAccess for Asker {
         self.inner.game_time()
     }
     fn observe_neighbor_changed(
-        &self,
+        &mut self,
         _: &mut Ticks,
         pos: BlockPos,
         _: BlockStateId,
         _: BlockId,
         _: bool,
-    ) {
+    ) -> bool {
         self.seen.borrow_mut().push(pos);
+        false
     }
     fn affect_neighbors_after_removal(
         &self,
@@ -1029,14 +1038,15 @@ fn random_tick_hook_can_change_the_block_and_skip_its_own_tick() {
             self.inner.game_time()
         }
         fn observe_neighbor_changed(
-            &self,
+            &mut self,
             _: &mut Ticks,
             _pos: BlockPos,
             _state: BlockStateId,
             _changed: BlockId,
             _moved: bool,
-        ) {
+        ) -> bool {
             self.notified.set(self.notified.get() + 1);
+            false
         }
         fn before_random_tick(
             &mut self,
@@ -1997,9 +2007,11 @@ impl World<'_> {
             face,
             hit,
             inside: false,
-            yaw,
-            pitch,
-            sneaking: false,
+            source: PlacementSource::Player {
+                yaw,
+                pitch,
+                sneaking: false,
+            },
             item: format!("minecraft:{item}"),
             can_use_game_master_blocks: false,
         };
@@ -2700,14 +2712,15 @@ fn a_client_wire_removed_leaves_its_neighbours_alone() {
             self.inner.client_side
         }
         fn observe_neighbor_changed(
-            &self,
+            &mut self,
             _: &mut Ticks,
             pos: BlockPos,
             _: BlockStateId,
             _: BlockId,
             _: bool,
-        ) {
+        ) -> bool {
             self.seen.borrow_mut().push(pos);
+            false
         }
     }
     let w = world!();
@@ -4953,6 +4966,7 @@ fn the_level_chooses_the_state_a_block_is_placed_in() {
         face: Direction,
         item: String,
         sneaking: bool,
+        source: PlacementSource,
         replace_clicked: bool,
         fluid: FluidState,
     }
@@ -4963,6 +4977,7 @@ fn the_level_chooses_the_state_a_block_is_placed_in() {
         block: BlockId,
         /// What it answers for that block.
         answer: Option<Option<BlockStateId>>,
+        source: Option<PlacementSource>,
         asked: RefCell<Vec<Asked>>,
     }
     impl crate::level::BlockEntityNeighbors for Placer {}
@@ -4985,8 +5000,12 @@ fn the_level_chooses_the_state_a_block_is_placed_in() {
         fn emit(&mut self, event: LevelEvent) {
             self.inner.emit(event);
         }
+        fn placement_source(&self, _: &PlacementContext) -> Option<PlacementSource> {
+            self.source
+        }
         fn before_state_for_placement(
             &self,
+            _ticks: &Ticks,
             state: BlockStateId,
             context: &PlacementContext,
             fluid: FluidState,
@@ -4998,7 +5017,8 @@ fn the_level_chooses_the_state_a_block_is_placed_in() {
                 clicked: context.hit_pos,
                 face: context.face,
                 item: context.item.clone(),
-                sneaking: context.sneaking,
+                sneaking: context.sneaking(),
+                source: context.source,
                 replace_clicked: context.replace_clicked,
                 fluid,
             });
@@ -5049,6 +5069,7 @@ fn the_level_chooses_the_state_a_block_is_placed_in() {
         b,
         block: furnace_block,
         answer: Some(Some(facing("east"))),
+        source: None,
         asked: RefCell::new(Vec::new()),
     };
     let mut ticks = Ticks::new(0);
@@ -5061,9 +5082,11 @@ fn the_level_chooses_the_state_a_block_is_placed_in() {
         face: Direction::Up,
         hit: Vec3::new(0.5, 1.0, 0.5),
         inside: false,
-        yaw: 0.0,
-        pitch: 0.0,
-        sneaking: false,
+        source: PlacementSource::Player {
+            yaw: 0.0,
+            pitch: 0.0,
+            sneaking: false,
+        },
         item: "minecraft:furnace".into(),
         can_use_game_master_blocks: false,
     };
@@ -5091,7 +5114,11 @@ fn the_level_chooses_the_state_a_block_is_placed_in() {
     let water = f.registry.default_state("minecraft:water").unwrap();
     level.set_raw(BlockPos::new(0, 1, 0), water);
     ctx.clicked_pos = BlockPos::new(0, 1, 0);
-    ctx.sneaking = true;
+    ctx.source = PlacementSource::Player {
+        yaw: 0.0,
+        pitch: 0.0,
+        sneaking: true,
+    };
     assert_eq!(
         b.state_for_placement(&mut level, &mut ticks, furnace_block, &ctx),
         Some(facing("east"))
@@ -5134,9 +5161,9 @@ fn the_level_chooses_the_state_a_block_is_placed_in() {
         face: Direction::East,
         hit: Vec3::new(3.0, 1.0, 1.5),
         inside: false,
-        yaw: 270.0,
-        pitch: 0.0,
-        sneaking: false,
+        source: PlacementSource::Directional {
+            direction: Direction::East,
+        },
         item: "minecraft:furnace".into(),
         can_use_game_master_blocks: false,
     };
@@ -5155,6 +5182,12 @@ fn the_level_chooses_the_state_a_block_is_placed_in() {
     assert_eq!(pos, front);
     assert_eq!(item, "minecraft:furnace");
     assert!(replace_clicked, "the front block is air: it is replaced");
+    assert_eq!(
+        level.asked.borrow()[0].source,
+        PlacementSource::Directional {
+            direction: Direction::East
+        }
+    );
     // A made-up id is not trusted, nor is another block's state: the block
     // places as vanilla's would.
     level.answer = Some(Some(BlockStateId(u32::MAX)));
@@ -5167,6 +5200,45 @@ fn the_level_chooses_the_state_a_block_is_placed_in() {
         b.state_for_placement(&mut level, &mut ticks, furnace_block, &ctx),
         Some(furnace)
     );
+
+    // A player's item chooses a directional source before target resolution.
+    // The stone cannot be replaced: no offset into the water above it, even
+    // though that would be a valid player placement.
+    level.answer = None;
+    level.source = Some(dispenser.source);
+    ctx.clicked_pos = ground;
+    assert!(!b.block_place_can_place(&mut level, &mut ticks, &ctx));
+    assert_eq!(
+        b.place_block(&mut level, &mut ticks, &ctx),
+        PlaceOutcome::Failed
+    );
+    assert_eq!(level.block_state(BlockPos::new(0, 1, 0)), water);
+    level.asked.borrow_mut().clear();
+    assert_eq!(
+        b.state_for_placement(&mut level, &mut ticks, furnace_block, &ctx),
+        Some(facing("west"))
+    );
+    assert_eq!(asked(&level).1, ground);
+    assert!(!asked(&level).6);
+    assert_eq!(level.asked.borrow()[0].source, dispenser.source);
+
+    // Switching the same click back to player rules permits the offset.
+    level.source = Some(ctx.source);
+    ctx.source = dispenser.source;
+    assert!(b.block_place_can_place(&mut level, &mut ticks, &ctx));
+    let preview = b.placement_preview(&mut level, &mut ticks, &ctx).unwrap();
+    assert_eq!(preview.pos, BlockPos::new(0, 1, 0));
+    assert_eq!(preview.state, furnace);
+
+    // SpeleothemBlock needs a player's vertical view even with valid support.
+    level.source = None;
+    ctx.clicked_pos = preview.pos;
+    ctx.item = "minecraft:pointed_dripstone".into();
+    assert_eq!(
+        b.place_block(&mut level, &mut ticks, &ctx),
+        PlaceOutcome::Failed
+    );
+    assert_eq!(level.block_state(preview.pos), water);
 }
 
 #[test]
@@ -5205,6 +5277,7 @@ fn survive_hooks_answer_for_the_block() {
         }
         fn before_can_survive(
             &self,
+            _ticks: &Ticks,
             _pos: BlockPos,
             state: BlockStateId,
             survives: &mut Option<bool>,
@@ -5255,9 +5328,11 @@ fn survive_hooks_answer_for_the_block() {
             face: Direction::Up,
             hit: horizon_core::geometry::Vec3::new(1.5, 2.0, 1.5),
             inside: false,
-            yaw: 0.0,
-            pitch: 0.0,
-            sneaking: false,
+            source: PlacementSource::Player {
+                yaw: 0.0,
+                pitch: 0.0,
+                sneaking: false,
+            },
             item: item.into(),
             can_use_game_master_blocks: false,
         };
@@ -5325,9 +5400,11 @@ fn a_level_can_answer_what_makes_a_campfire_signal() {
             face: Direction::Up,
             hit: horizon_core::geometry::Vec3::new(0.5, 1.0, 0.5),
             inside: false,
-            yaw: 0.0,
-            pitch: 0.0,
-            sneaking: false,
+            source: PlacementSource::Player {
+                yaw: 0.0,
+                pitch: 0.0,
+                sneaking: false,
+            },
             item: "minecraft:campfire".into(),
             can_use_game_master_blocks: false,
         };
@@ -5764,15 +5841,16 @@ fn a_shulker_lid_updates_the_shapes_and_redstone_of_its_neighbours() {
             self.inner.game_time()
         }
         fn observe_neighbor_changed(
-            &self,
+            &mut self,
             _ticks: &mut Ticks,
             pos: BlockPos,
             state: BlockStateId,
             changed: BlockId,
             moved: bool,
-        ) {
+        ) -> bool {
             assert_eq!(self.block_state(pos), state);
             self.seen.borrow_mut().push((pos, state, changed, moved));
+            false
         }
     }
     let f = fixture();
@@ -5802,6 +5880,141 @@ fn a_shulker_lid_updates_the_shapes_and_redstone_of_its_neighbours() {
         );
     }
 }
+
+#[test]
+#[ignore = "daily"]
+fn observe_neighbor_changed_can_write_blocks_and_bounds_recursion() {
+    struct Writer<'a> {
+        b: &'a Behaviours,
+        inner: TestLevel,
+        target: BlockPos,
+        replacement: BlockStateId,
+        toggle_a: Option<(BlockPos, BlockStateId, BlockStateId)>,
+        toggle_b: Option<(BlockPos, BlockStateId, BlockStateId)>,
+        calls: usize,
+    }
+    impl crate::level::BlockEntityNeighbors for Writer<'_> {}
+    impl LevelAccess for Writer<'_> {
+        fn block_state(&self, pos: BlockPos) -> BlockStateId {
+            self.inner.block_state(pos)
+        }
+        fn set_raw(&mut self, pos: BlockPos, state: BlockStateId) -> Option<BlockStateId> {
+            self.inner.set_raw(pos, state)
+        }
+        fn is_loaded(&self, _pos: BlockPos) -> bool {
+            true
+        }
+        fn random(&mut self) -> &mut LegacyRandom {
+            self.inner.random()
+        }
+        fn game_time(&self) -> i64 {
+            self.inner.game_time()
+        }
+        fn observe_neighbor_changed(
+            &mut self,
+            ticks: &mut Ticks,
+            pos: BlockPos,
+            state: BlockStateId,
+            _changed: BlockId,
+            _moved: bool,
+        ) -> bool {
+            self.calls += 1;
+            if pos == self.target {
+                let replacement = self.replacement;
+                self.b
+                    .set_block(self, ticks, pos, replacement, flags::UPDATE_ALL);
+                return true;
+            }
+            for toggle in [self.toggle_a, self.toggle_b].into_iter().flatten() {
+                if pos == toggle.0 {
+                    let next = if state == toggle.1 {
+                        toggle.2
+                    } else {
+                        toggle.1
+                    };
+                    self.b.set_block(self, ticks, pos, next, flags::UPDATE_ALL);
+                    return true;
+                }
+            }
+            false
+        }
+    }
+    let f = fixture();
+    let b = &f.behaviours;
+    let stone = f.registry.default_state("minecraft:stone").unwrap();
+    let glass = f.registry.default_state("minecraft:glass").unwrap();
+    let glowstone = f.registry.default_state("minecraft:glowstone").unwrap();
+    let redstone = f
+        .registry
+        .default_state("minecraft:redstone_block")
+        .unwrap();
+    let lamp = f.registry.default_state("minecraft:redstone_lamp").unwrap();
+
+    // 1. Immediate block write inside `observe_neighbor_changed` lands in the same tick
+    //    (no scheduled tick) and skips vanilla's handler when `pos` itself was replaced.
+    let target = BlockPos::new(1, 64, 0);
+    let mut level = Writer {
+        b,
+        inner: TestLevel::new(b),
+        target,
+        replacement: glowstone,
+        toggle_a: None,
+        toggle_b: None,
+        calls: 0,
+    };
+    level.inner.set_raw(target, lamp);
+    let mut ticks = Ticks::new(0);
+    b.set_block(
+        &mut level,
+        &mut ticks,
+        BlockPos::new(0, 64, 0),
+        redstone,
+        flags::UPDATE_ALL,
+    );
+    assert_eq!(
+        level.block_state(target),
+        glowstone,
+        "write inside observe_neighbor_changed must take effect immediately without being overwritten by stale vanilla lamp handling"
+    );
+    assert!(
+        !ticks.has_block_tick(target, b.block(lamp)),
+        "no scheduled tick should be queued"
+    );
+
+    // 2. Recursive neighbour writes queue on `updater.added` and stop at `updater.max`.
+    let a = BlockPos::new(10, 64, 0);
+    let c = BlockPos::new(11, 64, 0);
+    let mut level = Writer {
+        b,
+        inner: TestLevel::new(b),
+        target: BlockPos::new(-99, 0, 0),
+        replacement: glowstone,
+        toggle_a: Some((a, glass, stone)),
+        toggle_b: Some((c, glass, stone)),
+        calls: 0,
+    };
+    level.inner.set_raw(a, glass);
+    level.inner.set_raw(c, glass);
+    let mut ticks = Ticks::new(0);
+    ticks.set_max_chained_neighbor_updates(12);
+    b.set_block(
+        &mut level,
+        &mut ticks,
+        BlockPos::new(9, 64, 0),
+        redstone,
+        flags::UPDATE_ALL,
+    );
+    assert!(
+        level.calls > 2,
+        "recursive neighbour writes should chain across adjacent blocks"
+    );
+    assert!(
+        level.calls <= 80,
+        "recursive neighbour writes must stay bounded by updater.max (got {} calls)",
+        level.calls
+    );
+}
+
 #[test]
 #[ignore = "daily"]
 fn piston_rail_duper_respects_disable_rail_duplication() {
@@ -6033,6 +6246,228 @@ fn tnt_duper_works_with_rail_and_carpet_duplication_disabled() {
     assert_eq!(
         primed, 1,
         "TNT entity duper must keep working with rail/carpet duplication disabled"
+    );
+}
+
+#[test]
+#[ignore = "daily"]
+fn piston_tnt_duper_respects_disable_tnt_duplication() {
+    let f = fixture();
+    for disable_dupe in [false, true] {
+        let mut w = World::new(f);
+        w.level.disable_tnt_duplication = disable_dupe;
+        let base = BlockPos::new(0, 2, 0);
+        let piston = w.id("sticky_piston", &[("facing", "east")]);
+        let slime = w.id("slime_block", &[]);
+        let tnt = w.id("tnt", &[]);
+        let torch = w.id("wall_torch", &[("facing", "north")]);
+        let power = w.id("redstone_block", &[]);
+        w.put(base, piston);
+        w.put(base.offset(1, 0, 0), slime);
+        w.put(base.offset(2, 0, 0), slime);
+        w.put(base.offset(2, -1, 0), slime);
+        w.put(base.offset(2, -1, -1), tnt);
+        w.put(base.offset(2, 0, -1), torch);
+        w.put(base.offset(2, -1, -2), power);
+        w.put(base.offset(-1, 0, 0), power);
+        f.behaviours.handle_neighbor_changed(
+            &mut w.level,
+            &mut w.ticks,
+            base,
+            f.behaviours.block(power),
+        );
+        w.ticks.begin_handling_tick();
+        f.behaviours.run_block_events(&mut w.level, &mut w.ticks);
+        w.ticks.end_handling_tick();
+        for _ in 0..10 {
+            w.level.time += 1;
+            f.behaviours.tick_block_entities(&mut w.level, &mut w.ticks);
+        }
+        let tnt_block = w.b().block(tnt);
+        let placed = w
+            .level
+            .blocks
+            .values()
+            .filter(|&&s| w.b().block(s) == tnt_block)
+            .count();
+        let primed = w
+            .level
+            .events
+            .iter()
+            .filter(|e| matches!(e, LevelEvent::PrimeTnt { .. }))
+            .count();
+        if !disable_dupe {
+            assert_eq!(
+                w.get(base.offset(3, -1, -1)),
+                tnt,
+                "vanilla TNT duplication stays intact when disable_tnt_duplication = false"
+            );
+            assert_eq!((placed, primed), (1, 1));
+        } else {
+            assert_eq!(
+                w.get(base.offset(3, -1, -1)),
+                w.b().air(),
+                "moving TNT copy must be cancelled when disable_tnt_duplication = true"
+            );
+            assert!(
+                w.level.sent_block_updates.contains(&base.offset(3, -1, -1)),
+                "cancelled moving TNT target must sync to remote clients"
+            );
+            assert_eq!(
+                (placed, primed),
+                (0, 1),
+                "total TNT must be conserved when disable_tnt_duplication = true (placed={placed}, primed={primed})"
+            );
+        }
+    }
+
+    // Early-cancellation path: TNT is primed by an earlier iteration of `to_push.rev()` before
+    // its own `moving_piston` is placed, so `target` stays air and must still call
+    // `send_block_updated(target)` to clear client-side piston-event prediction.
+    let mut w = World::new(f);
+    w.level.disable_tnt_duplication = true;
+    let base = BlockPos::new(0, 4, 0);
+    let piston = w.id("sticky_piston", &[("facing", "east")]);
+    let slime = w.id("slime_block", &[]);
+    let tnt = w.id("tnt", &[]);
+    let torch = w.id("wall_torch", &[("facing", "south")]);
+    let power = w.id("redstone_block", &[]);
+    w.put(base, piston);
+    w.put(base.offset(1, 0, 0), slime);
+    w.put(base.offset(1, -1, 0), tnt);
+    w.put(base.offset(1, -2, 0), power);
+    w.put(base.offset(1, 0, -1), slime);
+    w.put(base.offset(1, 0, -2), slime);
+    w.put(base.offset(1, -1, -2), slime);
+    w.put(base.offset(0, -1, -2), slime);
+    w.put(base.offset(1, -1, -1), torch);
+    w.put(base.offset(-1, 0, 0), power);
+    f.behaviours.handle_neighbor_changed(
+        &mut w.level,
+        &mut w.ticks,
+        base,
+        f.behaviours.block(power),
+    );
+    w.ticks.begin_handling_tick();
+    f.behaviours.run_block_events(&mut w.level, &mut w.ticks);
+    w.ticks.end_handling_tick();
+    for _ in 0..10 {
+        w.level.time += 1;
+        f.behaviours.tick_block_entities(&mut w.level, &mut w.ticks);
+    }
+    let early_target = base.offset(2, -1, 0);
+    assert_eq!(w.get(early_target), w.b().air());
+    assert!(
+        w.level.sent_block_updates.contains(&early_target),
+        "early-cancelled TNT target must call send_block_updated for client sync"
+    );
+    let primed = w
+        .level
+        .events
+        .iter()
+        .filter(|e| matches!(e, LevelEvent::PrimeTnt { .. }))
+        .count();
+    assert_eq!(primed, 1);
+
+    // Deletion-loop priming path: a pushed neighbor removed earlier in `delete_after`
+    // triggers `affect_neighbors_after_removal` while a powered observer still powers the TNT,
+    // priming the TNT mid-deletion-loop.
+    for disable_dupe in [false, true] {
+        let mut w = World::new(f);
+        w.level.disable_tnt_duplication = disable_dupe;
+        let base = BlockPos::new(0, 2, 0);
+        let piston = w.id("sticky_piston", &[("facing", "east")]);
+        let slime = w.id("slime_block", &[]);
+        let tnt = w.id("tnt", &[]);
+        let rod = w.id("lightning_rod", &[("facing", "up"), ("powered", "true")]);
+        let observer = w.id("observer", &[("facing", "north"), ("powered", "true")]);
+        let power = w.id("redstone_block", &[]);
+        w.put(base, piston);
+        w.put(base.offset(1, 0, 0), slime);
+        w.put(base.offset(2, 0, 0), slime);
+        w.put(base.offset(2, 1, 0), slime);
+        w.put(base.offset(2, -1, 0), slime);
+        w.put(base.offset(2, -1, -1), tnt);
+        w.put(base.offset(2, 1, -1), rod);
+        w.put(base.offset(2, -1, -2), observer);
+        w.put(base.offset(-1, 0, 0), power);
+        f.behaviours.handle_neighbor_changed(
+            &mut w.level,
+            &mut w.ticks,
+            base,
+            f.behaviours.block(power),
+        );
+        w.ticks.begin_handling_tick();
+        f.behaviours.run_block_events(&mut w.level, &mut w.ticks);
+        w.ticks.end_handling_tick();
+        for _ in 0..10 {
+            w.level.time += 1;
+            f.behaviours.tick_block_entities(&mut w.level, &mut w.ticks);
+        }
+        let target = base.offset(3, -1, -1);
+        let tnt_block = w.b().block(tnt);
+        let placed = w
+            .level
+            .blocks
+            .values()
+            .filter(|&&s| w.b().block(s) == tnt_block)
+            .count();
+        let primed = w
+            .level
+            .events
+            .iter()
+            .filter(|e| matches!(e, LevelEvent::PrimeTnt { .. }))
+            .count();
+        if !disable_dupe {
+            assert_eq!(w.get(target), tnt);
+            assert_eq!((placed, primed), (1, 1));
+        } else {
+            assert_eq!(w.get(target), w.b().air());
+            assert!(w.level.sent_block_updates.contains(&target));
+            assert_eq!((placed, primed), (0, 1));
+        }
+    }
+
+    // Normal TNT priming via redstone stays unaffected when disable_tnt_duplication = true.
+    let mut w = World::new(f);
+    w.level.disable_tnt_duplication = true;
+    let tnt = w.id("tnt", &[]);
+    let power = w.id("redstone_block", &[]);
+    let tnt_pos = BlockPos::new(0, 2, 0);
+    w.set(tnt_pos, tnt);
+    w.set(tnt_pos.offset(1, 0, 0), power);
+    assert_eq!(w.get(tnt_pos), w.b().air());
+    let primed = w
+        .level
+        .events
+        .iter()
+        .filter(|e| matches!(e, LevelEvent::PrimeTnt { pos, .. } if *pos == tnt_pos))
+        .count();
+    assert_eq!(primed, 1, "normal redstone TNT priming must still work");
+
+    // Normal pushing of an unprimed TNT block stays unaffected when disable_tnt_duplication = true.
+    let mut w = World::new(f);
+    w.level.disable_tnt_duplication = true;
+    let piston = w.id("piston", &[("facing", "east")]);
+    let tnt = w.id("tnt", &[]);
+    let power = w.id("redstone_block", &[]);
+    w.set(BlockPos::new(0, 2, 0), piston);
+    w.set(BlockPos::new(1, 2, 0), tnt);
+    w.set(BlockPos::new(-1, 2, 0), power);
+    for _ in 0..6 {
+        w.full_tick();
+    }
+    assert_eq!(
+        w.get(BlockPos::new(2, 2, 0)),
+        tnt,
+        "unprimed TNT must still move normally when pushed by a piston"
+    );
+    assert!(
+        !w.level
+            .events
+            .iter()
+            .any(|e| matches!(e, LevelEvent::PrimeTnt { .. })),
+        "pushing unprimed TNT must not prime it"
     );
 }
 

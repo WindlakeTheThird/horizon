@@ -4,6 +4,39 @@ use super::*;
 use winit::event::MouseButton;
 
 impl Game<'_> {
+    /// Opens the player's own inventory (`Screen::Creative` in creative mode,
+    /// `Screen::Inventory` otherwise), refreshing creative tabs and saved
+    /// hotbars when creative.
+    pub(super) fn open_player_inventory(&mut self) {
+        self.open_player_inventory_inner(false);
+    }
+
+    /// Direct variant for `ScreenOpening::Vanilla(ScreenTarget::Inventory)`:
+    /// closes any open server/container menu first and applies the inventory
+    /// screen without re-firing `screen_opening`.
+    pub(super) fn open_player_inventory_direct(&mut self) {
+        self.close_container();
+        self.open_player_inventory_inner(true);
+    }
+
+    fn open_player_inventory_inner(&mut self, direct: bool) {
+        if self.creative {
+            if direct {
+                self.apply_screen_with_mod_book(Screen::Creative, None);
+            } else {
+                self.set_screen(Screen::Creative);
+            }
+            self.refresh_creative_tabs();
+            self.creative_screen.reopen();
+            self.refresh_saved_hotbars();
+        } else if direct {
+            self.apply_screen_with_mod_book(Screen::Inventory, None);
+        } else {
+            self.set_screen(Screen::Inventory);
+        }
+        self.capture(false);
+    }
+
     /// A key press while a world is open (keyboard or control socket). `key`
     /// is the vanilla default the pressed mapping translates to, `raw` the
     /// physical key as pressed (the same where the caller had no window key):
@@ -35,9 +68,8 @@ impl Game<'_> {
             }
             return Ok(false);
         }
-        if self.sort_key_press(key)
-            || horizon_client::keybinds::key_name(key)
-                .is_some_and(|name| self.hud_editor_key_press(name))
+        if horizon_client::keybinds::key_name(key)
+            .is_some_and(|name| self.hud_editor_key_press(name))
         {
             return Ok(false);
         }
@@ -49,7 +81,7 @@ impl Game<'_> {
         }
         match key {
             KeyCode::Escape => match self.screen {
-                Screen::EmoteWheel => self.close_emote_wheel(None),
+                Screen::Overlay(_) => self.overlay_escape(),
                 Screen::Options => self.options_key(KeyCode::Escape, None)?,
                 Screen::Playing => {
                     if self.replay.playing() && self.captured {
@@ -180,24 +212,9 @@ impl Game<'_> {
                 self.release_use_for_keybind_screen();
             }
             KeyCode::KeyL if self.screen == Screen::Advancements => self.close_advancements(),
-            // key.emote (Horizon's): the emote wheel, a tap again closes it.
-            KeyCode::KeyB if self.screen == Screen::Playing && super::cosmetics::enabled() => {
-                self.open_emote_wheel();
-            }
-            KeyCode::KeyB if self.screen == Screen::EmoteWheel => self.close_emote_wheel(None),
-            KeyCode::Digit1
-            | KeyCode::Digit2
-            | KeyCode::Digit3
-            | KeyCode::Digit4
-            | KeyCode::Digit5
-            | KeyCode::Digit6
-            | KeyCode::Digit7
-            | KeyCode::Digit8
-                if self.screen == Screen::EmoteWheel =>
-            {
-                let slot = (key as u32).wrapping_sub(KeyCode::Digit1 as u32) as usize;
-                self.close_emote_wheel(Some(slot));
-            }
+            // A registered overlay screen takes its trigger key (opening it
+            // from play, its own key while open) and the digit keys while open.
+            _ if self.overlay_key(key) => {}
             // key.quickActions: only open if a datapack provides dialog actions.
             KeyCode::KeyG if self.screen == Screen::Playing => {
                 if self.has_quick_actions() {
@@ -231,15 +248,7 @@ impl Game<'_> {
                         if self.tutorial.open_inventory() {
                             self.persist_tutorial_step();
                         }
-                        if self.creative {
-                            self.set_screen(Screen::Creative);
-                            self.refresh_creative_tabs();
-                            self.creative_screen.reopen();
-                            self.refresh_saved_hotbars();
-                        } else {
-                            self.set_screen(Screen::Inventory);
-                        }
-                        self.capture(false);
+                        self.open_player_inventory();
                     }
                 }
                 Screen::Creative => {

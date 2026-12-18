@@ -652,7 +652,7 @@ impl Game<'_> {
             "trident" => {
                 // TridentItem.use: not about to break, and Riptide needs water or rain.
                 let riptide = stack.enchantment_level("minecraft:riptide") > 0;
-                if stack.damage >= self.trident_max_damage(&stack).saturating_sub(1)
+                if self.trident_next_damage_will_break(&stack)
                     || (riptide && !self.in_water_or_rain())
                 {
                     return None;
@@ -732,7 +732,6 @@ mod target_tests {
     fn primed_tnt_prompts_to_attack_without_an_entity_use() {
         with_client_game(|game| {
             game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 3.5)).unwrap());
-            game.entity_reach = 3.0;
             game.yaw = 0.0;
             game.pitch = 0.0;
             game.add_primed_tnt(BlockPos::new(0, 65, 5), 0.0, 80, None, None);

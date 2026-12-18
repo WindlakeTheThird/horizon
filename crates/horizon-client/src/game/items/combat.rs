@@ -15,7 +15,7 @@ use horizon_client::{
     particles::{ParticleOptions, ParticleType},
     text::{ClickEvent, Style, Text},
 };
-use horizon_core::random::RandomSource;
+use horizon_core::{geometry::Aabb, random::RandomSource};
 
 /// `EntityEvent.DROWN_PARTICLES`: broadcast with the drowning damage.
 pub(super) const DROWN_EVENT: i8 = 67;
@@ -211,6 +211,10 @@ pub(super) struct CombatTracker {
     /// blast leaves it out (`getEntities(source, box)`). A source guessed
     /// from the mobs near the centre is still hurt: it may be a bystander.
     pub(super) explosion_source_named: bool,
+    /// `explosion_source`'s bounds, carried from its `ExplosionSource`
+    /// event: the mob may be out of the list by blast time, and the blast
+    /// event's border check (`Warden.canTargetEntity`) still reads them.
+    pub(super) explosion_source_bounds: Option<Aabb>,
     /// The entity list a listening `explosion_detonate` left behind, in the
     /// order the blast visits it: the listeners took the spared entities out
     /// and may have added others. `None` when no mod listened, and the walks
@@ -1516,14 +1520,17 @@ impl Game<'_> {
         amount: f32,
         source: horizon_client::mobs::Damage,
     ) -> bool {
+        let weapon = match source.attacker {
+            Some(Who::Mob(id)) => self.mob_weapon_snapshot(id),
+            _ => None,
+        };
         let hurt = self.mob_hits_mob(target, amount, source);
         if hurt {
-            self.mob_post_attack(
-                target,
-                source.attacker,
-                None,
-                Some(super::creatures::damage_type(source.kind, false)),
-            );
+            let damage_type = super::creatures::damage_type(source.kind, false);
+            self.mob_post_attack(target, source.attacker, None, Some(damage_type));
+            if let Some(attacker) = weapon {
+                self.mob_weapon_post_attack_on_mob(attacker, target, damage_type);
+            }
         }
         hurt
     }
@@ -1847,6 +1854,7 @@ mod guest_hit_tests {
             let from = [1.5, 100.0, 0.5];
             let hits = [
                 MobEvent::AttackPlayerWithEffect {
+                    attacker: 5,
                     amount: 2.0,
                     from,
                     effect: "minecraft:poison",

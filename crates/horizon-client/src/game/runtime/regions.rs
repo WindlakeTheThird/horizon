@@ -3216,7 +3216,12 @@ impl Game<'_> {
         // exit searches and landings can claim and load the sections they wait on.
         let mut anchors = self.level_anchors();
         anchors.extend(self.portal_ticket_areas());
-        anchors.extend(self.spawn_wait.iter().map(|&c| (c, 1)));
+        anchors.extend(
+            self.spawn_wait
+                .iter()
+                .filter(|&&(dim, _)| dim == self.dim)
+                .map(|&(_, chunk)| (chunk, 1)),
+        );
         anchors.extend(self.server_trip_anchors());
         for &((x, z), r) in &anchors {
             seen = seen.wrapping_add(mix(x, z).rotate_left(23) ^ u64::from(r as u32));
@@ -4995,6 +5000,48 @@ pub(super) mod tests {
 
     #[test]
     #[ignore = "daily"]
+    fn a_resident_region_refreshes_template_hits_and_misses_after_reload() {
+        crate::game::region_teleport_tests::on_server_stack(|| {
+            region_of_two_far_players(|region, mut home, _, _| {
+                let root = tempfile::tempdir().unwrap();
+                home.world_root = root.path().to_owned();
+                home.reload_datapacks(false, &[]).unwrap();
+                region.copy_world_settings_from(&home);
+                let house = "minecraft:village/plains/houses/plains_small_house_7";
+                assert!(region.template_entry(house).is_some());
+                assert!(region.template_entry("example:probe").is_none());
+
+                // Keep this same region out through both publications. A new
+                // file on disk alone must not undo the cached miss.
+                let pack = root.path().join("datapacks/templates");
+                let dir = pack.join("data/example/structure");
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(
+                    pack.join("pack.mcmeta"),
+                    r#"{"pack":{"description":"Templates"},
+                        "filter":{"block":[{"path":"^structure/.*[.]nbt$"}]}}"#,
+                )
+                .unwrap();
+                home.reload_datapacks(true, &[]).unwrap();
+                assert!(region.template_entry(house).is_none());
+                assert!(region.template_entry("example:probe").is_none());
+                std::fs::copy(
+                    home.options.resources.join(
+                        "data/minecraft/structure/village/plains/houses/plains_small_house_7.nbt",
+                    ),
+                    dir.join("probe.nbt"),
+                )
+                .unwrap();
+                assert!(region.template_entry("example:probe").is_none());
+                home.reload_datapacks(true, &[]).unwrap();
+                assert!(region.template_entry("example:probe").is_some());
+                assert!(region.template_entry(house).is_none());
+            });
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
     fn a_regions_time_weather_and_rules_are_the_global_ticks_and_its_changes_reach_every_region() {
         crate::game::region_teleport_tests::on_server_stack(|| {
             use super::super::global_tick::Change;
@@ -5889,6 +5936,7 @@ pub(super) mod tests {
                 needs_sync: false,
                 stuck: Vec3::ZERO,
                 was_touching_water: false,
+                support: Default::default(),
                 size_answer: None,
             };
             game.dropped.push(item);
@@ -6047,6 +6095,8 @@ pub(super) mod tests {
                             custom_name: None,
                             custom_name_visible: false,
                             mount: None,
+                            vehicle_order: 0,
+                            boarding_cooldown: 0,
                             attachment_lifetime: Default::default(),
                             base: Default::default(),
                         });
@@ -6098,7 +6148,7 @@ pub(super) mod tests {
                     spare.streaming.extra.push(((1, 2), 1));
                     spare
                         .mod_container_viewers
-                        .insert(("minecraft:overworld", (1, 2, 3)), 1);
+                        .insert(("minecraft:overworld", (1, 2, 3)), (1, 5));
                     spare
                         .persist
                         .live
@@ -6795,6 +6845,7 @@ pub(super) mod tests {
                 needs_sync: false,
                 stuck: Vec3::ZERO,
                 was_touching_water: false,
+                support: Default::default(),
                 size_answer: None,
             }
         }
@@ -7001,6 +7052,7 @@ pub(super) mod tests {
                     needs_sync: false,
                     stuck: Vec3::ZERO,
                     was_touching_water: false,
+                    support: Default::default(),
                     size_answer: None,
                 };
                 a.dropped.push(make_item(higher_item_id, 4.5));
@@ -7160,6 +7212,8 @@ pub(super) mod tests {
                             custom_name: None,
                             custom_name_visible: false,
                             mount: None,
+                            vehicle_order: 0,
+                            boarding_cooldown: 0,
                             attachment_lifetime: Default::default(),
                             base: Default::default(),
                         });
@@ -7282,6 +7336,7 @@ pub(super) mod tests {
                     needs_sync: false,
                     stuck: Vec3::ZERO,
                     was_touching_water: false,
+                    support: Default::default(),
                     size_answer: None,
                 };
 
@@ -7461,6 +7516,7 @@ pub(super) mod tests {
                     needs_sync: false,
                     stuck: Vec3::ZERO,
                     was_touching_water: false,
+                    support: Default::default(),
                     size_answer: None,
                 });
 

@@ -242,6 +242,11 @@ pub(super) struct AdvState {
     pub(super) quiet: bool,
     /// The inventory last seen by `inventory_changed`.
     pub(super) last_inventory: Option<u64>,
+    /// Components hashed for `last_inventory`, with their hash: a few per slot, most recent first, so the
+    /// stacks of the players a LAN host acts for in turn each keep theirs. The `Weak` keeps the allocation
+    /// alive, so a matching address names those exact components: while a `Weak` is held, `Arc::make_mut`
+    /// moves written components to a new allocation, and only components at a new address are hashed.
+    component_hashes: Vec<(std::sync::Weak<horizon_items::item_data::StackData>, u64)>,
     /// `ServerPlayer.levitationStartPos` and `levitationStartTime`.
     pub(super) levitation: Option<([f64; 3], u64)>,
     /// The fall, lava ride, Nether trip, blast and effects `tick_marks` follows.
@@ -1107,6 +1112,7 @@ impl Game<'_> {
             kind: b.entity_type(),
             position: [b.position.x, b.position.y, b.position.z],
             on_ground: b.on_ground,
+            supporting_block: b.support.supporting_block.map(|p| [p.x, p.y, p.z]),
             passengers: self
                 .mobs
                 .iter()
@@ -1124,11 +1130,37 @@ impl Game<'_> {
         }
     }
     /// A dropped item as the predicates see it.
+    /// A projectile (an arrow, a thrown item, a fireball, a trident) as an
+    /// entity predicate sees it: `kind` at `at`, with its compound from `nbt`
+    /// (`NbtPredicate.getEntityTagToCompare`: the entity's `saveWithoutId`)
+    /// only while a criterion may test `nbt`.
+    pub(in crate::game) fn projectile_view(
+        &mut self,
+        kind: &str,
+        at: Vec3,
+        nbt: impl FnOnce(&mut Self) -> Option<horizon_core::nbt::Tag>,
+    ) -> EntityView {
+        // The tree decides whether any criterion tests `nbt`: load it first,
+        // or the first hit after joining finds it empty and skips the compound.
+        self.load_advancements();
+        let nbt = if self.adv.tree.tests_nbt() {
+            nbt(self)
+        } else {
+            None
+        };
+        EntityView {
+            kind: kind.into(),
+            position: [at.x, at.y, at.z],
+            nbt,
+            ..Default::default()
+        }
+    }
     pub(super) fn item_entity_view(&self, e: &horizon_client::entities::ItemEntity) -> EntityView {
         EntityView {
             kind: "minecraft:item".into(),
             position: [e.position.x, e.position.y, e.position.z],
             on_ground: e.on_ground,
+            supporting_block: e.support.supporting_block.map(|p| [p.x, p.y, p.z]),
             on_fire: e.fire_ticks > 0,
             in_water: e.was_touching_water,
             tick_count: Some(e.ticks as i32),
@@ -1851,13 +1883,43 @@ impl Game<'_> {
     pub(super) fn check_inventory_trigger(&mut self) {
         use std::hash::{Hash, Hasher};
         let mut h = horizon_core::fast_hash::FxHasher::default();
-        for s in self
+        let memo = &mut self.adv.component_hashes;
+        for (i, s) in self
             .inventory
             .iter()
             .chain(self.armor.iter())
             .chain(std::iter::once(&self.offhand))
+            .enumerate()
         {
-            s.as_ref().map(|s| (&s.item, s.count)).hash(&mut h);
+            // `AbstractContainerMenu.triggerSlotListeners` fires when a slot no
+            // longer `ItemStack.matches` what it last saw: the item, the count or
+            // any component (the damage, a name, enchantments...). Components are
+            // hashed only when their allocation is new to `component_hashes`:
+            // unchanged ones cost a pointer comparison, not a walk through a
+            // shulker box's contents, every tick.
+            s.as_ref()
+                .map(|s| {
+                    let components = s.extra.as_ref().map(|data| {
+                        const WAYS: usize = 4;
+                        if memo.len() < (i + 1) * WAYS {
+                            memo.resize_with((i + 1) * WAYS, Default::default);
+                        }
+                        let ways = &mut memo[i * WAYS..(i + 1) * WAYS];
+                        let at = ways
+                            .iter()
+                            .position(|(seen, _)| std::ptr::eq(seen.as_ptr(), Arc::as_ptr(data)))
+                            .unwrap_or_else(|| {
+                                let mut c = horizon_core::fast_hash::FxHasher::default();
+                                data.hash(&mut c);
+                                ways[WAYS - 1] = (Arc::downgrade(data), c.finish());
+                                WAYS - 1
+                            });
+                        ways[..=at].rotate_right(1);
+                        ways[0].1
+                    });
+                    (&s.item, s.count, s.damage, components)
+                })
+                .hash(&mut h);
         }
         let key = h.finish();
         if self.adv.last_inventory == Some(key) {

@@ -50,6 +50,14 @@
   {
     "package": "horizon-client",
     "target": "lib",
+    "test": "game::creative_catalog_tests::compiled_wasm_creative_catalog_game_dispatch",
+    "path": "crates/horizon-client/src/game/modding/creative_catalog_tests.rs",
+    "reason": "requires prepared resources and compiled HORIZON_WASM_FIXTURE/HORIZON_WASM_STD",
+    "rationale": "The wasm-fixture runner requires separately supplied HORIZON_WASM_FIXTURE and HORIZON_WASM_STD from this tree. The native case uses only prepared resources and runs in the daily shard."
+  },
+  {
+    "package": "horizon-client",
+    "target": "lib",
     "test": "game::creatures::mob_islands::tests::a_fast_mob_joins_only_the_herds_its_bound_reaches",
     "path": "crates/horizon-client/src/game/creatures/mob_islands.rs",
     "reason": "needs the upstream-parallel-mobs feature and prepared resources",
@@ -346,6 +354,14 @@
   {
     "package": "horizon-client",
     "target": "lib",
+    "test": "game::natural_spawning::parallel::tests::a_lane_reads_the_worlds_biome_tags",
+    "path": "crates/horizon-client/src/game/mobs/natural_spawning/parallel.rs",
+    "reason": "needs the upstream-parallel-mobs feature and prepared resources",
+    "rationale": "Compiled only with the upstream-parallel-mobs feature, which no daily shard builds; explicit manual runner by-hand in tools/ci/ignored-tests/manual-horizon-client-parallel-mobs.txt. Not selected by daily shards."
+  },
+  {
+    "package": "horizon-client",
+    "target": "lib",
     "test": "game::natural_spawning::parallel::tests::the_second_of_two_proposals_over_a_players_cap_is_dropped",
     "path": "crates/horizon-client/src/game/mobs/natural_spawning/parallel.rs",
     "reason": "needs the upstream-parallel-mobs feature and prepared resources",
@@ -454,6 +470,14 @@
     "path": "crates/horizon-client/src/game/items/special_attack_fixture.rs",
     "reason": "needs prepared resources and HORIZON_SPECIAL_ATTACK_CASES=INPUT,OUTPUT",
     "rationale": "Existing separately supplied input HORIZON_SPECIAL_ATTACK_CASES in tools/ci/ignored-tests/harness-inputs.txt; its dedicated workflow/harness must supply this input, which ordinary prepared resources do not contain. needs prepared resources and HORIZON_SPECIAL_ATTACK_CASES=INPUT,OUTPUT"
+  },
+  {
+    "package": "horizon-client",
+    "target": "lib",
+    "test": "game::server_travel::tests::end_portal_vehicle_credits_gate_matches_vanilla_can_teleport",
+    "path": "crates/horizon-client/src/game/world/server_travel.rs",
+    "reason": "needs explicit HORIZON_TEST_RESOURCES and HORIZON_CAN_TELEPORT_REFERENCE",
+    "rationale": "Existing separately supplied input HORIZON_CAN_TELEPORT_REFERENCE in tools/ci/ignored-tests/harness-inputs.txt; its dedicated workflow/harness must supply this input, which ordinary prepared resources do not contain. needs explicit HORIZON_TEST_RESOURCES and HORIZON_CAN_TELEPORT_REFERENCE"
   },
   {
     "package": "horizon-client",

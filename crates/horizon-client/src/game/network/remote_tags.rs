@@ -57,6 +57,7 @@ impl Game<'_> {
     /// enchant answers only after the tags, rebound parts and tag listeners are published.
     pub(super) fn install_remote_tags(&mut self) {
         if mod_api::__private::mods().is_empty() {
+            self.resolve_enchantment_answers();
             self.resolve_enchant_particles();
             return;
         }
@@ -67,6 +68,8 @@ impl Game<'_> {
             r.tags = None;
             r.has_item_tags = false;
             self.refresh_recipe_property_context();
+            self.resolve_enchantment_answers();
+            self.resolve_enchant_particles();
             return;
         }
         let has_item_tags = r.registries.tags.contains_key("minecraft:item");
@@ -124,6 +127,7 @@ impl Game<'_> {
         self.announce_data_bound(mod_api::TagsUpdateCause::ClientPacketReceived {
             integrated_server: self.integrated.is_some(),
         });
+        self.resolve_enchantment_answers();
         self.resolve_enchant_particles();
     }
 }
@@ -414,7 +418,7 @@ mod tests {
                     anim::setup(mob, &anim::state(mob, 0.0), &mut poses, &Default::default());
                     poses.get("left_arm")[3]
                 };
-                game.tick_remote_arm_poses();
+                game.extract_remote_arm_poses();
                 assert_eq!(arm(&game.mobs[i]), -0.9);
 
                 // Replacing the tag changes an already equipped stack's pose.
@@ -427,12 +431,12 @@ mod tests {
                     )],
                 )))
                 .unwrap();
-                game.tick_remote_arm_poses();
+                game.extract_remote_arm_poses();
                 assert_eq!(arm(&game.mobs[i]), 0.0);
                 game.mobs[i]
                     .extra
                     .set_slot_id(OFFHAND, Some("minecraft:emerald".into()));
-                game.tick_remote_arm_poses();
+                game.extract_remote_arm_poses();
                 assert_eq!(arm(&game.mobs[i]), -0.9);
                 game.mobs[i].extra.set_slot_stack(
                     OFFHAND,
@@ -441,7 +445,7 @@ mod tests {
                         0,
                     )),
                 );
-                game.tick_remote_arm_poses();
+                game.extract_remote_arm_poses();
                 assert_eq!(arm(&game.mobs[i]), 0.0);
             });
         });

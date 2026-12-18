@@ -113,6 +113,10 @@ pub struct Metadata {
     pub light_colors: Vec<horizon_shader_api::manifest::LightColor>,
     /// `[[entity_materials]]`, for `EntityInput.entity_material`.
     pub entity_materials: Vec<horizon_shader_api::manifest::EntityMaterial>,
+    /// `[[biomes]]`, for `frame.biome_key`.
+    biomes: Vec<horizon_shader_api::manifest::BiomeEntry>,
+    // A newly installed pack gets fresh metadata, even when reloading the same pack.
+    last_biome_key: Option<(String, u32)>,
 }
 
 impl Metadata {
@@ -122,12 +126,31 @@ impl Metadata {
             particle_lights: report.manifest.particle_lights.clone(),
             light_colors: report.manifest.lights.clone(),
             entity_materials: report.manifest.entity_materials.clone(),
+            biomes: report.manifest.biomes.clone(),
+            last_biome_key: None,
         }
+    }
+
+    pub(super) fn biome_key(&mut self, name: Option<&str>) -> u32 {
+        let Some(name) = name else {
+            return 0;
+        };
+        if self.biomes.is_empty() {
+            return 0;
+        }
+        if let Some((cached_name, key)) = &self.last_biome_key
+            && cached_name == name
+        {
+            return *key;
+        }
+        let key = horizon_shader_api::manifest::biome_key(&self.biomes, name);
+        self.last_biome_key = Some((name.to_owned(), key));
+        key
     }
 }
 
 /// Whether the option `id` (a bool, or a number above 0) is on, or there is none to ask.
-fn option_on(constants: &[(String, f64)], id: Option<&String>) -> bool {
+pub(super) fn option_on(constants: &[(String, f64)], id: Option<&String>) -> bool {
     id.is_none_or(|id| {
         constants
             .iter()
@@ -136,33 +159,65 @@ fn option_on(constants: &[(String, f64)], id: Option<&String>) -> bool {
     })
 }
 
-/// Whether a stage of the pack reads the world before translucent terrain (`opaque_depth`,
-/// `opaque_color`), including reads through functions called by a stage.
-fn reads_opaque(stages: &[CheckedStage], post_opaque: bool) -> bool {
-    let reads = |s: &CheckedStage, function: naga::Handle<naga::Function>| {
+/// Whether this stage reads the world before translucent terrain, including
+/// reads through functions called by the stage.
+fn reads_opaque(s: &CheckedStage) -> bool {
+    let reads = |function: naga::Handle<naga::Function>| {
         s.module
             .global_variables
             .iter()
             .filter(|(_, g)| matches!(g.name.as_deref(), Some("opaque_depth" | "opaque_color")))
             .any(|(global, _)| !s.info[function][global].is_empty())
     };
-    stages
+    s.module
+        .functions
         .iter()
-        .filter(|s| {
-            s.kind == StageKind::Material
-                || (post_opaque && matches!(s.kind, StageKind::Post | StageKind::Compute))
+        .filter(|(_, f)| {
+            f.name.as_deref() == Some(s.kind.function())
+                || (s.kind == StageKind::Material && f.name.as_deref() == Some("displacement"))
         })
-        .any(|s| {
-            s.module
-                .functions
-                .iter()
-                .filter(|(_, f)| {
-                    f.name.as_deref() == Some(s.kind.function())
-                        || (s.kind == StageKind::Material
-                            && f.name.as_deref() == Some("displacement"))
-                })
-                .any(|(function, _)| reads(s, function))
-        })
+        .any(|(function, _)| reads(function))
+}
+
+/// Opaque copies and the post chain's ray entity layer are needed only for
+/// active readers. Material and entity ray pipelines have their own scene shapes.
+fn frame_inputs(report: &Report, constants: &[(String, f64)]) -> (bool, bool) {
+    let mut active = super::native_post::kept::active_stage(&report.manifest, constants);
+    let mut opaque = false;
+    let mut entities = false;
+    for stage in report.stages.iter().filter(|s| active(s)) {
+        if stage.kind == StageKind::Material
+            || (report.manifest.post_opaque
+                && matches!(stage.kind, StageKind::Post | StageKind::Compute))
+        {
+            opaque |= reads_opaque(stage);
+        }
+        if matches!(
+            stage.kind,
+            StageKind::Post | StageKind::Compute | StageKind::BeforeWorld
+        ) {
+            entities |= stage.traces_entities();
+        }
+    }
+    (opaque, entities)
+}
+
+/// Whether a shader entry point reads the block light colour grid, directly or through a helper.
+/// The material module includes the displacement entry point as well as the material entry points.
+fn reads_block_light(stages: &[CheckedStage]) -> bool {
+    stages.iter().any(|stage| {
+        stage
+            .module
+            .global_variables
+            .iter()
+            .any(|(global, variable)| {
+                matches!(
+                    variable.name.as_deref(),
+                    Some("block_light_colors" | "block_light_grid")
+                ) && (0..stage.module.entry_points.len())
+                    .any(|entry| !stage.info.get_entry_point(entry)[global].is_empty())
+            })
+    })
 }
 
 /// `[displacement]`'s cells: the value of its `cells_option`, if any.
@@ -455,6 +510,9 @@ impl NativePack {
             terrain.pbr,
             terrain.linear,
         )?;
+        frame
+            .block_light
+            .set_used(reads_block_light(&report.stages));
         // The shared atlas's LabPBR maps, for a pack that sets `[entity] entity_maps`: only
         // then does every stage's layout bind them.
         if (report.stages.iter()).any(|s| s.kind == StageKind::Entity && s.entity_maps()) {
@@ -464,6 +522,7 @@ impl NativePack {
             chosen_sun_path_rotation(s, &report.manifest.options, constants)
         });
         frame.set_sun_path_rotation(sun_path_rotation);
+        frame.sprite_materials = terrain.sprite_materials.iter().copied().collect();
         // `[sky] moon_period`, unless its option is off.
         frame.set_moon_period(report.sky.as_ref().and_then(|s| {
             s.moon_period
@@ -553,7 +612,8 @@ impl NativePack {
             .find(|s| s.kind == StageKind::Material)
             .is_some_and(|s| s.reads("reflection"))
             && option_on(constants, option);
-        frame.reads_opaque = reads_opaque(&report.stages, report.manifest.post_opaque);
+        let (opaque, entities) = frame_inputs(&report, constants);
+        frame.reads_opaque = opaque;
         let fog = report.material_fog;
         let coverage = report.manifest.material_coverage;
         let keeps = |key: fn(&horizon_shader_api::Stage) -> Option<bool>| {
@@ -602,7 +662,7 @@ impl NativePack {
                     &report.manifest,
                     report.manifest.sky.as_ref(),
                     &frame,
-                );
+                )?;
                 let scale = report.manifest.sky.as_ref().and_then(|s| s.scale);
                 NativeSky::new(
                     device,
@@ -627,7 +687,7 @@ impl NativePack {
                     layout: &d.draw_layout,
                 });
                 let listed = report.manifest.material.as_ref();
-                let kept = StageReads::new(device, &report.manifest, listed, &frame);
+                let kept = StageReads::new(device, &report.manifest, listed, &frame)?;
                 NativeMaterial::new(
                     device,
                     terrain,
@@ -650,7 +710,7 @@ impl NativePack {
                 let groups = [terrain.entities, terrain.retained_entities];
                 let manifest = &report.manifest;
                 let listed = manifest.entity.as_ref();
-                let kept = StageReads::new(device, manifest, listed, &frame);
+                let kept = StageReads::new(device, manifest, listed, &frame)?;
                 let shape = super::native_post::trace::TraceShape::of(terrain, false, None);
                 let stage = (stage, kept, &shape);
                 let formats = [format, terrain.overlay];
@@ -660,13 +720,12 @@ impl NativePack {
         check_cancelled(cancel)?;
         // The decode and the tonemap run without a chain too.
         let tonemap = others.iter().find(|s| s.kind == StageKind::Tonemap);
-        // A `[ray_tracing]` pack's post passes as the check built them against the scene; its
-        // compute passes keep theirs (`ComputePass::scene`). Whether any of them, compute and
-        // before-world passes included, reads the entity layer.
-        let entities = post.iter().any(CheckedStage::traces_entities);
         // The light sources, once for the pack: each pass that reads them binds them.
         let lights = frame.ray_lights.as_ref().map(|l| l.buffer.clone());
+        // Raster passes hand off their scene modules here. Compute passes keep theirs.
+        let mut active = super::native_post::kept::active_stage(&report.manifest, constants);
         let scenes: Vec<(String, naga::Module)> = (post.iter_mut())
+            .filter(|s| active(s))
             .filter(|s| s.kind == StageKind::Post)
             .filter_map(|s| Some((s.label.clone(), s.scene.take()?)))
             .collect();
@@ -973,7 +1032,8 @@ fn turned<'a>(turn: Mat4, bodies: &'a [Vertex], scratch: &'a mut Vec<Vertex>) ->
 #[cfg(test)]
 pub(in crate::gfx) mod tests {
     use super::{
-        Capabilities, NativePack, TerrainShape, chosen_shadow, reads_opaque, sky_turn, turned,
+        Capabilities, NativePack, TerrainShape, chosen_shadow, frame_inputs, reads_block_light,
+        sky_turn, turned,
     };
     use horizon_shader_api::manifest::{OptionKind, PackOption, Shadow};
 
@@ -1006,10 +1066,7 @@ file = \"material.wgsl\"
             let files = [(MANIFEST, manifest), ("material.wgsl", text.as_str())]
                 .map(|(n, t)| (n.to_owned(), t.as_bytes().to_vec()))
                 .into();
-            reads_opaque(
-                &check(&Pack::from_files(files).unwrap()).unwrap().stages,
-                false,
-            )
+            frame_inputs(&check(&Pack::from_files(files).unwrap()).unwrap(), &[]).0
         };
         let plain = "return Surface(input.albedo);";
         let flat = "return 0.0;";
@@ -1036,13 +1093,146 @@ file = \"material.wgsl\"
             let files = [(MANIFEST, manifest), ("post.wgsl", &shader)]
                 .map(|(name, text)| (name.to_owned(), text.as_bytes().to_vec()))
                 .into();
-            reads_opaque(
-                &check(&Pack::from_files(files).unwrap()).unwrap().stages,
-                true,
-            )
+            frame_inputs(&check(&Pack::from_files(files).unwrap()).unwrap(), &[]).0
         };
         assert!(!post_reads("return input.color;"));
         assert!(post_reads("return vec4<f32>(behind());"));
+    }
+
+    /// The block light colour grid is rebuilt and uploaded only for a pack that reads it:
+    /// through `block_light_color`, its helpers, or the texture and uniform directly.
+    #[test]
+    fn the_block_light_grid_is_updated_only_for_a_pack_that_reads_it() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        use horizon_shader_api::{MANIFEST, Pack, check};
+        let reads = |material: &str, displacement: &str| {
+            let manifest = "schema = 1
+id = \"t\"
+name = \"T\"
+version = \"1\"
+api = \"0.2\"
+[material]
+file = \"material.wgsl\"
+[displacement]
+";
+            let text = format!(
+                "fn material(input: MaterialInput) -> Surface {{
+    {material}
+}}
+fn displacement(input: DisplacementInput) -> f32 {{
+    {displacement}
+}}
+fn behind(position: vec3<f32>) -> vec4<f32> {{ return block_light_color(position); }}
+"
+            );
+            let files = [(MANIFEST, manifest), ("material.wgsl", text.as_str())]
+                .map(|(n, t)| (n.to_owned(), t.as_bytes().to_vec()))
+                .into();
+            reads_block_light(&check(&Pack::from_files(files).unwrap()).unwrap().stages)
+        };
+        let plain = "return Surface(input.albedo);";
+        let flat = "return 0.0;";
+        assert!(!reads(plain, flat), "a helper nothing calls reads nothing");
+        assert!(reads(
+            "return Surface(input.albedo + block_light_color(input.position));",
+            flat,
+        ));
+        assert!(reads(
+            "return Surface(input.albedo + behind(input.position));",
+            flat,
+        ));
+        assert!(reads(
+            "return Surface(input.albedo * block_light_grid.x);",
+            flat
+        ));
+        assert!(reads(
+            "let c = textureSampleLevel(block_light_colors, reflection_sampler, vec3<f32>(0.5, 0.5, 0.5), 0.0); return Surface(input.albedo * c);",
+            flat,
+        ));
+        assert!(reads(plain, "return block_light_grid.w;"));
+    }
+
+    #[test]
+    fn disabled_passes_need_neither_opaque_copies_nor_the_ray_entity_layer() {
+        use horizon_shader_api::{MANIFEST, Pack, check};
+
+        let manifest = r#"
+schema = 1
+id = "t"
+name = "T"
+version = "1"
+api = "0.2"
+post_opaque = true
+[ray_tracing]
+[[options]]
+id = "capture"
+name = "Capture"
+type = "bool"
+default = false
+[[options]]
+id = "prepare"
+name = "Prepare"
+type = "bool"
+default = false
+[[options]]
+id = "both"
+name = "Both"
+type = "bool"
+default = false
+[[resource]]
+name = "hits"
+buffer = 16
+element = "f32"
+keep = "view"
+[[before_world]]
+file = "prepare.wgsl"
+option = "prepare"
+dispatch = [1, 1, 1]
+workgroup = [1, 1, 1]
+writes = ["hits"]
+[[post]]
+file = "both.wgsl"
+option = "both"
+compute = true
+dispatch = [1, 1, 1]
+workgroup = [1, 1, 1]
+writes = ["hits"]
+[[post]]
+file = "capture.wgsl"
+option = "capture"
+[[post]]
+file = "last.wgsl"
+reads = ["hits"]
+"#;
+        let files = [
+            (MANIFEST, manifest),
+            ("prepare.wgsl", "fn compute(input: ComputeInput) {
+                hits[0] = trace_layers(vec3<f32>(0.0), frame.sun_direction, 8.0, RAY_ENTITY).distance;
+            }"),
+            ("both.wgsl", "fn compute(input: ComputeInput) {
+                let h = trace_layers(vec3<f32>(0.0), frame.sun_direction, 8.0, RAY_ENTITY);
+                hits[1] = h.distance * textureLoad(opaque_depth, vec2<i32>(0), 0);
+            }"),
+            ("capture.wgsl", "fn post(input: PostInput) -> vec4<f32> {
+                return textureLoad(opaque_color, vec2<i32>(0), 0);
+            }"),
+            ("last.wgsl", "fn post(input: PostInput) -> vec4<f32> {
+                let h = trace(vec3<f32>(0.0), frame.sun_direction, 8.0);
+                return vec4<f32>(h.distance, hits[0], hits[1], select(1.0, 0.0, h.entity));
+            }"),
+        ]
+        .map(|(name, text)| (name.to_owned(), text.as_bytes().to_vec()))
+        .into();
+        let report = check(&Pack::from_files(files).unwrap()).unwrap();
+        let inputs = |enabled: &str| {
+            let constants =
+                ["capture", "prepare", "both"].map(|id| (id.to_owned(), f64::from(id == enabled)));
+            frame_inputs(&report, &constants)
+        };
+        assert_eq!(inputs(""), (false, false));
+        assert_eq!(inputs("capture"), (true, false));
+        assert_eq!(inputs("prepare"), (false, true));
+        assert_eq!(inputs("both"), (true, true));
     }
 
     /// Without a pack the sky is not turned and the sun and moon go up as they are; a turn
@@ -1162,11 +1352,11 @@ file = \"material.wgsl\"
         let Some((device, queue)) = limited_device() else {
             return;
         };
-        // Eight built-in post textures, seven custom textures and one target fit.
-        // A second target must be refused, even when the shader does not sample it.
-        for targets in [1, 2, 1] {
+        // Seven built-in post textures, seven custom textures and two targets fit (16).
+        // A third target must be refused (17 > 16), even when the shader does not sample it.
+        for targets in [2, 3, 2] {
             let built = test_pack(&device, &queue, 0, 7, Some(targets));
-            if targets == 1 {
+            if targets == 2 {
                 assert!(built.is_ok(), "{}", built.err().unwrap());
             } else {
                 let error = built.err().expect("too many post textures must return Err");
@@ -1566,6 +1756,7 @@ file = \"material.wgsl\"
                     format: wgpu::TextureFormat::Rgba8Unorm,
                     usage: wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 },
                 wgpu::util::TextureDataOrder::LayerMajor,
                 &map.pixels,
@@ -1604,6 +1795,23 @@ file = \"material.wgsl\"
                 "a device with room for 21 textures a stage builds the pack"
             );
         }
+    }
+
+    #[test]
+    fn biome_key_follows_biome_and_running_pack() {
+        let mut metadata =
+            super::Metadata::of(&pack("[[biomes]]\nkey = 5\nbiomes = [\"*_swamp\"]\n"));
+        let biome = Some("minecraft:mangrove_swamp");
+        assert_eq!(metadata.biome_key(biome), 5);
+        assert_eq!(metadata.biome_key(None), 0);
+        assert_eq!(metadata.biome_key(Some("minecraft:plains")), 0);
+        assert_eq!(metadata.biome_key(biome), 5);
+
+        // A different manifest can replace the running pack under the same name.
+        metadata = super::Metadata::of(&pack(
+            "[[biomes]]\nkey = 9\nbiomes = [\"mangrove_swamp\"]\n",
+        ));
+        assert_eq!(metadata.biome_key(biome), 9);
     }
 
     /// A pack with a sky stage and the manifest's `stages` after it.
@@ -1849,6 +2057,7 @@ file = \"material.wgsl\"
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         });
         let entities = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1955,6 +2164,7 @@ file = \"material.wgsl\"
                 format,
                 usage,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         };
         let sampled = wgpu::TextureUsages::TEXTURE_BINDING;
@@ -2168,6 +2378,7 @@ file = \"material.wgsl\"
                 format,
                 usage,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         };
         let rgba = wgpu::TextureFormat::Rgba8Unorm;
@@ -2421,6 +2632,7 @@ file = \"material.wgsl\"
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let views: Vec<_> = (0..8)
             .map(|_| {

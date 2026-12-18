@@ -98,6 +98,7 @@ pub struct Boat {
     /// left, right, up, down
     pub input: [bool; 4],
     pub on_ground: bool,
+    pub support: horizon_world::ground_support::GroundState,
     /// `Entity.fallDistance`: counted by `AbstractBoat.checkFallDamage`, saved
     /// and loaded (`fall_distance`).
     pub fall_distance: f64,
@@ -212,6 +213,7 @@ impl Boat {
             listed_passengers: Vec::new(),
             input: [false; 4],
             on_ground: false,
+            support: Default::default(),
             fall_distance: 0.0,
             last_yd: 0.0,
             stuck: Vec3::ZERO,
@@ -416,12 +418,24 @@ impl Boat {
     pub fn entity_type(&self) -> String {
         #[cfg(any(test, feature = "test-support"))]
         TYPE_BUILDS.with(|n| n.set(n.get() + 1));
-        let chest = if self.chest { "chest_" } else { "" };
-        if &*self.wood == "bamboo" {
-            format!("minecraft:bamboo_{chest}raft")
-        } else {
-            format!("minecraft:{}_{chest}boat", self.wood)
+        let mut id = String::with_capacity(21 + self.wood.len());
+        self.write_entity_type(&mut id);
+        id
+    }
+
+    /// Append the same id to reusable storage, e.g. for per-boat shader spans.
+    pub fn write_entity_type(&self, out: &mut String) {
+        out.push_str("minecraft:");
+        out.push_str(&self.wood);
+        out.push('_');
+        if self.chest {
+            out.push_str("chest_");
         }
+        out.push_str(if &*self.wood == "bamboo" {
+            "raft"
+        } else {
+            "boat"
+        });
     }
 }
 /// The wood of a boat or chest boat item or entity type, and whether it
@@ -565,6 +579,7 @@ mod entity_size_tests {
             used_portal: false,
             block_state: None,
             ticks: 0,
+            support: Default::default(),
             size_answer: None,
         };
         let tnt_v = tnt.vanilla_dims();

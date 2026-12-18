@@ -195,10 +195,16 @@ pub(super) struct EndState {
     /// The Overworld generator, for stronghold positions (ServerLevel.findNearestMapStructure).
     locator: std::sync::Mutex<Option<Arc<VanillaTerrain>>>,
     /// Thrown eyes of ender in flight.
-    eyes: Vec<EyeOfEnder>,
+    pub(super) eyes: Vec<EyeOfEnder>,
     flash: EndFlash,
     /// Gateways waiting for their 3x3 footprint chunks to load before placing.
     pub(super) pending_gateways: Vec<[i32; 3]>,
+    /// Per-chunk section palettes holding an End gateway (`PortalSections`):
+    /// with no gateway block in any loaded palette (nearly always outside
+    /// the End) the per-tick gateway scan reads nothing. Kept here rather
+    /// than per level: the cache re-reads a swapped level's chunks, whose
+    /// weak handles and map identity differ.
+    pub(super) gateway_sections: horizon_client::portal_sections::PortalSections,
     /// Exits already created on this game for a foreign source gateway (`GatewayJob::Find`),
     /// paired with a short tick TTL (`RESOLVED_EXIT_TTL`), so concurrent arrivals from the same
     /// unsaved gateway share one exit portal before the source owner applies the propagated
@@ -287,6 +293,7 @@ impl EndState {
         self.eyes.retain(|e| e.id != id);
         let at = glam::DVec3::from_array(at);
         self.eyes.push(EyeOfEnder {
+            join: horizon_client::join_seq::JoinSeq::next(),
             id,
             position: at,
             previous: at,
@@ -313,9 +320,9 @@ impl EndState {
             e.item = ItemStack::new("minecraft:air", 0);
         }
     }
-    /// Where each eye in flight was last tick and is now (the hitbox view).
-    pub(super) fn eye_motions(&self) -> impl Iterator<Item = (glam::DVec3, glam::DVec3)> + '_ {
-        self.eyes.iter().map(|e| (e.previous, e.position))
+    /// The ids and positions at the last and current tick of the eyes in flight.
+    pub(super) fn eye_motions(&self) -> impl Iterator<Item = (u32, glam::DVec3, glam::DVec3)> + '_ {
+        self.eyes.iter().map(|e| (e.id, e.previous, e.position))
     }
     /// `EyeOfEnder.tick` on a server's client: it moves by its last known
     /// motion; only the server steers it.
@@ -575,7 +582,8 @@ impl Game<'_> {
 }
 
 /// The EyeOfEnder entity.
-struct EyeOfEnder {
+pub(super) struct EyeOfEnder {
+    join: horizon_client::join_seq::JoinSeq,
     /// Its entity id once a server's clients track it (0 until then).
     id: u32,
     position: glam::DVec3,
@@ -588,6 +596,7 @@ struct EyeOfEnder {
     /// drawn as and drops back.
     item: ItemStack,
 }
+horizon_client::impl_joined!(EyeOfEnder);
 impl EyeOfEnder {
     /// `EyeOfEnder.getDefaultItem`.
     fn default_item() -> ItemStack {
@@ -643,13 +652,8 @@ impl Game<'_> {
 
     /// The environment attributes of the current dimension.
     pub(super) fn dim_environment(&self) -> &Environment {
-        // A client of a server draws the level with the type the server sent.
-        if let Some(own) = self
-            .remote
-            .as_ref()
-            .and_then(|r| r.level_environment.as_ref())
-        {
-            return &own.base;
+        if let Some(own) = self.bound_environment(self.dim) {
+            return own;
         }
         self.res.environment_of(&self.dimension_type().id)
     }
@@ -1052,7 +1056,7 @@ impl Game<'_> {
             return Ok(match self.search_spawn(world, finder) {
                 Ok(at) => Some((at, None)),
                 Err(chunk) => {
-                    self.spawn_wait.push(chunk);
+                    self.spawn_wait.push((self.dim, chunk));
                     None
                 }
             });
@@ -1664,35 +1668,32 @@ impl Game<'_> {
         Ok(())
     }
 
-    /// End crystals (on the spikes, or placed in any dimension) and thrown
-    /// eyes of ender, as camera-relative entity geometry (End portals and
-    /// gateways are block entities).
-    pub(super) fn end_geometry(&self, camera: glam::DVec3, out: &mut Vec<Vertex>) {
-        self.end_crystal_geometry(camera, out);
-        self.eye_geometry(camera, out);
-    }
-
     /// EndCrystalRenderer and EndCrystalModel for the end crystals, and the
     /// beam to a crystal's target (the spikes being summoned back).
-    fn end_crystal_geometry(&self, camera: glam::DVec3, out: &mut Vec<Vertex>) {
-        let (Some(model), Some(r)) = (
-            self.crystal_model.as_ref(),
-            self.gui
-                .atlas
-                .sprites
-                .get("entity/end_crystal/end_crystal")
-                .copied(),
-        ) else {
-            return;
-        };
-        let uv = [r.u0, r.v0, r.u1, r.v1];
+    pub(super) fn end_crystal_geometry(
+        &self,
+        camera: glam::DVec3,
+    ) -> impl FnMut(&super::dragon::Crystal, &mut Vec<Vertex>) + '_ {
+        let model = self.crystal_model.as_ref();
+        let sprite = self
+            .gui
+            .atlas
+            .sprites
+            .get("entity/end_crystal/end_crystal")
+            .copied();
         let partial = self.clock.fraction() as f32;
-        for crystal in &self.crystals {
+        move |crystal, out| {
+            let (Some(model), Some(r)) = (model, sprite) else {
+                return;
+            };
+            let uv = [r.u0, r.v0, r.u1, r.v1];
             let feet = glam::DVec3::new(crystal.position.x, crystal.position.y, crystal.position.z);
             let rel = feet - camera;
             if rel.length_squared() > 256.0 * 256.0 {
-                continue;
+                return;
             }
+            self.mark_entity(out.len(), "minecraft:end_crystal");
+            self.mark_object_motion(out.len(), crystal.id);
             let age = crystal.time as f32 + partial;
             let light = self.world.light(
                 feet.x.floor() as i32,
@@ -1796,6 +1797,7 @@ impl Game<'_> {
         );
         let id = self.take_entity_id();
         self.end.eyes.push(EyeOfEnder {
+            join: horizon_client::join_seq::JoinSeq::next(),
             id,
             position: start,
             previous: start,
@@ -1917,14 +1919,16 @@ impl Game<'_> {
     /// `ThrownItemRenderer` (scale 1, full-bright) for the eyes in flight: the
     /// stack each carries (`ItemSupplier.getItem`, `DATA_ITEM_STACK`) as its
     /// GROUND item model, turned to face the camera.
-    fn eye_geometry(&self, camera: glam::DVec3, out: &mut Vec<Vertex>) {
-        if self.end.eyes.is_empty() {
-            return;
-        }
+    pub(super) fn eye_geometry(
+        &self,
+        camera: glam::DVec3,
+    ) -> impl FnMut(&EyeOfEnder, &mut Vec<Vertex>) + '_ {
         let alpha = self.clock.fraction();
         let orientation = glam::Mat4::from_quat(self.camera_orientation());
         let light = horizon_client::block_entity_render::vertex_light(0xFF);
-        for eye in &self.end.eyes {
+        move |eye, out| {
+            self.mark_entity(out.len(), "minecraft:eye_of_ender");
+            self.mark_object_motion(out.len(), eye.id);
             let p = eye.previous + (eye.position - eye.previous) * alpha;
             let owner = super::item_draw::owner_at(p.to_array(), 0.0, "minecraft:eye_of_ender");
             let state = self.resolve_item(
@@ -1934,7 +1938,7 @@ impl Game<'_> {
                 0,
             );
             if state.is_empty() {
-                continue;
+                return;
             }
             let pose = glam::Mat4::from_translation((p - camera).as_vec3()) * orientation;
             self.submit_item_world(&state, pose, light, out);
@@ -1973,6 +1977,30 @@ impl Game<'_> {
         let is_gateway = |game: &Self, p: BlockPos| {
             &*game.res.facts().get(game.world.block(p.x, p.y, p.z)).name == "minecraft:end_gateway"
         };
+        // No loaded section has an End gateway in its palette (nearly always
+        // outside the End): no swept box below can meet one, so the walk
+        // would find nothing. Travellers already inside still handle below.
+        // A global palette asks about state ids no registry holds, which
+        // `state_count` turns away.
+        let facts = self.res.facts();
+        let behaviours = self.res.behaviours();
+        let state_count = behaviours.table.state_count();
+        let is_gateway_state = |v: u32| {
+            (v as usize) < state_count
+                && (&*facts.get(horizon_world::registry::BlockStateId(v)).name
+                    == "minecraft:end_gateway"
+                    || behaviours
+                        .data(horizon_world::registry::BlockStateId(v))
+                        .is(horizon_world::level::classes::Class::EndGateway))
+        };
+        if !self
+            .end
+            .gateway_sections
+            .any(&self.world.chunks, is_gateway_state)
+        {
+            self.handle_end_gateway_portals_phase(true);
+            return;
+        }
         let ticking = self.entity_ticking_area();
         let ticks = |at: Vec3| ticking(at.x.floor() as i32, at.z.floor() as i32);
         let items: Vec<(u32, Vec3, f32, f32)> = self
@@ -2011,6 +2039,9 @@ impl Game<'_> {
         let mut inside: Vec<(u32, BlockPos)> = Vec::new();
         for (id, to, width, height) in items.into_iter().chain(mobs) {
             let from = self.portals.before.get(&id).copied().unwrap_or(to);
+            if !self.gateway_may_hold(from, to, width, height) {
+                continue;
+            }
             let found = horizon_client::end_gateway::swept_gateway(from, to, width, height, |p| {
                 is_gateway(self, p)
             });
@@ -2019,17 +2050,41 @@ impl Game<'_> {
             }
         }
         // A pearl's move this tick, from where it started it.
-        let pearls: Vec<(u32, Option<Who>, Option<u32>, BlockPos)> = self
+        let pearls: Vec<(u32, Option<Who>, Option<u32>, Vec3, Vec3, f32, f32)> = self
             .creatures
             .projectiles
             .iter()
-            .filter(|p| ticks(p.position))
-            .filter_map(|p| {
-                let pos = horizon_client::end_gateway::pearl_gateway(p, |b| is_gateway(self, b))?;
-                Some((p.id, p.owner, p.guest, pos))
+            .filter(|p| ticks(p.position) && matches!(p.kind, ProjectileKind::EnderPearl))
+            .map(|p| {
+                let [width, height, _] = p.dims();
+                (
+                    p.id,
+                    p.owner,
+                    p.guest,
+                    p.previous,
+                    p.position,
+                    width,
+                    height,
+                )
             })
             .collect();
-        for (id, owner, guest, pos) in pearls {
+        // Resolve every pearl's gateway before any owner trigger runs, as
+        // before the palette gate: a trigger can place blocks (an advancement
+        // reward function), and a later pearl must not resolve against them.
+        let mut resolved = Vec::with_capacity(pearls.len());
+        for (id, owner, guest, from, to, width, height) in pearls {
+            if !self.gateway_may_hold(from, to, width, height) {
+                continue;
+            }
+            if let Some(pos) =
+                horizon_client::end_gateway::swept_gateway(from, to, width, height, |b| {
+                    is_gateway(self, b)
+                })
+            {
+                resolved.push((id, owner, guest, pos));
+            }
+        }
+        for (id, owner, guest, pos) in resolved {
             if owner == Some(Who::Player) {
                 self.pearl_owner_in_gateway(guest, pos);
             }
@@ -2053,6 +2108,44 @@ impl Game<'_> {
         }
         // ThrowableProjectile applies the gateway's block effect before Entity.tick.
         self.handle_end_gateway_portals_phase(true);
+    }
+
+    /// Whether a section the box swept from `from` to `to` touches may hold
+    /// an End gateway state in its palette (`Game::may_hold_portal` for the
+    /// nether portals): without one, `swept_gateway` finds none there.
+    fn gateway_may_hold(&mut self, from: Vec3, to: Vec3, width: f32, height: f32) -> bool {
+        use horizon_core::geometry::Aabb;
+        let half = f64::from(width) / 2.0;
+        let bounds = Aabb::new(
+            Vec3::new(to.x - half, to.y, to.z - half),
+            Vec3::new(to.x + half, to.y + f64::from(height), to.z + half),
+        )
+        .deflate(Vec3::new(1.0e-5, 1.0e-5, 1.0e-5));
+        let start = bounds.move_by(from.subtract(to));
+        let reach = bounds.union_bounds(start).inflate(Vec3::new(1.0, 1.0, 1.0));
+        let (min, max) = (reach.min_position(), reach.max_position());
+        if !min.is_finite() || !max.is_finite() {
+            return true;
+        }
+        let (min, max) = (BlockPos::containing(min), BlockPos::containing(max));
+        let facts = self.res.facts();
+        let behaviours = self.res.behaviours();
+        let state_count = behaviours.table.state_count();
+        self.end.gateway_sections.may_hold(
+            &self.world.chunks,
+            self.world.bottom_y(),
+            self.world.layout().sections() as i32 - 1,
+            min,
+            max,
+            |v| {
+                (v as usize) < state_count
+                    && (&*facts.get(horizon_world::registry::BlockStateId(v)).name
+                        == "minecraft:end_gateway"
+                        || behaviours
+                            .data(horizon_world::registry::BlockStateId(v))
+                            .is(horizon_world::level::classes::Class::EndGateway))
+            },
+        )
     }
 
     /// `ThrownEnderpearl.onInsideBlock` in an End gateway: its owner's
@@ -2161,6 +2254,9 @@ impl Game<'_> {
 
     /// `Entity.teleportToPortalDestination` for an entity that goes through an
     /// End gateway: an ordinary same-level entity stays live while the exit loads.
+    /// A gateway's destination is its own level (`EndGatewayBlock` builds the
+    /// transition in the source level), so `Entity.canTeleport`'s
+    /// End-to-Overworld credits gate never applies here, passengers included.
     fn send_through_gateway(&mut self, id: u32, gateway: BlockPos) {
         if matches!(
             self.level_entity(id as i32),

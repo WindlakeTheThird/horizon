@@ -77,6 +77,13 @@ impl ClientSession for Game<'_> {
         );
         self.native_client_fishing_hook()
     }
+    fn client_lectern(&self, pos: BlockPos) -> Option<ClientLectern> {
+        mod_api::__private::check_access(
+            "client_lectern",
+            mod_api::__private::LoadAccess::ClientSetup,
+        );
+        self.native_client_lectern(pos)
+    }
     fn client_dialog_view(&self) -> Option<ClientDialogView> {
         mod_api::__private::check_access(
             "client_dialog_view",
@@ -284,6 +291,10 @@ impl RuntimeLevels for Game<'_> {
         );
         self.queue_level_reset(seed)
     }
+    fn unload_world(&mut self, id: &str) -> Result<(), LevelUnloadError> {
+        mod_api::__private::check_access("unload_world", mod_api::__private::LoadAccess::WorldOnly);
+        self.queue_world_unload(id)
+    }
 }
 impl RenderAssets for Game<'_> {
     fn model(&self, id: &Identifier) -> Result<ModelRef, ModelError> {
@@ -292,6 +303,13 @@ impl RenderAssets for Game<'_> {
             mod_api::__private::LoadAccess::PublishedResources,
         );
         self.native_model(id)
+    }
+    fn block_state_model(&self, state: BlockStateId) -> Result<ModelRef, ModelError> {
+        mod_api::__private::check_access(
+            "block_state_model",
+            mod_api::__private::LoadAccess::PublishedResources,
+        );
+        self.native_block_state_model(horizon_world::registry::BlockStateId(state.0))
     }
     fn render_pipeline(&self, id: &Identifier) -> Result<RenderPipelineRef, RenderPipelineError> {
         mod_api::__private::check_access(
@@ -306,6 +324,36 @@ impl RenderAssets for Game<'_> {
             mod_api::__private::LoadAccess::PublishedResources,
         );
         self.pack.render.animation(id)
+    }
+    fn entity_solid(&self, texture: &Identifier) -> RenderTypeRef {
+        mod_api::__private::check_access(
+            "entity_solid",
+            mod_api::__private::LoadAccess::PublishedResources,
+        );
+        self.dynamic_render_types.borrow_mut().intern(
+            horizon_client::hud::dynamic_textures::DynamicRenderTypeKind::EntitySolid,
+            texture,
+        )
+    }
+    fn entity_cutout(&self, texture: &Identifier) -> RenderTypeRef {
+        mod_api::__private::check_access(
+            "entity_cutout",
+            mod_api::__private::LoadAccess::PublishedResources,
+        );
+        self.dynamic_render_types.borrow_mut().intern(
+            horizon_client::hud::dynamic_textures::DynamicRenderTypeKind::EntityCutout,
+            texture,
+        )
+    }
+    fn entity_translucent(&self, texture: &Identifier) -> RenderTypeRef {
+        mod_api::__private::check_access(
+            "entity_translucent",
+            mod_api::__private::LoadAccess::PublishedResources,
+        );
+        self.dynamic_render_types.borrow_mut().intern(
+            horizon_client::hud::dynamic_textures::DynamicRenderTypeKind::EntityTranslucent,
+            texture,
+        )
     }
 }
 

@@ -240,6 +240,7 @@ pub(super) struct Draw {
     /// (`RenderTypes.bannerPattern`) after the flags, which that pipeline of `gbuffers_block` also
     /// blends.
     pub no_depth_write: bool,
+    pub text_offset: bool,
 }
 
 /// Which entity runs a pack's shadow pass draws (2.4, 3.2).
@@ -484,13 +485,14 @@ impl PackEntities {
             // A native fluid carries sprite-array UVs, not shared-atlas UVs.
             // Keep it in its own material even when a shader pack draws the
             // model in the same block-entity run. Do not corrupt either UV space.
-            let whole: &[Vertex] = if whole
-                .chunks(4)
-                .any(|q| super::is_native_terrain(q[0].layer))
-            {
+            let whole: &[Vertex] = if whole.chunks(4).any(|q| {
+                super::is_native_terrain(q[0].layer) || super::is_dynamic_overlay(q[0].layer)
+            }) {
                 without_fluids.clear();
                 for quad in whole.chunks(4) {
-                    if super::is_native_terrain(quad[0].layer) {
+                    if super::is_native_terrain(quad[0].layer)
+                        || super::is_dynamic_overlay(quad[0].layer)
+                    {
                         if !span.hidden {
                             rest.extend_from_slice(quad);
                         }
@@ -610,7 +612,7 @@ impl PackEntities {
                     as_portal_texture(&mut self.scratch[start as usize..]);
                 }
                 let vertices = self.scratch.len() as u32 - start;
-                let overlay = self.scratch[start as usize].layer & 0xffff;
+                let overlay = self.scratch[start as usize].layer;
                 self.push_draw(
                     span,
                     posed + start,
@@ -717,6 +719,7 @@ impl PackEntities {
             portal: part == Part::Portal,
             water_mask: part == Part::WaterMask,
             no_depth_write: matches!(part, Part::BeamGlow | Part::Pattern),
+            text_offset: program == BLOCK && text_offset(overlay),
         });
     }
 }
@@ -740,9 +743,20 @@ pub(super) fn quad_indices(device: &wgpu::Device, quads: u32) -> wgpu::Buffer {
 /// celestial body, cloud, beam, End portal, crack or energy swirl (overlay codes Horizon's entity
 /// shader draws in its own way; entity.wgsl).
 fn plain(run: &[Vertex]) -> bool {
-    run.iter()
-        .step_by(4)
-        .all(|v| !matches!(v.layer & 0xffff, 2 | 4 | 6 | 9 | 10 | 11 | 12 | 34))
+    run.iter().step_by(4).all(|v| {
+        !matches!(
+            v.layer & 0xffff,
+            2 | 4
+                | 6
+                | 9
+                | 10
+                | 11
+                | 12
+                | 34
+                | super::entity_batch::DYNAMIC_OPAQUE_OVERLAY
+                | super::entity_batch::DYNAMIC_TRANSLUCENT_OVERLAY
+        )
+    })
 }
 
 /// What part of a block entity's run goes to which program (`prepare`).
@@ -888,6 +902,11 @@ fn material_program(span: &EntitySpan, layer: u32, drawn: [bool; PROGRAMS]) -> O
     })
 }
 
+fn text_offset(layer: u32) -> bool {
+    layer & crate::block_entity_render::SIGN_OFFSET != 0
+        || layer & 0xffff == super::WORLD_TEXT_POLYGON_OFFSET_OVERLAY
+}
+
 /// Split only where an available variant changes a quad's program. Keep contiguous runs,
 /// their vertex order and the original single draw when no material variant is usable.
 fn material_runs<'a>(
@@ -897,7 +916,7 @@ fn material_runs<'a>(
 ) -> impl Iterator<Item = (EntitySpan, Range<usize>, Option<usize>)> + 'a {
     runs(vertices.len(), spans).flat_map(move |(span, range)| {
         let split = match program_of(&span) {
-            Some(BLOCK) => drawn[BLOCK_TRANSLUCENT],
+            Some(BLOCK) => drawn[BLOCK_TRANSLUCENT] || drawn[BLOCK],
             Some(PARTICLE) => drawn[PARTICLE_TRANSLUCENT],
             _ => false,
         };
@@ -911,7 +930,12 @@ fn material_runs<'a>(
                 (start..range.end)
                     .step_by(4)
                     .skip(1)
-                    .find(|&i| material_program(&span, vertices[i].layer, drawn) != program)
+                    .find(|&i| {
+                        material_program(&span, vertices[i].layer, drawn) != program
+                            || (program == Some(BLOCK)
+                                && text_offset(vertices[i].layer)
+                                    != text_offset(vertices[start].layer))
+                    })
                     .unwrap_or(range.end)
             } else {
                 range.end
@@ -1329,6 +1353,7 @@ mod gpu_span_tests {
             super::super::TERRAIN_MODEL_SOLID_OVERLAY,
             super::super::TERRAIN_MODEL_CUTOUT_OVERLAY,
             super::super::TERRAIN_MODEL_CUTOUT_MIPPED_OVERLAY,
+            super::super::TERRAIN_MODEL_TRANSLUCENT_OVERLAY,
         ] {
             let mut mixed = vec![
                 Vertex {
