@@ -111,6 +111,17 @@ pub trait ClientViewClientHost {
     #[access(ClientSetup)]
     fn tick_rate(&self) -> Option<ClientTickRate>;
     /// Side: client.
+    /// The saved data of filled map `id` as this client holds it: its centre, scale,
+    /// dimension, flags and 128 by 128 colour ids. None outside a client world, for an
+    /// id no map has and for a map this client has not received.
+    #[access(ClientSetup)]
+    fn map_data(&self, id: i32) -> Option<MapState>;
+    /// Side: client.
+    /// The 62 vanilla map colours, indexed by the colour ids in [`MapState::colors`],
+    /// as ARGB integers.
+    #[access(ClientSetup)]
+    fn map_palette(&self) -> Vec<u32>;
+    /// Side: client.
     /// The first block along the view within `distance` (at most 1024), past the loaded chunks over the distant terrain.
     #[access(ClientSetup)]
     fn raycast(&self, distance: f32) -> Option<Hit>;

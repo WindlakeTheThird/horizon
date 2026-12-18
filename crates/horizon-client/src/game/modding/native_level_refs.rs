@@ -1496,6 +1496,23 @@ impl Game<'_> {
         self.set_world_spawn(pos, [yaw, pitch]);
         true
     }
+    /// For a client mod: filled map `id`'s saved data as this client holds it. None outside
+    /// a client world, for an id no map has and for a map this client has not received.
+    pub(super) fn map_data(&self, id: i32) -> Option<MapState> {
+        self.maps.data.get(id).map(|map| MapState {
+            center: map.center,
+            scale: map.scale,
+            dimension: map.dimension.clone(),
+            locked: map.locked,
+            tracking: map.tracking,
+            unlimited: map.unlimited,
+            colors: map.colors.clone(),
+        })
+    }
+    /// For a client mod: the 62 vanilla map colours (`MAP_COLORS`), indexed by map colour ids.
+    pub(super) fn map_palette(&self) -> Vec<u32> {
+        horizon_client::blocks::MAP_COLORS.to_vec()
+    }
     /// Map `id`'s saved data as it stands (`with_map`). None on a client, for a stale handle
     /// and for a map nothing made.
     pub(super) fn level_map_data(&self, level: LevelRef, id: i32) -> Option<MapState> {
@@ -1737,6 +1754,40 @@ mod tests {
     use super::super::{Dim, native_entity_refs::tests::with_game};
     use horizon_core::position::BlockPos;
     use mod_api::{ChunkRef, LevelRef, LightLayer, WorldEpoch};
+
+    #[test]
+    #[ignore = "daily"]
+    fn client_host_map_reads_client_maps_and_palette() {
+        use mod_api::prelude::ClientViewClientHost;
+        super::super::native_entity_refs::tests::with_client_game(|game| {
+            let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::Setup);
+            let id = 12;
+            assert_eq!(ClientViewClientHost::map_data(game, id), None);
+
+            let mut map = crate::game::maps::MapData::fresh(0.0, 0.0, 0, "minecraft:overworld");
+            map.locked = true;
+            map.colors[3 + 4 * 128] = 34;
+            game.maps.data.insert(id, map);
+
+            let read = ClientViewClientHost::map_data(game, id).unwrap();
+            assert_eq!((read.center, read.scale), ([0, 0], 0));
+            assert_eq!(read.dimension, "minecraft:overworld");
+            assert_eq!(
+                (read.locked, read.tracking, read.unlimited),
+                (true, true, false)
+            );
+            assert_eq!(read.colors.len(), 128 * 128);
+            assert_eq!(read.colors[3 + 4 * 128], 34);
+            assert_eq!(ClientViewClientHost::map_data(game, id + 1), None);
+
+            let palette = ClientViewClientHost::map_palette(game);
+            assert_eq!(palette.len(), 62);
+            assert_eq!(
+                (palette[0], palette[1], palette[34], palette[61]),
+                (0, 8_368_696, 8_476_209, 8_365_974)
+            );
+        });
+    }
 
     #[test]
     #[ignore = "daily"]
