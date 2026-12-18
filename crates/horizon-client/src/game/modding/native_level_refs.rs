@@ -1509,9 +1509,14 @@ impl Game<'_> {
             colors: map.colors.clone(),
         })
     }
-    /// For a client mod: the 62 vanilla map colours (`MAP_COLORS`), indexed by map colour ids.
+    /// For a client mod: the 62 vanilla map base colours (`MAP_COLORS`) as ARGB, indexed
+    /// by the upper six bits of a packed pixel. Transparent entry 0 stays 0; the rest are opaque.
     pub(super) fn map_palette(&self) -> Vec<u32> {
-        horizon_client::blocks::MAP_COLORS.to_vec()
+        let mut palette = horizon_client::blocks::MAP_COLORS.to_vec();
+        for colour in &mut palette[1..] {
+            *colour |= 0xFF00_0000;
+        }
+        palette
     }
     /// Map `id`'s saved data as it stands (`with_map`). None on a client, for a stale handle
     /// and for a map nothing made.
@@ -1784,7 +1789,7 @@ mod tests {
             assert_eq!(palette.len(), 62);
             assert_eq!(
                 (palette[0], palette[1], palette[34], palette[61]),
-                (0, 8_368_696, 8_476_209, 8_365_974)
+                (0, 0xFF7F_B238, 0xFF81_5631, 0xFF7F_A796)
             );
         });
     }
