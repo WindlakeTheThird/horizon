@@ -48,6 +48,9 @@ pub struct TreeBlocks {
     flags: Vec<u32>,
     /// Native LeavesBlock DISTANCE (1..=7) values; 0 when absent.
     distance: Vec<u8>,
+    /// Per state, the state with DISTANCE set to 1..=7 (slots 0..7);
+    /// `u32::MAX` where the transition does not exist.
+    distance_states: Vec<u32>,
     /// Block identity (index of the block name) per state.
     block: Vec<u32>,
     pub(crate) properties: Arc<StateProperties>,
@@ -60,7 +63,7 @@ impl std::fmt::Debug for TreeBlocks {
             .finish_non_exhaustive()
     }
 }
-const DEFAULTS: [&str; 20] = [
+const DEFAULTS: [&str; 21] = [
     "minecraft:cobblestone",
     "minecraft:mossy_cobblestone",
     "minecraft:chest",
@@ -81,7 +84,9 @@ const DEFAULTS: [&str; 20] = [
     "minecraft:cave_air",
     "minecraft:dirt",
     "minecraft:mud",
+    "minecraft:glass",
 ];
+const DISTANCE_TEXT: [&str; 8] = ["0", "1", "2", "3", "4", "5", "6", "7"];
 impl TreeBlocks {
     pub(crate) fn build(bindings: &FeatureBlockBindings<'_>) -> Result<Self, DecodeError> {
         let registry: &BlockRegistry = bindings.registry();
@@ -221,6 +226,18 @@ impl TreeBlocks {
                 }
             }
         }
+        let mut distance_states = vec![u32::MAX; registry.len() * 7];
+        for (index, native) in distance.iter().enumerate() {
+            if *native == 0 {
+                continue;
+            }
+            let id = BlockStateId(index as u32);
+            for (slot, text) in DISTANCE_TEXT[1..].iter().enumerate() {
+                if let Some(state) = properties.with_value(id, "distance", text) {
+                    distance_states[index * 7 + slot] = state.0;
+                }
+            }
+        }
         let mut names = BTreeMap::new();
         let block = (0..registry.len())
             .map(|i| {
@@ -240,6 +257,7 @@ impl TreeBlocks {
         Ok(Self {
             flags,
             distance,
+            distance_states,
             block,
             properties,
             defaults,
@@ -271,7 +289,9 @@ impl TreeBlocks {
                 flags[state.0 as usize] |= AIR;
             }
         }
+        let distance_states = vec![u32::MAX; flags.len() * 7];
         Self {
+            distance_states,
             distance: vec![0; flags.len()],
             block: (0..flags.len() as u32).collect(),
             flags,
@@ -300,6 +320,7 @@ impl TreeBlocks {
             Some(d) => Some(i32::from(*d)),
         }
     }
+    /// `Block.defaultBlockState`: the block's default state.
     pub(crate) fn default_state(&self, name: &str) -> Option<BlockStateId> {
         self.defaults.get(name).copied()
     }
@@ -310,6 +331,22 @@ impl TreeBlocks {
         value: &str,
     ) -> Option<BlockStateId> {
         self.properties.with_value(state, name, value)
+    }
+    /// The state with DISTANCE set to `distance` (1..=7), from the table
+    /// built in `build`; states without a table entry fall back to `with`.
+    pub(crate) fn with_distance(
+        &self,
+        state: BlockStateId,
+        distance: usize,
+    ) -> Option<BlockStateId> {
+        if let Some(slot) = distance.checked_sub(1)
+            && slot < 7
+            && let Some(&transition) = self.distance_states.get(state.0 as usize * 7 + slot)
+            && transition != u32::MAX
+        {
+            return Some(BlockStateId(transition));
+        }
+        self.with(state, "distance", DISTANCE_TEXT.get(distance).copied()?)
     }
     /// BlockState.trySetValue(RotatedPillarBlock.AXIS, axis).
     pub(crate) fn try_axis(&self, state: BlockStateId, axis: Axis) -> BlockStateId {
@@ -447,13 +484,6 @@ impl PosSet {
     pub(crate) fn to_vec(&self) -> Vec<[i32; 3]> {
         self.0.entries().map(|(k, _)| k.0).collect()
     }
-    /// iterator().next() followed by iterator.remove().
-    pub(crate) fn pop_first(&mut self) -> Option<[i32; 3]> {
-        let mut cursor = self.0.cursor();
-        let first = self.0.next_entry(&mut cursor).ok().flatten()?.0.0;
-        self.0.remove_current(&mut cursor).ok()?;
-        Some(first)
-    }
 }
 
 /// Util.shuffle (Fisher-Yates from the end with nextInt(i)).
@@ -487,8 +517,7 @@ mod tests {
             (h ^ (h >> 16)) & 15
         });
         assert_eq!(set.to_vec(), expected);
-        assert_eq!(set.pop_first(), Some(expected[0]));
-        assert!(!set.contains(expected[0]));
+        assert_eq!(set.iter().next(), expected.first().copied());
     }
     #[test]
     fn fisher_yates_matches_native_draw_order() {

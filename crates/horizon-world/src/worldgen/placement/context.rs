@@ -107,6 +107,10 @@ pub trait PlacementContext {
     fn world_seed(&mut self) -> Result<i64, PlacementQueryError> {
         Err(PlacementQueryError::Unavailable)
     }
+    /// The level's dimension id (`minecraft:overworld`), when known.
+    fn dimension(&mut self) -> Result<&str, PlacementQueryError> {
+        Err(PlacementQueryError::Unavailable)
+    }
     /// Set the entity type of the spawner block entity at `position`, when one
     /// exists. The caller has already drawn the native entity choice.
     fn configure_spawner(
@@ -296,6 +300,11 @@ pub trait PlacementContext {
     ) -> Result<crate::worldgen::biome::BiomeId, PlacementQueryError> {
         Err(PlacementQueryError::Unavailable)
     }
+    /// Canonical biome id (`minecraft:plains`) for a [`BiomeId`] returned by
+    /// [`Self::biome_identity`].
+    fn biome_name(&self, _biome: crate::worldgen::biome::BiomeId) -> Option<&str> {
+        None
+    }
     fn top_feature(&self) -> Option<FeatureIdentity> {
         None
     }
@@ -363,7 +372,7 @@ pub trait PlacementContext {
     /// World minimum, which can differ from the generator's minimum.
     fn min_y(&mut self) -> Result<i32, PlacementQueryError>;
     fn height(&mut self, kind: HeightmapType, x: i32, z: i32) -> Result<i32, PlacementQueryError>;
-    /// Whether any column of the square `x..=x + size`, `z..=z + size` has
+    /// Whether any column of the square `x..x + size`, `z..z + size` has
     /// `height(kind)` at least `y`, read faster than column by column; `None`
     /// when the world can't (callers then ask `height` for each column).
     fn any_height_at_least(

@@ -87,10 +87,8 @@ pub trait FeatureContext {
     fn max_y(&mut self) -> Option<i32>;
     /// The world seed, or `None` when this world can't say.
     fn seed(&mut self) -> Option<i64>;
-    /// The id of the dimension being decorated (`minecraft:overworld`).
-    ///
-    /// Not yet backed: always `None` (worldgen workers don't carry the level's id), with a
-    /// warning logged the first time it is asked.
+    /// The id of the dimension being decorated (`minecraft:overworld`), or `None` when this
+    /// world can't say.
     fn dimension(&mut self) -> Option<&str>;
     /// The block's default state. Resolve it once per placement rather than per block.
     fn state(&self, block: BlockKey) -> BlockState;
@@ -104,10 +102,8 @@ pub trait FeatureContext {
     /// Whether the block at `pos` is in the block tag `tag`, or `None` once a read or write
     /// failed or when this world has no tags to ask.
     fn block_in_tag(&mut self, pos: [i32; 3], tag: TagKey) -> Option<bool>;
-    /// The biome at `pos`.
-    ///
-    /// Not yet backed: always `None` (biome keys belong to the game thread's data snapshot,
-    /// which worldgen workers don't hold), with a warning logged the first time it is asked.
+    /// The resolved biome at `pos`, or `None` when the biome is unavailable at `pos`, has no
+    /// [`BiomeKey`] in the active world-data snapshot, or once a read or write has failed.
     fn biome(&mut self, pos: [i32; 3]) -> Option<BiomeKey>;
     /// Does the stored noise biome at the absolute quart coordinates match this namespaced
     /// biome id? Shift each block coordinate right by two to get its quart. This reads the
@@ -142,6 +138,38 @@ pub trait FeatureContext {
     ///
     /// Not yet backed: always `false`, with a warning logged the first time it is asked.
     fn block_entity(&mut self, pos: [i32; 3], nbt: Compound) -> bool;
+    /// `BlockState.isFaceSturdy(level, pos, face, support)` of the block at `pos`: whether its
+    /// `face` gives `support` (a full face, or the centre post a lantern or torch needs), from
+    /// its shape in this world, as a block's `canSurvive` asks about the neighbour it hangs on.
+    /// `None` where this world cannot answer: `SupportType::Rigid` (not backed during
+    /// worldgen) or a world with no shape data. Decide as if unsupported in that case. A
+    /// position outside the region the feature may read ends the feature, as a read of
+    /// `block` does: later writes return `false`.
+    fn is_face_sturdy(
+        &mut self,
+        _pos: [i32; 3],
+        _face: crate::BlockFace,
+        _support: crate::SupportType,
+    ) -> Option<bool> {
+        None
+    }
+    /// `MultifaceBlock.canAttachTo` for a vine, glow lichen or sculk vein block standing at
+    /// `pos` that wants to grow a side on `face`: whether the neighbour `pos + face` has a
+    /// supporting face towards it (a sturdy support face or a full collision face, so leaves
+    /// count where `is_face_sturdy` says no). It reads the neighbour only; `pos` itself may be
+    /// air. `None` where this world cannot answer (no attachment data). A neighbour outside
+    /// the region the feature may read ends the feature, as a read of `block` does.
+    fn can_attach_to(&mut self, _pos: [i32; 3], _face: crate::BlockFace) -> Option<bool> {
+        None
+    }
+    /// `BlockState.canOcclude()` of the block at `pos` (the block property `noOcclusion` turns
+    /// off: stone, slabs and stairs occlude, glass, leaves, doors and plants do not; it is not
+    /// `isSolidRender`, which also needs a full cube). `None` where this world cannot answer (no
+    /// occlusion data); a `pos` outside the region the feature may read ends the feature, as a
+    /// read of `block` does.
+    fn can_occlude(&mut self, _pos: [i32; 3]) -> Option<bool> {
+        None
+    }
 }
 
 /// A registered feature type.

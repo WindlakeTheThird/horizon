@@ -50,6 +50,26 @@ impl<T> SharedQueue<T> {
     }
 }
 impl Game<'_> {
+    pub(super) fn player_connection_type(
+        &self,
+        player: PlayerRef,
+    ) -> Option<mod_api::ConnectionType> {
+        if !self.is_logical_server() {
+            return None;
+        }
+        self.online_player_record(player)?
+            .sender
+            .payload_transport()
+            .connection_type()
+    }
+    pub(super) fn server_connection_type(&self) -> Option<mod_api::ConnectionType> {
+        self.remote
+            .as_ref()?
+            .session
+            .payload_endpoint()
+            .transport()
+            .connection_type()
+    }
     pub(super) fn player_send_payload(
         &mut self,
         player: PlayerRef,
@@ -70,6 +90,40 @@ impl Game<'_> {
         };
         self.queue_current_payload(Endpoint::server(sender), id, bytes)
     }
+    pub(super) fn player_send_bundled_payloads(
+        &mut self,
+        player: PlayerRef,
+        payloads: &[(PayloadId, PayloadBytes)],
+    ) -> Result<PayloadAccepted, PayloadSendError> {
+        if payloads.len() > mod_api::PAYLOAD_BUNDLE_LIMIT {
+            return Err(PayloadSendError::BundleTooLarge {
+                count: payloads.len() as u64,
+                limit: mod_api::PAYLOAD_BUNDLE_LIMIT as u64,
+            });
+        }
+        let sender = self
+            .online_player_record(player)
+            .ok_or(PayloadSendError::StaleEpoch)?
+            .sender
+            .clone();
+        let endpoint = Endpoint::server(sender);
+        let epoch = endpoint
+            .transport()
+            .epoch()
+            .ok_or(PayloadSendError::NotNegotiated)?;
+        let prepared = endpoint.prepare_bundle(&epoch, payloads)?;
+        let first_id = payloads
+            .first()
+            .map(|(id, _)| id.clone())
+            .unwrap_or_else(|| PayloadId(String::new()));
+        self.after_commit(super::transactions::After::Payload(Deferred::new(
+            endpoint.side(),
+            &first_id,
+            epoch,
+            prepared,
+        )));
+        Ok(PayloadAccepted::Queued)
+    }
     pub(super) fn send_payload_to_players(
         &mut self,
         players: &[PlayerRef],
@@ -79,6 +133,16 @@ impl Game<'_> {
         players
             .iter()
             .map(|&player| self.player_send_payload(player, id, bytes.clone()))
+            .collect()
+    }
+    pub(super) fn players_send_bundled_payloads(
+        &mut self,
+        players: &[PlayerRef],
+        payloads: &[(PayloadId, PayloadBytes)],
+    ) -> Vec<Result<PayloadAccepted, PayloadSendError>> {
+        players
+            .iter()
+            .map(|&player| self.player_send_bundled_payloads(player, payloads))
             .collect()
     }
     pub(super) fn send_payload_to_server(
@@ -122,6 +186,13 @@ impl Game<'_> {
             self.native_net.shared_payloads.push(deferred);
         }
         Ok(PayloadAccepted::Queued)
+    }
+    /// Whether the connected server negotiated sending on `id` for the current protocol phase.
+    pub(super) fn has_channel(&self, id: &PayloadId) -> bool {
+        self.remote
+            .as_ref()
+            .and_then(|r| r.session.payload_endpoint().transport().epoch())
+            .is_some_and(|epoch| epoch.sends(&id.0))
     }
     /// Move everything staged by `queue_payload_to_server` into the ordinary
     /// root-commit queue, in submission order. Called once per client tick.
@@ -314,6 +385,9 @@ impl IPayloadContext for MainContext<'_, '_> {
             Phase::Configuration => PayloadProtocol::Configuration,
             Phase::Play => PayloadProtocol::Play,
         }
+    }
+    fn connection_type(&self) -> mod_api::ConnectionType {
+        self.epoch.peer.connection_type()
     }
     fn server_host(&mut self) -> Result<&mut dyn mod_api::ServerHost, PayloadContextError> {
         if !self.epoch.active() || self.disconnect.is_some() {

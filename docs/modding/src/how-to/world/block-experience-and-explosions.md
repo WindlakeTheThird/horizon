@@ -105,7 +105,8 @@ TNT block the blast reaches primes, owned by the causing entity.
 
 `fire` lights about a third of the air above solid blocks in reach, whatever the
 interaction, `None` included. The steps run in vanilla's order:
-`explosion_start` (which may cancel it), the blocks the rays reach,
+`explosion_start` (which may cancel it), `explosion_positions` (which may
+supply the block positions instead of the ray walk), the blocks the rays reach,
 `explosion_detonate`, entity damage and knockback, the blocks, the fire, then
 what players hear and see. A blast set off inside another blast's hook keeps
 its own source and cause and leaves the other blast's as they were.
@@ -116,6 +117,13 @@ roughly with its cube, so a big blast costs what it finds (a ray of a radius-48
 blast takes up to about 280 steps). A radius of 0 or below finds no blocks and
 hurts no one, but `explosion_start` still hears it and players still see it;
 `explosion_detonate` only runs from a radius of 0.00001.
+
+A listener at `explosion_positions` receives the same `ExplosionStart` as
+`explosion_start` and may take over the walk: fill the event's
+`blocks` and return `Flow::Cancel`, and the blast uses exactly those positions
+(each once, inside the build height and coordinate range), skipping the rays,
+their resistance reads and their random draws. `Flow::Continue` keeps vanilla's
+positions. This is how a Carpet-style optimized explosion supplies its own.
 
 ### Damage type, calculator and effects
 
@@ -174,6 +182,15 @@ total, past 2,147,483,647 is refused.
 | `UnknownBlockTag` | An `immune_blocks` that names no block tag |
 | `InvalidParticle` | A particle that isn't a particle type taking no options, a block particle with a weight of 0 or a scaling or speed that isn't finite, or a weight or total of weights past 2,147,483,647 |
 | `UnknownSound` | A sound that isn't a sound event id, or a `minecraft:` one the server doesn't have |
+
+A hook that holds only the level write host (a `BlockPart` tick, say) has the same
+call without the level: `level.explode(source, center, radius, fire, interaction,
+settings)` returns a `bool`. A blast cannot run inside the write, so a true answer
+means queued, not exploded. Queued blasts go off as `level.explode` sets them off
+when the write's level events play, in the order queued, and one whose source or
+settings are refused then explodes nothing. A false answer queues nothing, for the
+refusals the write can check at once: off an authoritative server, a centre or
+radius that is not finite or is over 64, or a centre in a chunk that is not loaded.
 
 ## Reading explosion resistance
 

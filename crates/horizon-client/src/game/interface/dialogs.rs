@@ -93,6 +93,11 @@ pub(super) struct DialogState {
 }
 
 impl DialogState {
+    /// The open dialog, for the mod API read.
+    pub(super) fn open_dialog(&self) -> Option<&Dialog> {
+        self.open.as_ref().map(|open| &open.dialog)
+    }
+
     /// `Minecraft.pause` over these screens: `DialogScreen.isPauseScreen` is
     /// the dialog's own `pause` (`CommonDialogData.pause`, true by default),
     /// `WaitingForResponseScreen` overrides it false, and the warning above
@@ -291,7 +296,7 @@ impl Game<'_> {
     }
 
     /// Every dialog screen goes (a disconnect, or the level loading screen).
-    pub(super) fn close_dialogs(&mut self) {
+    pub(in crate::game) fn close_dialogs(&mut self) {
         self.dialogs = DialogState::default();
     }
 
@@ -472,7 +477,7 @@ impl Game<'_> {
         }
         widgets::cover_frame();
         let (w, h) = (batch.width, batch.height);
-        let cursor = self.cursor;
+        let cursor = self.cursor.pixel();
         let atlas = &self.gui.atlas;
         draw_background(batch, atlas, self.player.is_some());
         if self.dialogs.warning {
@@ -809,7 +814,7 @@ impl Game<'_> {
 
     /// A left click on a dialog screen.
     pub(super) fn dialog_click(&mut self) -> Result<()> {
-        let cursor = self.cursor;
+        let cursor = self.cursor.input();
         if self.dialogs.warning {
             let (title, message, _) = warning_texts();
             let answer = Confirm::new(&self.gui.atlas.font, self.gui_size(), &title, &message)
@@ -994,7 +999,7 @@ impl Game<'_> {
         let Some(layout) = self.dialog_layout() else {
             return;
         };
-        let cursor = self.cursor;
+        let cursor = self.cursor.input();
         let stick_scroll = self.pad_stick_scroll();
         // A focus step past the body's edge scrolls the body, not a box it's leaving.
         let step_scroll = self.pad_step_scroll();
@@ -1050,7 +1055,8 @@ impl Game<'_> {
 
     /// The pointer moved with a slider held (`AbstractSliderButton.onDrag`).
     pub(super) fn dialog_drag(&mut self) {
-        let (cursor, shift) = (self.cursor, self.modifiers.shift_key());
+        let cursor = self.cursor.input();
+        let (cursor, shift) = (cursor, self.modifiers.shift_key());
         if let Some(open) = self.dialogs.open.as_mut()
             && let Some(Some(Field::Multi(edit))) =
                 open.selecting.and_then(|i| open.fields.get_mut(i))
@@ -1064,7 +1070,7 @@ impl Game<'_> {
         let Some(layout) = self.dialog_layout() else {
             return;
         };
-        let x = self.cursor.0;
+        let x = cursor.0;
         let Some(open) = self.dialogs.open.as_mut() else {
             return;
         };
@@ -1118,7 +1124,9 @@ impl Game<'_> {
             }
             return Ok(());
         }
-        let ctrl = self.modifiers.control_key() || self.modifiers.super_key();
+        // `EditBox`/`MultiLineEditBox.keyPressed` on the text inputs: the
+        // word modifier is `hasControlDownWithQuirk`.
+        let ctrl = self.has_control_down_with_quirk();
         let shift = self.modifiers.shift_key();
         let Some(open) = self.dialogs.open.as_mut() else {
             return Ok(());
@@ -1254,287 +1262,18 @@ fn draw_background(batch: &mut HudBatch, atlas: &horizon_client::hud::HudAtlas, 
 }
 
 #[cfg(test)]
-mod background_tests {
-    use super::*;
-    use horizon_client::hud::{HudAtlas, Rect};
-
-    #[test]
-    fn a_configuration_dialog_keeps_the_panorama_visible() {
-        let mut atlas =
-            HudAtlas::build(&horizon_assets::resource_source::ResourceSource::directory(
-                std::path::PathBuf::from("/nonexistent-horizon-dialog-background-test"),
-            ))
-            .unwrap();
-        atlas.sprites.remove("gui/menu_background");
-        let mut batch = HudBatch::scratch([640, 480]);
-        draw_background(&mut batch, &atlas, false);
-        assert_eq!(
-            batch.vertices.len(),
-            6,
-            "only the menu overlay covers the panorama"
-        );
-        assert!(batch.vertices.iter().all(|v| v.color >> 24 == 160));
-    }
-
-    #[test]
-    fn dialogs_keep_the_menu_and_in_world_pack_backgrounds() {
-        let mut atlas =
-            HudAtlas::build(&horizon_assets::resource_source::ResourceSource::directory(
-                std::path::PathBuf::from("/nonexistent-horizon-dialog-background-test"),
-            ))
-            .unwrap();
-        for (name, u) in [
-            ("gui/menu_background", 0.1),
-            ("gui/inworld_menu_background", 0.6),
-        ] {
-            atlas.sprites.insert(
-                name.into(),
-                Rect {
-                    u0: u,
-                    v0: 0.2,
-                    u1: u + 0.1,
-                    v1: 0.3,
-                    w: 32,
-                    h: 32,
-                },
-            );
-        }
-        for (in_world, u) in [(false, 0.1), (true, 0.6)] {
-            let mut batch = HudBatch::scratch([640, 480]);
-            draw_background(&mut batch, &atlas, in_world);
-            assert!(!batch.vertices.is_empty());
-            assert!(
-                batch
-                    .vertices
-                    .iter()
-                    .all(|v| v.uv[0] >= u && v.uv[0] <= u + 0.1)
-            );
-            assert!(batch.vertices.iter().all(|v| v.color == u32::MAX));
-        }
-    }
-}
+#[path = "dialogs/background_tests.rs"]
+mod background_tests;
 #[cfg(test)]
-mod pause_tests {
-    use super::*;
-
-    fn dialog(pause: bool) -> Dialog {
-        let s = |value: &str| Tag::String(value.into());
-        Dialog::parse(&Tag::compound([
-            ("type", s("notice")),
-            ("title", s("Hi")),
-            ("pause", Tag::Byte(i8::from(pause))),
-        ]))
-        .unwrap()
-    }
-
-    fn state(pause: bool) -> DialogState {
-        DialogState {
-            open: Some(Open {
-                dialog: dialog(pause),
-                values: Vec::new(),
-                fields: Vec::new(),
-                focus: None,
-                scroll: ui::Scroll::default(),
-                dragging: None,
-                selecting: None,
-                layout: LayoutCache::default(),
-            }),
-            waiting: None,
-            warning: false,
-        }
-    }
-
-    /// `DialogScreen.isPauseScreen` is `dialog.common().pause()`, true by
-    /// default, so a server's dialog stops a single-player world unless it
-    /// asks otherwise. The waiting screen and the warning override it.
-    #[test]
-    fn a_dialog_pauses_the_world_only_while_its_pause_says_so() {
-        assert!(state(true).pauses_world());
-        assert!(!state(false).pauses_world());
-        // No dialog screen at all.
-        assert!(!DialogState::default().pauses_world());
-        // DialogScreen.WarningScreen extends ConfirmScreen: true.
-        let mut warning = state(false);
-        warning.warning = true;
-        assert!(warning.pauses_world());
-        // WaitingForResponseScreen.isPauseScreen is false.
-        let mut waiting = state(true);
-        waiting.waiting = Some(Instant::now());
-        assert!(!waiting.pauses_world());
-    }
-}
+#[path = "dialogs/pause_tests.rs"]
+mod pause_tests;
 #[cfg(test)]
-mod covered_screen_tests {
-    use crate::game::{Game, Screen, native_entity_refs::tests::with_client_game};
-    use horizon_client::motion::PlayerMotion;
-    use horizon_core::{geometry::Vec3, nbt::Tag};
-
-    /// `DialogScreen` keeps the screen it replaced for closing, but
-    /// `Gui.extractRenderState` draws only the active screen: an inventory
-    /// under a dialog draws nothing until the dialog closes.
-    #[test]
-    #[ignore = "daily"]
-    fn a_dialog_hides_the_inventory_it_covers_until_it_closes() {
-        with_client_game(|game| {
-            game.title = None;
-            // In a world: a dialog without a player replaces the whole HUD.
-            game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
-            game.ui.hide_gui = true;
-            game.craft_size = 2;
-            game.level.recipe_book.open = [false; 4];
-            let frame = |game: &mut Game<'_>, screen| {
-                game.screen = screen;
-                game.hud([320, 240]).vertices.len()
-            };
-            let inventory = frame(game, Screen::Inventory);
-            let s = |value: &str| Tag::String(value.into());
-            game.show_dialog(&Tag::compound([("type", s("notice")), ("title", s("Hi"))]));
-            assert!(game.dialog_open());
-            let dialog_alone = frame(game, Screen::Playing);
-            assert_eq!(
-                frame(game, Screen::Inventory),
-                dialog_alone,
-                "the covered inventory draws nothing"
-            );
-            game.close_dialogs();
-            assert_eq!(frame(game, Screen::Inventory), inventory);
-        });
-    }
-}
+#[path = "dialogs/covered_screen_tests.rs"]
+mod covered_screen_tests;
 #[cfg(test)]
-mod hover_tests {
-    use super::*;
-    use crate::game::{Screen, native_entity_refs::tests::with_client_game};
-    use horizon_client::{
-        component,
-        hud::Rect,
-        widgets::{self, Cursor},
-    };
+#[path = "dialogs/hover_tests.rs"]
+mod hover_tests;
 
-    /// `GuiGraphicsExtractor.RenderingTextCollector.accept`: plain glyphs or
-    /// empty padding lines drawn over a hoverable/clickable custom bitmap strip
-    /// must not clear its tooltip or pointing-hand cursor.
-    #[test]
-    #[ignore = "daily"]
-    fn a_dialog_keeps_hover_tooltip_and_hand_cursor_under_overlaid_plain_text() {
-        with_client_game(|game| {
-            let root = std::env::temp_dir()
-                .join(format!("horizon-dialog-draw-hover-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&root);
-            let mut png_bytes = Vec::new();
-            {
-                let mut encoder = png::Encoder::new(&mut png_bytes, 16, 9);
-                encoder.set_color(png::ColorType::Rgba);
-                encoder.set_depth(png::BitDepth::Eight);
-                encoder
-                    .write_header()
-                    .unwrap()
-                    .write_image_data(&vec![255; 16 * 9 * 4])
-                    .unwrap();
-            }
-            let font_json = br#"{
-                "providers": [
-                    {"type":"bitmap","file":"custom:font/row.png","height":9,"ascent":8,"chars":["a"]},
-                    {"type":"space","advances":{"\uE001":-17.0,"\uE002":17.0}}
-                ]
-            }"#;
-            for (path, bytes) in [
-                ("assets/custom/font/strip.json", font_json.as_slice()),
-                ("assets/custom/textures/font/row.png", png_bytes.as_slice()),
-            ] {
-                let path = root.join(path);
-                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-                std::fs::write(path, bytes).unwrap();
-            }
-            let prev_font = std::mem::replace(
-                &mut game.gui.atlas.font,
-                Font::load(
-                    &horizon_assets::resource_source::ResourceSource::directory(root.clone()),
-                    &std::collections::HashMap::new(),
-                    &[],
-                    (4096, 1024),
-                    (512, 512),
-                    Rect {
-                        u0: 0.0,
-                        v0: 0.0,
-                        u1: 0.0,
-                        v1: 0.0,
-                        w: 1,
-                        h: 1,
-                    },
-                ),
-            );
-            let _ = std::fs::remove_dir_all(&root);
-
-            let line = component::to_text(
-                &serde_json::json!([
-                    "",
-                    {
-                        "text": "a\u{E001}",
-                        "font": "custom:strip",
-                        "shadow_color": 0,
-                        "click_event": {"action": "custom", "id": "test:row"},
-                        "hover_event": {"action": "show_text", "value": "Row tooltip"}
-                    },
-                    {"text": "a", "font": "custom:strip", "shadow_color": 0}
-                ]),
-                &mut |_| Text::empty(),
-            );
-            assert_eq!(line.spans.last().unwrap().style.hover, None);
-            assert_eq!(line.spans.last().unwrap().style.click, None);
-            let s = |value: &str| Tag::String(value.into());
-            let tag = Tag::compound([("type", s("notice")), ("title", s("Hi"))]);
-            let mut dialog = Dialog::parse(&tag).unwrap();
-            dialog.body = vec![Body::Message {
-                contents: line,
-                width: 100,
-            }];
-            game.title = None;
-            game.screen = Screen::Playing;
-            game.dialogs.open = Some(Open {
-                dialog,
-                values: Vec::new(),
-                fields: Vec::new(),
-                focus: None,
-                scroll: ui::Scroll::default(),
-                dragging: None,
-                selecting: None,
-                layout: LayoutCache::default(),
-            });
-
-            // Locate the placed body line so the cursor hits the overlaid plain text
-            // in the middle of the strip (y + 4), not only the 1px top band (y - 1..y).
-            let layout = game.dialog_layout().unwrap();
-            let (line_x, line_y) = layout
-                .placed(0.0)
-                .find_map(|(part, _)| match part {
-                    Part::Line(_, x, y) => Some((x, y)),
-                    _ => None,
-                })
-                .expect("dialog body has a text line");
-
-            game.cursor = (0.0, 0.0);
-            let _ = widgets::take_cursor();
-            let baseline = game.hud([640, 480]).vertices.len();
-            assert_eq!(widgets::take_cursor(), Cursor::Arrow);
-
-            game.cursor = (line_x + 8.0, line_y + 4.0);
-            let hovered_verts = game.hud([640, 480]).vertices.len();
-            let cursor_after = widgets::take_cursor();
-
-            game.close_dialogs();
-            game.gui.atlas.font = prev_font;
-
-            assert_eq!(
-                cursor_after,
-                Cursor::PointingHand,
-                "overlaid plain text must not clear the underlying strip's hand cursor"
-            );
-            assert!(
-                hovered_verts > baseline,
-                "overlaid plain text must not suppress the underlying strip's hover tooltip \
-                 (hovered_verts={hovered_verts}, baseline={baseline})"
-            );
-        });
-    }
-}
+#[cfg(test)]
+#[path = "dialogs/quirk_tests.rs"]
+mod quirk_tests;

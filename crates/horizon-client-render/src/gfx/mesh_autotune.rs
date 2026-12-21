@@ -203,19 +203,6 @@ impl MeshTuneConfig {
         self.workgroup_size >= self.slice_quads && self.workgroup_size <= self.max_primitives()
     }
 
-    /// Number of shader lanes cooperating on each quad (`1`, `2`, or `4`).
-    #[allow(dead_code)]
-    pub const fn lanes_per_quad(self) -> u32 {
-        let lpq = self.workgroup_size / self.slice_quads;
-        if lpq == 0 {
-            1
-        } else if lpq > 4 {
-            4
-        } else {
-            lpq
-        }
-    }
-
     pub const fn max_vertices(self) -> u32 {
         self.slice_quads * 4
     }
@@ -241,12 +228,6 @@ impl MeshTuneConfig {
     /// per vertex fits within `max_mesh_output_memory_size` bytes.
     pub const fn fits_output(self, wire_bytes: u32, max_mesh_output_memory_size: u32) -> bool {
         self.estimated_output_bytes(wire_bytes) <= max_mesh_output_memory_size
-    }
-
-    /// Conservative LDS byte estimate for `ms_terrain`'s `var<workgroup> terrain_mesh_out`.
-    #[allow(dead_code)]
-    pub const fn estimated_lds_bytes(self) -> u32 {
-        self.estimated_output_bytes(TERRAIN_WIRE_BYTES)
     }
 
     /// Short display tag (e.g. `8x16+cull` or `16x16+nocull+nohiz`).
@@ -667,7 +648,6 @@ fn resolve_report_decision(
 ///
 /// Returns `None` only when mesh shaders are enabled on `device` and no mesh-shader tuple fits
 /// the opened device's limits (non-mesh devices still resolve `MDI` vs `Flat` cleanly).
-#[allow(clippy::too_many_arguments)]
 pub(in crate::gfx) fn resolve_mesh_tune(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -1121,9 +1101,8 @@ mod tests {
         // 32-quad slices (128 verts * 256 B = 32 KiB before primitives/header) exceed 32 KiB.
         assert!(!slice32.fits_output(MATERIAL_WIRE_BYTES, GUARANTEED_MIN_OUTPUT_BYTES));
 
-        // Existing TERRAIN_WIRE_BYTES budget remains identical for all slice sizes.
-        for cfg in [slice8, slice16, slice32] {
-            let exact = cfg.estimated_lds_bytes();
+        // Terrain uses 96 bytes per vertex, 16 per primitive and a 16-byte header.
+        for (cfg, exact) in [(slice8, 3_344), (slice16, 6_672), (slice32, 13_328)] {
             assert_eq!(exact, cfg.estimated_output_bytes(TERRAIN_WIRE_BYTES));
             assert!(cfg.fits_output(TERRAIN_WIRE_BYTES, exact));
             assert!(!cfg.fits_output(TERRAIN_WIRE_BYTES, exact - 1));
@@ -1299,6 +1278,9 @@ mod tests {
         if !offered.contains(super::super::mesh_shader::MESH_SHADER)
             || !offered.contains(wgpu::Features::TIMESTAMP_QUERY)
         {
+            crate::gfx::test_gpu::skip_or_fail(
+                "adapter lacks EXPERIMENTAL_MESH_SHADER or TIMESTAMP_QUERY",
+            );
             return;
         }
         let features = super::super::mesh_shader::MESH_SHADER
@@ -1307,14 +1289,18 @@ mod tests {
                 & (wgpu::Features::MULTI_DRAW_INDIRECT_COUNT
                     | wgpu::Features::INDIRECT_FIRST_INSTANCE
                     | wgpu::Features::PIPELINE_CACHE));
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("Mesh autotune GPU test"),
-            required_features: features,
-            required_limits: adapter.limits(),
-            experimental_features: super::super::mesh_shader::experimental(features),
-            ..Default::default()
-        }))
-        .expect("open mesh+timestamp device");
+        let Some((device, queue)) = crate::gfx::test_gpu::request_device(
+            &adapter,
+            &wgpu::DeviceDescriptor {
+                label: Some("Mesh autotune GPU test"),
+                required_features: features,
+                required_limits: adapter.limits(),
+                experimental_features: super::super::mesh_shader::experimental(features),
+                ..Default::default()
+            },
+        ) else {
+            return;
+        };
 
         let info = adapter.get_info();
         let g0 = super::super::mesh_shader::group0_layout(&device);
@@ -1507,6 +1493,7 @@ mod tests {
         };
         let offered = adapter.features();
         if !offered.contains(wgpu::Features::TIMESTAMP_QUERY) {
+            crate::gfx::test_gpu::skip_or_fail("adapter lacks TIMESTAMP_QUERY");
             return;
         }
         // Deliberately open a device WITHOUT `EXPERIMENTAL_MESH_SHADER` to exercise the
@@ -1516,13 +1503,17 @@ mod tests {
                 & (wgpu::Features::MULTI_DRAW_INDIRECT_COUNT
                     | wgpu::Features::INDIRECT_FIRST_INSTANCE
                     | wgpu::Features::PIPELINE_CACHE));
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("Non-mesh autotune GPU test"),
-            required_features: features,
-            required_limits: adapter.limits(),
-            ..Default::default()
-        }))
-        .expect("open timestamp-only device");
+        let Some((device, queue)) = crate::gfx::test_gpu::request_device(
+            &adapter,
+            &wgpu::DeviceDescriptor {
+                label: Some("Non-mesh autotune GPU test"),
+                required_features: features,
+                required_limits: adapter.limits(),
+                ..Default::default()
+            },
+        ) else {
+            return;
+        };
         assert!(
             !device
                 .features()
@@ -1530,8 +1521,31 @@ mod tests {
         );
 
         let info = adapter.get_info();
-        let g0 = super::super::mesh_shader::group0_layout(&device);
-        let g1 = super::super::mesh_shader::group1_layout(&device);
+        let g0 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Non-mesh autotune group 0"),
+            entries: &crate::gfx::native_material::terrain_entries(),
+        });
+        let g1 = {
+            let entry = |binding, visibility| wgpu::BindGroupLayoutEntry {
+                binding,
+                visibility,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            };
+            let vc = wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::COMPUTE;
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("Non-mesh autotune group 1"),
+                entries: &[
+                    entry(0, vc),
+                    entry(1, vc),
+                    entry(crate::gfx::flat::ARENA_BINDING, wgpu::ShaderStages::VERTEX),
+                ],
+            })
+        };
         let dir = tempfile::tempdir().expect("tempdir");
         let cache_path = dir.path().join("mesh-shader-tune.json");
         let sprite_consts = &[("SPRITE_ARRAYS", 1.0), ("SPRITE_SPLIT", 2048.0)];

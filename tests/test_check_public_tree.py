@@ -1,8 +1,10 @@
 """The public-tree check scans HEAD's history, not every branch's."""
 import importlib.util
 import io
+import os
 from pathlib import Path
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest import mock
@@ -23,7 +25,7 @@ def git(repo, *args):
 
 
 def check(repo, *args):
-    return subprocess.run(["python3", str(SCRIPT), *args], cwd=repo, capture_output=True, text=True)
+    return subprocess.run([sys.executable, str(SCRIPT), *args], cwd=repo, capture_output=True, text=True)
 
 
 class HistoryScopeTests(unittest.TestCase):
@@ -189,6 +191,80 @@ class MergeScopeTests(unittest.TestCase):
             self.assertIn("side.json", result.stderr)
 
 
+class BlobLessCloneTests(unittest.TestCase):
+    """CI's pull request clone has no blobs: the check fetches the ones it reads in batches, and never skips one."""
+
+    def clones(self, directory):
+        source, clone = Path(directory) / "source", Path(directory) / "clone"
+        source.mkdir()
+        git(source, "init", "-q", "-b", "main")
+        git(source, "config", "uploadpack.allowFilter", "true")
+        git(source, "config", "uploadpack.allowAnySHA1InWant", "true")
+        (source / "readme.md").write_text("public\n")
+        git(source, "add", "-A")
+        git(source, "commit", "-qm", "main")
+        git(source, "checkout", "-qb", "feature")
+        (source / "hidden.json").write_text(TABLE)
+        (source / "other.md").write_text("other\n")
+        git(source, "add", "-A")
+        git(source, "commit", "-qm", "feature")
+        subprocess.run(["git", "clone", "-q", "--filter=blob:none", "--no-checkout", source.as_uri(), str(clone)],
+                       check=True, capture_output=True)
+        return clone
+
+    def test_a_table_in_a_blob_less_clone_fails_the_range(self):
+        with TemporaryDirectory() as directory:
+            clone = self.clones(directory)
+            result = check(clone, "--range", "origin/main..origin/feature")
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("hidden.json", result.stderr)
+
+    def test_prefetch_brings_every_candidate_blob_in(self):
+        module = load_check_public_tree()
+        with TemporaryDirectory() as directory:
+            clone = self.clones(directory)
+            blobs = subprocess.run(["git", "-C", str(clone), "rev-parse", "origin/feature:hidden.json",
+                                    "origin/feature:other.md"], check=True, capture_output=True, text=True).stdout.split()
+            cwd = os.getcwd()
+            os.chdir(clone)
+            try:
+                self.assertEqual(sorted(module.missing_objects(blobs)), sorted(blobs))
+                module.prefetch_blobs(blobs)
+                self.assertEqual(module.missing_objects(blobs), [])
+            finally:
+                os.chdir(cwd)
+
+    def test_nothing_to_read_is_not_an_error(self):
+        module = load_check_public_tree()
+        with TemporaryDirectory() as directory:
+            clone = self.clones(directory)
+            cwd = os.getcwd()
+            os.chdir(clone)
+            try:
+                with mock.patch.object(module.time, "sleep"):
+                    module.prefetch_blobs([])  # An empty list once read as one blank object, and fetched a ref "missing".
+            finally:
+                os.chdir(cwd)
+
+    def test_blobs_that_cannot_be_fetched_are_an_error_not_a_pass(self):
+        module = load_check_public_tree()
+        with TemporaryDirectory() as directory:
+            clone = self.clones(directory)
+            blob = subprocess.run(["git", "-C", str(clone), "rev-parse", "origin/feature:hidden.json"],
+                                  check=True, capture_output=True, text=True).stdout.strip()
+            # Leave read-only Git objects to TemporaryDirectory's Windows cleanup.
+            git(clone, "remote", "set-url", "origin", (Path(directory) / "missing").as_uri())
+            cwd = os.getcwd()
+            os.chdir(clone)
+            try:
+                with mock.patch.object(module.time, "sleep") as sleep:
+                    with self.assertRaisesRegex(RuntimeError, "git fetch of 1 blobs failed"):
+                        module.prefetch_blobs([blob])
+                self.assertEqual(sleep.call_count, module.PREFETCH_ATTEMPTS - 1)
+            finally:
+                os.chdir(cwd)
+
+
 class CleanBlobRecordTests(unittest.TestCase):
     """A push skips blobs an earlier push found clean under the same table rule; every commit is still scanned."""
 
@@ -204,7 +280,7 @@ class CleanBlobRecordTests(unittest.TestCase):
     def push(self, directory):
         head = subprocess.run(["git", "-C", directory, "rev-parse", "HEAD"], capture_output=True, text=True,
                               check=True).stdout.strip()
-        return subprocess.run(["python3", str(SCRIPT), "--pre-push"], cwd=directory,
+        return subprocess.run([sys.executable, str(SCRIPT), "--pre-push"], cwd=directory,
                               input=f"refs/heads/feature {head} refs/heads/feature {'0' * 40}\n",
                               capture_output=True, text=True)
 
@@ -213,7 +289,7 @@ class CleanBlobRecordTests(unittest.TestCase):
 
     def rule_key(self):
         # The key holds the Python version: compute it with the interpreter the pushes run under.
-        return subprocess.run(["python3", "-c", "import importlib.util, sys; "
+        return subprocess.run([sys.executable, "-c", "import importlib.util, sys; "
                                "s = importlib.util.spec_from_file_location('c', sys.argv[1]); "
                                "m = importlib.util.module_from_spec(s); s.loader.exec_module(m); "
                                "print(m.table_rule_key())", str(SCRIPT)],
@@ -258,7 +334,7 @@ class CleanBlobRecordTests(unittest.TestCase):
             self.assertEqual(self.push(directory).returncode, 0)
             for args in (["--history"], ["--range", "HEAD~1..HEAD"]):
                 with self.subTest(args=args):
-                    result = subprocess.run(["python3", str(SCRIPT), *args], cwd=directory, capture_output=True,
+                    result = subprocess.run([sys.executable, str(SCRIPT), *args], cwd=directory, capture_output=True,
                                             text=True)
                     self.assertEqual(result.returncode, 1)
                     self.assertIn("data.json", result.stderr)
@@ -269,7 +345,7 @@ class CleanBlobRecordTests(unittest.TestCase):
             self.commit(directory, "readme.md", "public\n")
             self.commit(directory, "notes.md", "notes\n")
             for args in (["--history"], ["--range", "HEAD~1..HEAD"]):
-                self.assertEqual(subprocess.run(["python3", str(SCRIPT), *args], cwd=directory,
+                self.assertEqual(subprocess.run([sys.executable, str(SCRIPT), *args], cwd=directory,
                                                 capture_output=True).returncode, 0)
             self.assertFalse(self.record(directory).exists())
 

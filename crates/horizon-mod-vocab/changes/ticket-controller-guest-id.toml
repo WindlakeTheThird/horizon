@@ -1,0 +1,6 @@
+ids = [
+    "core:wire",
+    "type:TicketController",
+]
+why = "TicketController now crosses the wire as its host slot plus its registered id, so a wasm guest handle resolves TicketController::id() to the id the host registered instead of an empty string from the guest's empty controller table. The hand-written codec and every call reaching TicketController change layout, so wasm mods built against the previous SDK are refused at load until rebuilt."
+migrate = "Rebuild wasm mods against this SDK. No source change is needed; a refused registration still gives an empty id."

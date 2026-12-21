@@ -1,7 +1,7 @@
 //! Registry-bound biome-source definitions. Inline full biome objects are separate.
 use crate::worldgen::{
     DecodeError, Object, RawValue,
-    climate::{ParameterPoint, decode_parameter_point, unquantize},
+    climate::{Parameter, ParameterPoint, decode_parameter_point, unquantize},
     density::identifier,
     int_range,
     mod_biome_sources::{LevelBiomeSource, mod_biome_mapper_types, mod_biome_sources},
@@ -138,6 +138,25 @@ impl BiomeSourceCatalog {
                 decode_parameter_point(required(&entry, "parameters")?.get())?,
                 self.biome(required(&entry, "biome")?)?,
             ));
+        }
+        // Vanilla 26.4 `Climate.ParameterList.codec` validation: two entries
+        // for different biomes with equal offsets must not have all six
+        // climate intervals overlapping.
+        for i in 0..result.len() {
+            for j in i + 1..result.len() {
+                let (left, right) = (&result[i], &result[j]);
+                if left.1 != right.1
+                    && left.0.offset == right.0.offset
+                    && left
+                        .0
+                        .coordinates
+                        .iter()
+                        .zip(right.0.coordinates.iter())
+                        .all(|(a, b)| parameters_overlap(a, b))
+                {
+                    return Err(DecodeError::Field("overlapping biome parameters"));
+                }
+            }
         }
         Ok(BiomeSourceDefinition::MultiNoise(result))
     }
@@ -298,6 +317,11 @@ impl BiomeSourceCatalog {
         Ok(json)
     }
 }
+/// Vanilla: `a.equals(b) || max(a.min, b.min) < min(a.max, b.max)` on the
+/// quantized endpoints.
+fn parameters_overlap(left: &Parameter, right: &Parameter) -> bool {
+    left == right || left.min.max(right.min) < left.max.min(right.max)
+}
 fn quoted(value: &str) -> String {
     serde_json::to_string(value).expect("string serializes")
 }
@@ -333,6 +357,9 @@ impl crate::holder_set::HolderLookup for BiomeSourceCatalog {
     fn what(&self) -> &str {
         "biome"
     }
+    fn registry_key(&self) -> String {
+        "minecraft:worldgen/biome".to_owned()
+    }
     fn entry(&self, id: &str) -> Result<Vec<String>, String> {
         let id = identifier(id).map_err(|e| e.to_string())?;
         if self.biomes.contains(&id) {
@@ -350,5 +377,15 @@ impl crate::holder_set::HolderLookup for BiomeSourceCatalog {
     }
     fn all(&self) -> Result<Vec<String>, String> {
         Ok(self.biomes.iter().cloned().collect())
+    }
+    fn all_keys(&self) -> Result<Vec<String>, String> {
+        self.all()
+    }
+    fn tag_keys(&self, tag: &str) -> Result<Vec<String>, String> {
+        let tag = identifier(tag).map_err(|e| e.to_string())?;
+        self.tags
+            .get(&tag)
+            .cloned()
+            .ok_or_else(|| format!("Missing tag: '{tag}' in 'minecraft:worldgen/biome'"))
     }
 }

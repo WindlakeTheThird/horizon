@@ -39,6 +39,14 @@ impl Epoch {
     pub fn active(&self) -> bool {
         self.active.load(Ordering::Acquire)
     }
+    /// Resolve local authority, phase, direction and peer support for this epoch.
+    pub fn can_send(&self, id: &mod_api::PayloadId) -> Result<(), PayloadSendError> {
+        self.peer.can_send(self.phase, id)
+    }
+    /// Whether this epoch's peer negotiated sending on `id` in the current phase and direction.
+    pub fn sends(&self, id: &str) -> bool {
+        self.active() && self.peer.send_refusal(self.phase, id).is_none()
+    }
     /// True the first time an engine send to this epoch is refused, so its refusal is
     /// logged once per connection incarnation.
     pub fn first_engine_refusal(&self) -> bool {
@@ -94,6 +102,9 @@ struct Current {
     closed: bool,
     epoch: Option<Arc<Epoch>>,
     player: Option<PlayerRef>,
+    /// Preserved across `close()` so disconnect hooks can still read it; cleared on
+    /// `begin_configuration()` for reconfiguration.
+    connection_type: Option<mod_api::ConnectionType>,
 }
 /// Physical-connection retained ingress capacity. Moving this lease between queues
 /// preserves its reservation; dropping it refunds capacity, independent of epochs.
@@ -175,6 +186,7 @@ impl Connection {
                 closed: false,
                 epoch: None,
                 player: None,
+                connection_type: None,
             }),
         })
     }
@@ -217,19 +229,45 @@ impl Connection {
     pub fn epoch(&self) -> Option<Arc<Epoch>> {
         self.current.lock().unwrap().epoch.clone()
     }
+    pub fn connection_type(&self) -> Option<mod_api::ConnectionType> {
+        self.current.lock().unwrap().connection_type
+    }
     /// The I/O executor starts a fresh configuration before accepting application bytes.
     pub fn begin_configuration(&self) {
-        if let Some(old) = self.current.lock().unwrap().epoch.take() {
+        let mut current = self.current.lock().unwrap();
+        current.connection_type = None;
+        let old = current.epoch.take();
+        drop(current);
+        if let Some(old) = old {
             old.invalidate();
         }
         self.clear_payloads();
     }
     pub fn accept(&self, entries: &[Entry]) -> Result<(), String> {
-        self.accept_marked(entries, false)
+        self.accept_marked(entries, false, true)
+    }
+    pub fn accept_negotiated(
+        &self,
+        entries: &[Entry],
+        peer_negotiated: bool,
+    ) -> Result<(), String> {
+        self.accept_marked(entries, false, peer_negotiated)
     }
     /// `silent`: the peer is a Horizon server that never negotiated (`Peer::silent`).
-    pub fn accept_marked(&self, entries: &[Entry], silent: bool) -> Result<(), String> {
+    /// `peer_negotiated`: true only when `horizon:payloads` negotiation actually matched.
+    pub fn accept_marked(
+        &self,
+        entries: &[Entry],
+        silent: bool,
+        peer_negotiated: bool,
+    ) -> Result<(), String> {
+        let connection_type = if peer_negotiated {
+            mod_api::ConnectionType::Horizon
+        } else {
+            mod_api::ConnectionType::Other
+        };
         let mut peer = self.local.freeze(entries, self.side)?;
+        peer.connection_type = connection_type;
         peer.silent = silent;
         let bytes = peer.owned_snapshot_bytes();
         let physical = self
@@ -248,6 +286,7 @@ impl Connection {
         if current.closed {
             return Err("payload connection disconnected".into());
         }
+        current.connection_type = Some(connection_type);
         if let Some(old) = current
             .epoch
             .replace(Epoch::new(peer, Phase::Configuration))

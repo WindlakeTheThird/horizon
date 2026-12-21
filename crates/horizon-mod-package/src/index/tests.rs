@@ -50,6 +50,78 @@ fn reads_the_sample_and_keeps_unknown_kinds() {
 }
 
 #[test]
+fn companion_packages_group_under_their_primary() {
+    let mut index = sample();
+    let glow = index.projects.iter_mut().find(|p| p.id == "glow").unwrap();
+    glow.companion_of = Some("coords_hud".into());
+    index.check().unwrap();
+    fn ids<'a>(ps: &[&'a Project]) -> Vec<&'a str> {
+        ps.iter().map(|p| p.id.as_str()).collect()
+    }
+    let hud = index.project("coords_hud").unwrap();
+    assert_eq!(ids(&index.group_of(hud)), ["coords_hud", "glow"]);
+    assert_eq!(ids(&index.companions_of("coords_hud")), ["glow"]);
+    assert!(index.companions_of("glow").is_empty());
+    let glow = index.project("glow").unwrap();
+    assert_eq!(ids(&index.group_of(glow)), ["coords_hud", "glow"]);
+    assert_eq!(index.primary_project(glow).id, "coords_hud");
+    // Written only when set, and read back the same.
+    let text = serde_json::to_string(&index).unwrap();
+    assert!(text.contains("\"companion_of\":\"coords_hud\""), "{text}");
+    assert_eq!(Index::parse(&text).unwrap(), index);
+    assert!(
+        !serde_json::to_string(&sample())
+            .unwrap()
+            .contains("companion_of")
+    );
+
+    let broken = |edit: &dyn Fn(&mut Index)| {
+        let mut index = sample();
+        edit(&mut index);
+        index.check().unwrap_err()
+    };
+    fn set<'a>(id: &'a str, primary: &'a str) -> impl Fn(&mut Index) + 'a {
+        move |i: &mut Index| {
+            i.projects
+                .iter_mut()
+                .find(|p| p.id == id)
+                .unwrap()
+                .companion_of = Some(primary.to_string());
+        }
+    }
+    let e = broken(&set("glow", "glow"));
+    assert!(e.contains("its own id"), "{e}");
+    let e = broken(&set("glow", "missing"));
+    assert!(e.contains("not in the index"), "{e}");
+    let e = broken(&set("glow", "Coords"));
+    assert!(e.contains("is not a project id"), "{e}");
+    // No chains (and so no cycles): a companion cannot be a primary.
+    let e = broken(&|i| {
+        set("glow", "cozy")(i);
+        set("cozy", "coords_hud")(i);
+    });
+    assert!(e.contains("itself a companion"), "{e}");
+    // Group membership needs the same publisher on both entries.
+    let e = broken(&|i| {
+        set("glow", "coords_hud")(i);
+        i.projects
+            .iter_mut()
+            .find(|p| p.id == "glow")
+            .unwrap()
+            .owners = vec!["someone".into()];
+    });
+    assert!(e.contains("does not share an owner"), "{e}");
+
+    // A reader drops a link that no longer holds; the package itself stays.
+    let mut index = sample();
+    set("glow", "missing")(&mut index);
+    let parsed = Index::parse(&serde_json::to_string(&index).unwrap()).unwrap();
+    let glow = parsed.project("glow").unwrap();
+    assert_eq!(glow.companion_of, None);
+    assert!(parsed.installable(glow, &glow.versions[0].game).is_some());
+}
+
+#[test]
 fn a_capability_this_build_does_not_know_blocks_only_its_version() {
     // LF whatever the checkout made of it (Git for Windows' core.autocrlf), for the edit below.
     let text = std::fs::read_to_string(fixtures().join("index-v1.json"))
@@ -68,7 +140,7 @@ fn a_capability_this_build_does_not_know_blocks_only_its_version() {
     assert_eq!(listed.known(), [Capability::Registries]);
     assert_eq!(listed.unknown(), ["game-read"]);
     assert!(listed.unsupported().unwrap().contains("game-read"));
-    assert!(index.installable(hud, "26.3").is_none());
+    assert!(index.installable(hud, "26.4.1").is_none());
     let pack = index.project("cozy").unwrap();
     assert!(index.installable(pack, &pack.versions[0].game).is_some());
     // Written back, the unknown name stays.
@@ -248,6 +320,127 @@ fn a_modpack_whose_mod_was_left_out_is_left_out_too() {
 }
 
 #[test]
+fn manifest_requirements_keep_the_declared_version_requirement() {
+    let m = crate::Manifest::parse(
+        "id='user'\nname='User'\nversion='1'\napi='0.2'\ncapabilities=['registries']\n\
+         [dependencies]\nlib='^1.0'\nfoo={version='*',optional=true}",
+    )
+    .unwrap();
+    let reqs = manifest_requirements(&m);
+    assert_eq!(reqs.len(), 1, "optional dependencies are not requirements");
+    assert_eq!(reqs[0].id, "lib");
+    assert!(reqs[0].sha256.is_empty(), "unpinned: no particular file");
+    let req = semver::VersionReq::parse(&reqs[0].version).unwrap();
+    assert!(req.matches(&semver::Version::parse("1.5.0").unwrap()));
+    assert!(!req.matches(&semver::Version::parse("2.0.0").unwrap()));
+}
+
+#[test]
+fn a_mods_unpinned_requirement_needs_a_satisfying_version_in_the_index() {
+    let mut index = sample();
+    index.projects[0].versions[0].dependencies = vec![Requirement {
+        id: "glow".into(),
+        version: "^1".into(),
+        sha256: String::new(),
+    }];
+    let kept = reread(&index);
+    assert!(
+        kept.project("coords_hud").is_some(),
+        "glow 1.0.0 satisfies ^1"
+    );
+    // Short versions like "1" (valid in manifests via `parse_version`) also satisfy "^1".
+    let mut short = index.clone();
+    short
+        .projects
+        .iter_mut()
+        .find(|p| p.id == "glow")
+        .unwrap()
+        .versions[0]
+        .version = "1".into();
+    let kept_short = reread(&short);
+    assert!(
+        kept_short.project("coords_hud").is_some(),
+        "short version 1 satisfies ^1"
+    );
+    kept_short.check().unwrap();
+    assert!(
+        kept.project("coords_hud").unwrap().versions[0]
+            .requires
+            .is_empty(),
+        "mod dependencies stay out of `requires` so older launchers do not drop the mod"
+    );
+    kept.check().unwrap();
+
+    index.projects[0].versions[0].dependencies[0].version = "^9".into();
+    let gone = reread(&index);
+    assert!(gone.project("coords_hud").is_none());
+    assert!(
+        gone.left_out
+            .iter()
+            .any(|l| l.id == "coords_hud"
+                && l.reason.contains("no version in the index satisfies")),
+        "{:?}",
+        gone.left_out
+    );
+    gone.check().unwrap();
+}
+
+#[test]
+fn a_mod_whose_unpinned_dependency_was_left_out_is_left_out_too() {
+    let mut index = sample();
+    index.projects[0].versions[0].dependencies = vec![Requirement {
+        id: "glow".into(),
+        version: "^1".into(),
+        sha256: String::new(),
+    }];
+    index.projects[2].versions[0].file.url = "http://example.org/glow.hshader".into();
+    let index = reread(&index);
+    assert!(index.project("glow").is_none());
+    assert!(
+        index.project("coords_hud").is_none(),
+        "a version naming a left-out dependency goes too"
+    );
+    assert!(
+        index
+            .left_out
+            .iter()
+            .any(|l| l.id == "coords_hud" && l.reason.contains("not in the index")),
+        "{:?}",
+        index.left_out
+    );
+    index.check().unwrap();
+}
+
+#[test]
+fn mod_facts_tolerate_legacy_index_without_dependencies_and_verify_populated_dependencies() {
+    let mut index = sample();
+    let project = &mut index.projects[0];
+    let facts = Facts {
+        id: Some(project.id.clone()),
+        version: Some(project.versions[0].version.clone()),
+        api: project.versions[0].api.clone(),
+        side: project.versions[0].side,
+        capabilities: project.versions[0].capabilities.known().to_vec(),
+        dependencies: vec![Requirement {
+            id: "glow".into(),
+            version: "^1".into(),
+            sha256: String::new(),
+        }],
+        ..Facts::default()
+    };
+    // Legacy index entry (published before `dependencies` existed) leaves it empty: still accepted.
+    assert!(project.versions[0].dependencies.is_empty());
+    facts.matches(project, &project.versions[0]).unwrap();
+
+    // Populated matching `dependencies` passes; mismatched `dependencies` fails.
+    project.versions[0].dependencies = facts.dependencies.clone();
+    facts.matches(project, &project.versions[0]).unwrap();
+
+    project.versions[0].dependencies[0].id = "other_mod".into();
+    assert!(facts.matches(project, &project.versions[0]).is_err());
+}
+
+#[test]
 fn an_id_listed_twice_leaves_out_both() {
     let mut index = sample();
     let twin = index.projects[2].clone();
@@ -368,8 +561,8 @@ fn the_newest_unrevoked_version_for_this_game_is_installed() {
     newer.file.sha256 = "2".repeat(64);
     index.projects[0].versions.insert(0, newer);
     let p = index.project("coords_hud").unwrap();
-    assert_eq!(index.installable(p, "26.3").unwrap().version, "0.2.0");
-    assert_eq!(index.installable(p, "26.4"), None);
+    assert_eq!(index.installable(p, "26.4.1").unwrap().version, "0.2.0");
+    assert_eq!(index.installable(p, "26.3"), None);
     index.revoked.push(Revoked {
         id: "coords_hud".into(),
         sha256: Some("2".repeat(64)),
@@ -377,10 +570,10 @@ fn the_newest_unrevoked_version_for_this_game_is_installed() {
         date: String::new(),
     });
     let p = index.project("coords_hud").unwrap();
-    assert_eq!(index.installable(p, "26.3").unwrap().version, "0.1.0");
+    assert_eq!(index.installable(p, "26.4.1").unwrap().version, "0.1.0");
     index.revoked.last_mut().unwrap().sha256 = None;
     let p = index.project("coords_hud").unwrap();
-    assert_eq!(index.installable(p, "26.3"), None);
+    assert_eq!(index.installable(p, "26.4.1"), None);
 }
 
 /// The shader pack `glow` with one version per API line in `apis`, newest first, each named
@@ -408,7 +601,7 @@ fn a_shader_pack_version_is_for_a_line_the_game_serves() {
     let picked = |apis: &[&str], served: &[&str]| {
         let glow = glow_for(&index, apis);
         index
-            .installable_for(&glow, "26.3", served)
+            .installable_for(&glow, "26.4.1", served)
             .map(|v| v.api.clone())
     };
     for (served, only_01, only_02, mixed) in [
@@ -427,9 +620,9 @@ fn a_shader_pack_version_is_for_a_line_the_game_serves() {
     // What this build itself serves is the answer where nothing names a game (the game's own
     // mod list), and only shader packs are asked.
     let old = glow_for(&index, &["0.1"]);
-    assert_eq!(index.installable(&old, "26.3"), None);
+    assert_eq!(index.installable(&old, "26.4.1"), None);
     let hud = index.project("coords_hud").unwrap();
-    assert!(index.installable_for(hud, "26.3", &["0.1"]).is_some());
+    assert!(index.installable_for(hud, "26.4.1", &["0.1"]).is_some());
     assert!(!needs_other_shader_api(hud, &hud.versions[0], &["0.1"]));
 }
 
@@ -573,6 +766,44 @@ fn shader_packs_pass_the_game_s_own_check() {
     );
     assert_eq!(Kind::Shader.extension(), Some("hshader"));
     assert!(open(&Kind::Shader).is_ok());
+}
+
+#[test]
+fn previous_game_candidates_are_limited_to_the_26_4_and_26_3_pairs() {
+    let index = sample();
+    let mut project = index.project("coords_hud").unwrap().clone();
+    for source in ["26.4", "26.3"] {
+        project.versions[0].game = source.into();
+        project.kind = Kind::Mod;
+        assert!(index.installable(&project, "26.4.1").is_some(), "{source}");
+    }
+    project.versions[0].game = "26.2".into();
+    assert!(index.installable(&project, "26.4.1").is_none());
+    project.versions[0].game = "26.3".into();
+    for kind in [
+        Kind::Mod,
+        Kind::NativeMod,
+        Kind::ShaderPack,
+        Kind::ResourcePack,
+        Kind::DataPack,
+    ] {
+        project.kind = kind;
+        assert!(
+            index.installable(&project, "26.4.1").is_some(),
+            "{:?}",
+            project.kind
+        );
+        assert!(index.installable(&project, "26.5").is_none());
+    }
+    project.kind = Kind::Modpack;
+    assert!(index.installable(&project, "26.4.1").is_none());
+    project.kind = Kind::Mod;
+    project.versions[0].api = "0.1".into();
+    assert!(index.installable(&project, "26.4.1").is_none());
+    let mut shader = glow_for(&index, &["0.1"]);
+    shader.versions[0].game = "26.3".into();
+    assert!(index.installable_for(&shader, "26.4.1", &["0.2"]).is_none());
+    assert!(index.installable_for(&shader, "26.4.1", &["0.1"]).is_some());
 }
 
 /// A zip of `files` in `dir`, numbered like the pack helpers above.
@@ -728,4 +959,157 @@ fn only_a_permissive_licence_in_the_expression_warns() {
     );
     assert_eq!(license_notice_warning("MIT", &mit), None);
     assert!(license_notice_warning("zlib", &mit).is_some());
+}
+
+#[test]
+fn wasm_metadata_is_inspected_and_filtered_from_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let dylink = r#"(@custom "dylink.0" "\01\04\00\00\00\00")"#;
+    let exports = r#"(func (export "horizon_layout")) (func (export "horizon_in")) (func (export "horizon_hook"))"#;
+    let write_wasm_hmod = |file: &str, version: &str, imports: &str, uses: Option<&[u8]>| {
+        let module = wat::parse_str(format!(
+            r#"(module {dylink} (import "env" "memory" (memory 1)) {imports} {exports})"#
+        ))
+        .unwrap();
+        let manifest = format!(
+            "id = \"zoom\"\nname = \"Zoom\"\nversion = \"{version}\"\napi = \"0.2\"\n\
+             capabilities = [\"registries\"]\n[wasm]\nsha512 = \"{}\"\ntoolchain = \"1.99.1\"\n\
+             built_with = \"test\"\n",
+            crate::manifest::sha512_of(&module)
+        );
+        let mut files: Vec<(&str, &[u8])> = vec![("mod.wasm", &module)];
+        if let Some(uses) = uses {
+            files.push((mod_surface::uses::USES_FILE, uses));
+        }
+        let bytes = Package::write_files(&manifest, &files).unwrap();
+        let path = dir.path().join(file);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    };
+
+    let uses_json = serde_json::json!({
+        "schema": mod_surface::uses::USES_SCHEMA,
+        "made_for": "abc1234",
+        "entries": [],
+    })
+    .to_string();
+    let denied = write_wasm_hmod(
+        "zoom-3.0.3.hmod",
+        "3.0.3",
+        r#"(import "horizon" "host" (func))
+           (import "horizon" "Host::level#00000000000000ff" (func))
+           (import "horizon" "ClientHost::clipboard_text#00000000000000ff" (func))"#,
+        Some(uses_json.as_bytes()),
+    );
+    let legacy = write_wasm_hmod(
+        "zoom-3.0.2.hmod",
+        "3.0.2",
+        r#"(import "horizon" "host" (func))"#,
+        None,
+    );
+    let logging_only = write_wasm_hmod(
+        "zoom-3.0.5.hmod",
+        "3.0.5",
+        r#"(import "horizon" "host" (func))
+           (import "horizon" "host_reply" (func))"#,
+        Some(uses_json.as_bytes()),
+    );
+    let clean = write_wasm_hmod(
+        "zoom-3.0.4.hmod",
+        "3.0.4",
+        r#"(import "horizon" "host" (func))
+           (import "horizon" "Host::level#00000000000000ff" (func))"#,
+        None,
+    );
+
+    let denied_facts = inspect(&Kind::Mod, &denied).unwrap();
+    assert_eq!(
+        denied_facts.wasm,
+        Some(Wasm {
+            denied_calls: vec!["ClientHost::clipboard_text".into()],
+            legacy_transport: false,
+            sdk: Some("abc1234".into()),
+        })
+    );
+    let legacy_facts = inspect(&Kind::Mod, &legacy).unwrap();
+    assert_eq!(
+        legacy_facts.wasm,
+        Some(Wasm {
+            denied_calls: Vec::new(),
+            legacy_transport: true,
+            sdk: None,
+        })
+    );
+    let logging_only_facts = inspect(&Kind::Mod, &logging_only).unwrap();
+    assert_eq!(
+        logging_only_facts.wasm,
+        Some(Wasm {
+            denied_calls: Vec::new(),
+            legacy_transport: false,
+            sdk: Some("abc1234".into()),
+        })
+    );
+    assert_eq!(
+        logging_only_facts.wasm.as_ref().unwrap().incompatible(),
+        None
+    );
+    let clean_facts = inspect(&Kind::Mod, &clean).unwrap();
+    assert_eq!(clean_facts.wasm, Some(Wasm::default()));
+
+    let mut index = sample();
+    let base = index.project("coords_hud").unwrap().clone();
+    let make_version = |ver: &str, path: &Path, wasm: Option<Wasm>| Version {
+        version: ver.into(),
+        api: "0.2".into(),
+        side: Some(Side::Client),
+        capabilities: vec![Capability::Registries].into(),
+        game: "26.3".into(),
+        wasm,
+        file: File {
+            name: path.file_name().unwrap().to_string_lossy().into_owned(),
+            url: format!(
+                "https://github.com/horizon-rust/horizon-mods/releases/download/zoom-{ver}/zoom-{ver}.hmod"
+            ),
+            size: std::fs::metadata(path).unwrap().len(),
+            sha256: sha256_file(path).unwrap(),
+            signature: None,
+        },
+        ..base.versions[0].clone()
+    };
+    let project = Project {
+        id: "zoom".into(),
+        name: "Zoom".into(),
+        key: None,
+        versions: vec![
+            make_version("3.0.3", &denied, denied_facts.wasm.clone()),
+            make_version("3.0.2", &legacy, legacy_facts.wasm.clone()),
+            make_version("3.0.4", &clean, clean_facts.wasm.clone()),
+        ],
+        ..base
+    };
+    index.projects.push(project);
+
+    // Round-trip preserves `wasm` on Wasm versions and omits it on non-Wasm versions.
+    let json = serde_json::to_string(&index).unwrap();
+    let reparsed = Index::parse(&json).unwrap();
+    assert_eq!(reparsed, index);
+    assert!(
+        reparsed.project("coords_hud").unwrap().versions[0]
+            .wasm
+            .is_none()
+    );
+
+    // `installable` skips both denied-call and legacy-transport versions and picks the clean one.
+    let zoom = reparsed.project("zoom").unwrap();
+    assert_eq!(
+        reparsed
+            .installable(zoom, "26.4.1")
+            .map(|v| v.version.as_str()),
+        Some("3.0.4")
+    );
+
+    // Backward compatibility: an older index entry omitting `wasm` still passes `check_file`.
+    let mut legacy_entry = zoom.versions[2].clone();
+    legacy_entry.wasm = None;
+    check_file(&reparsed, zoom, &legacy_entry, &clean).unwrap();
 }

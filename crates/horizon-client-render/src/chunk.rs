@@ -2,12 +2,14 @@
 //! threads can mesh and light immutable snapshots while the game thread edits
 //! (copy-on-write through `Arc::make_mut`).
 use horizon_core::nbt::{Compound, Tag};
-use horizon_core::paletted::{PalettedContainer, Strategy};
+use horizon_core::paletted::{Kind, PalettedContainer, Strategy};
 use horizon_world::registry::BlockStateId;
 use std::sync::atomic::{AtomicI16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 pub mod block_entity;
+mod light_rows;
+pub use light_rows::NibbleRows;
 
 /// The vanilla Overworld's column, which every dimension's chunks hold for
 /// now (`LevelShape::column`).
@@ -148,12 +150,33 @@ impl LevelShapes {
             "minecraft:overworld" | "minecraft:the_nether" | "minecraft:the_end"
         ) || self.extra.iter().any(|level| level.id == id)
     }
-    /// The dimension type of the level `id`: a vanilla level's is its own name.
+    /// The dimension type of the level `id`: a vanilla level's is its own name, unless its stem
+    /// names another.
     pub fn dimension_type<'a>(&self, id: &'a str) -> &'a str {
-        self.extra
-            .iter()
-            .find(|level| level.id == id)
-            .map_or(id, |level| level.dimension_type)
+        self.dimension_type_over(id, |level| {
+            horizon_world::dimension_type::DimensionFacts::of_level(level)
+                .id
+                .as_str()
+        })
+    }
+    fn dimension_type_over<'a>(
+        &self,
+        id: &'a str,
+        built_in: impl FnOnce(horizon_core::LevelKey) -> &'static str,
+    ) -> &'a str {
+        match id {
+            "minecraft:overworld" | "minecraft:the_nether" | "minecraft:the_end" => {
+                match horizon_core::LevelKey::parse(id) {
+                    Ok(level) => built_in(level),
+                    Err(_) => id,
+                }
+            }
+            _ => self
+                .extra
+                .iter()
+                .find(|level| level.id == id)
+                .map_or(id, |level| level.dimension_type),
+        }
     }
     pub fn get_mut(&mut self, id: &str) -> &mut LevelShape {
         match id {
@@ -261,8 +284,11 @@ impl Default for ColumnLayout {
     }
 }
 
-/// Biomes are 4x4x4 containers with 16-bit IDs, including saved placeholders.
+/// Biomes are 4x4x4 containers with 16-bit IDs, including saved placeholders: a biome per
+/// quart cell, which `BiomeManager.getBiome`'s zoom reads (single player, servers through 26.3).
 pub const BIOME_STRATEGY: Strategy = Strategy::biomes(16);
+/// A 26.4 server's biomes: a biome per block, zoomed by the server, read as they are.
+pub const BLOCK_BIOME_STRATEGY: Strategy = Strategy::block_biomes(16);
 
 /// Bits of the block states' global palette: 16 for vanilla's 35,723 states
 /// (what vanilla servers and clients send), more when content mods add states
@@ -308,17 +334,24 @@ pub fn known_blocks_only(blocks: PalettedContainer) -> PalettedContainer {
     let limit = BLOCK_STATES.load(Ordering::Acquire);
     let max_valid = u64::from(limit).min(1u64 << ours.global_bits.min(32));
     let unknown = |id: u32| u64::from(id) >= max_valid;
-    let any_unknown = if blocks.is_global() {
-        blocks.has(unknown)
-    } else {
-        blocks.maybe_has(unknown)
-    };
-    if !any_unknown && blocks.strategy().global_bits == ours.global_bits {
-        return blocks;
-    }
     if blocks.bits() == 0 {
         let v = blocks.get(0);
+        if !unknown(v) && blocks.strategy().global_bits == ours.global_bits {
+            return blocks;
+        }
         return PalettedContainer::new(ours, if unknown(v) { 0 } else { v });
+    }
+    // A container at another width is rebuilt below whatever it holds, so
+    // scanning it for unknown ids first would only be thrown away.
+    if blocks.strategy().global_bits == ours.global_bits {
+        let any_unknown = if blocks.is_global() {
+            global_any_at_least(&blocks, max_valid)
+        } else {
+            blocks.maybe_has(unknown)
+        };
+        if !any_unknown {
+            return blocks;
+        }
     }
     let mut values = [0u32; 4096];
     blocks.unpack(&mut values);
@@ -328,6 +361,47 @@ pub fn known_blocks_only(blocks: PalettedContainer) -> PalettedContainer {
         }
     }
     PalettedContainer::from_values(ours, &values)
+}
+
+/// Whether any entry of a global-palette container is `limit` or more, one
+/// word at a time: adding `2^bits - limit` to every field carries out of a
+/// field exactly when the field reaches `limit`, as the check in
+/// `PalettedContainer::from_wire` tests a list palette. Padding fields past
+/// the last entry are not read.
+fn global_any_at_least(blocks: &PalettedContainer, limit: u64) -> bool {
+    let bits = usize::from(blocks.bits());
+    let entries = blocks.strategy().entries();
+    if entries == 0 || bits == 0 {
+        return false;
+    }
+    if limit == 0 {
+        return true;
+    }
+    if limit >= (1u64 << bits) {
+        return false;
+    }
+    let (_, _, words) = blocks.to_wire();
+    let per = 64 / bits;
+    let ones = (0..per).fold(0u64, |a, f| a | 1 << (f * bits));
+    let bias = ones.wrapping_mul((1u64 << bits) - limit);
+    let top = ones << (bits - 1);
+    let carry_out = |word: u64, add: u64| {
+        let sum = word.wrapping_add(add);
+        (word & add) | ((word | add) & !sum)
+    };
+    let full = entries / per;
+    if words[..full.min(words.len())]
+        .iter()
+        .any(|&w| carry_out(w, bias) & top != 0)
+    {
+        return true;
+    }
+    let rest = entries - full * per;
+    rest > 0
+        && words.get(full).is_some_and(|&word| {
+            let used = (1u64 << (rest * bits)) - 1;
+            carry_out(word, bias & used) & top & used != 0
+        })
 }
 
 /// Frees `columns` (`count` of them) on a short-lived thread of its own
@@ -356,11 +430,38 @@ pub fn set_block_states(states: usize) {
     *shared = None;
 }
 
+/// Clears the shared uniform section table so closed worlds do not pin sections at the
+/// title screen, and advances [`SHARED_GENERATION`] so in-flight decodes cannot re-insert
+/// stale entries (#19332).
+pub fn clear_shared_uniform() {
+    let mut shared = SHARED
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    SHARED_GENERATION.fetch_add(1, Ordering::AcqRel);
+    *shared = None;
+}
+
+/// Drops uniform sections only referenced by the shared table (`strong_count == 1`) and
+/// shrinks the table when its capacity is far above its live count (#19332).
+pub fn prune_shared_uniform() {
+    let mut shared = SHARED
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(map) = shared.as_mut() else {
+        return;
+    };
+    map.retain(|_, section| Arc::strong_count(section) > 1);
+    if map.capacity() > map.len().saturating_mul(2).max(64) {
+        map.shrink_to_fit();
+    }
+}
+
 /// One allocation per kind of uniform section (a single block, a single
-/// biome, one light value and the block palette's global bit width), shared
+/// biome, one light value, the block palette's global bit width and whether
+/// biomes are per block, as 26.4 servers send them), shared
 /// by every column that has it. A tall column is mostly such sections: air
 /// with full sky light above the terrain. Edits copy them (`Arc::make_mut`).
-type UniformKey = (u32, u32, u8, u8);
+type UniformKey = (u32, u32, u8, u8, bool);
 type SharedSections = crate::fast_hash::FxHashMap<UniformKey, Arc<Section>>;
 static SHARED: std::sync::RwLock<Option<SharedSections>> = std::sync::RwLock::new(None);
 
@@ -377,13 +478,14 @@ fn uniform_key(s: &Section) -> Option<UniformKey> {
         s.biomes.uniform()?,
         light,
         s.blocks.strategy().global_bits,
+        s.biomes.strategy().kind == Kind::BlockBiomes,
     ))
 }
 
 /// The shared all-air, biome-0, full-sky-light section.
 fn shared_empty_section() -> Arc<Section> {
     if let Ok(shared) = SHARED.read() {
-        let key = (0, 0, 0xF0, block_state_bits());
+        let key = (0, 0, 0xF0, block_state_bits(), false);
         if let Some(one) = shared.as_ref().and_then(|map| map.get(&key)) {
             return Arc::clone(one);
         }
@@ -391,7 +493,7 @@ fn shared_empty_section() -> Arc<Section> {
     let Ok(mut shared) = SHARED.write() else {
         return Arc::new(Section::default());
     };
-    let key = (0, 0, 0xF0, block_state_bits());
+    let key = (0, 0, 0xF0, block_state_bits(), false);
     let map = shared.get_or_insert_with(Default::default);
     Arc::clone(
         map.entry(key)
@@ -467,49 +569,54 @@ pub fn share_uniform(sections: &mut [Arc<Section>]) {
 /// Packed light per block: sky light in the high nibble, block light in the
 /// low one. A section keeps only the kind of light that varies in it
 /// (`Light::packed`): most sections have no block light and only sky light
-/// that changes, or the reverse below ground.
+/// that changes, or the reverse below ground. A kind that varies is kept as
+/// a palette of rows ([`NibbleRows`]): a fifth of a `DataLayer` on average,
+/// read without decompressing.
 #[derive(Clone)]
 pub enum Light {
     Uniform(u8),
-    /// Sky light per block, as nibbles (block `i` in byte `i / 2`, the even
-    /// one in the low nibble, as a vanilla DataLayer), and one block light.
-    Sky(Box<[u8; 2048]>, u8),
-    /// Block light per block, as nibbles, and one sky light.
-    Block(Box<[u8; 2048]>, u8),
-    Full(Box<[u8; 4096]>),
+    /// Sky light per block, and one block light.
+    Sky(NibbleRows, u8),
+    /// Block light per block, and one sky light.
+    Block(NibbleRows, u8),
+    /// Both kinds per block (a twentieth of the sections with light per block).
+    Full(Box<FullLight>),
 }
-#[inline(always)]
-fn nibble(layer: &[u8; 2048], i: usize) -> u8 {
-    (layer[i >> 1] >> ((i & 1) << 2)) & 15
+/// Both kinds of light of a section, per block.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct FullLight {
+    pub sky: NibbleRows,
+    pub block: NibbleRows,
 }
 impl Light {
     #[inline(always)]
     pub fn get(&self, i: usize) -> u8 {
         match self {
             Self::Uniform(v) => *v,
-            Self::Sky(layer, block) => nibble(layer, i) << 4 | block,
-            Self::Block(layer, sky) => sky << 4 | nibble(layer, i),
-            Self::Full(a) => a[i],
+            Self::Sky(rows, block) => rows.get(i) << 4 | block,
+            Self::Block(rows, sky) => sky << 4 | rows.get(i),
+            Self::Full(full) => full.sky.get(i) << 4 | full.block.get(i),
         }
     }
     /// The smallest form of packed light per block.
     pub fn packed(light: Box<[u8; 4096]>) -> Self {
-        match Self::classify(&light) {
-            (false, false, first) => Self::Uniform(first),
-            (true, false, first) => Self::Sky(Self::pack_sky(&light), first & 15),
-            (false, true, first) => Self::Block(Self::pack_block(&light), first >> 4),
-            (true, true, _) => Self::Full(light),
-        }
+        Self::from_slice(&light)
     }
-    /// The smallest form of packed light per block, allocating a 4 KiB box only
-    /// when both sky and block light vary within the section.
+    /// The smallest form of packed light per block.
     pub fn from_slice(light: &[u8; 4096]) -> Self {
         match Self::classify(light) {
             (false, false, first) => Self::Uniform(first),
-            (true, false, first) => Self::Sky(Self::pack_sky(light), first & 15),
-            (false, true, first) => Self::Block(Self::pack_block(light), first >> 4),
-            (true, true, _) => Self::Full(Box::new(*light)),
+            (true, false, first) => Self::Sky(NibbleRows::from_high(light), first & 15),
+            (false, true, first) => Self::Block(NibbleRows::from_low(light), first >> 4),
+            (true, true, _) => Self::full(light),
         }
+    }
+    /// Both kinds kept per block, whether or not they vary (tests and fixtures that need the form).
+    pub fn full(light: &[u8; 4096]) -> Self {
+        Self::Full(Box::new(FullLight {
+            sky: NibbleRows::from_high(light),
+            block: NibbleRows::from_low(light),
+        }))
     }
     fn classify(light: &[u8; 4096]) -> (bool, bool, u8) {
         let first = light[0];
@@ -532,88 +639,22 @@ impl Light {
             first,
         )
     }
-    fn pack_sky(light: &[u8; 4096]) -> Box<[u8; 2048]> {
-        let mut layer = Box::new([0u8; 2048]);
-        for (out, src) in layer
-            .as_chunks_mut::<8>()
-            .0
-            .iter_mut()
-            .zip(light.as_chunks::<16>().0)
-        {
-            for k in 0..8 {
-                out[k] = (src[k * 2] >> 4) | (src[k * 2 + 1] & 0xF0);
-            }
-        }
-        layer
-    }
-    fn pack_block(light: &[u8; 4096]) -> Box<[u8; 2048]> {
-        let mut layer = Box::new([0u8; 2048]);
-        for (out, src) in layer
-            .as_chunks_mut::<8>()
-            .0
-            .iter_mut()
-            .zip(light.as_chunks::<16>().0)
-        {
-            for k in 0..8 {
-                out[k] = (src[k * 2] & 0x0F) | (src[k * 2 + 1] << 4);
-            }
-        }
-        layer
-    }
     /// The packed light of blocks `at..at + out.len()`, into `out`.
     #[inline]
     pub fn copy_run(&self, at: usize, out: &mut [u8]) {
         match self {
             Self::Uniform(v) => out.fill(*v),
-            Self::Full(a) => out.copy_from_slice(&a[at..at + out.len()]),
-            Self::Sky(layer, block) => {
-                let block = *block;
-                let mut dst = out;
-                let mut idx = at;
-                if idx & 1 != 0 && !dst.is_empty() {
-                    let (first, rest) = dst.split_first_mut().unwrap();
-                    *first = (layer[idx >> 1] & 0xF0) | block;
-                    idx += 1;
-                    dst = rest;
-                }
-                let (pairs, rem) = dst.as_chunks_mut::<2>();
-                let start = idx >> 1;
-                let n = pairs.len();
-                for (pair, &byte) in pairs.iter_mut().zip(&layer[start..start + n]) {
-                    pair[0] = (byte << 4) | block;
-                    pair[1] = (byte & 0xF0) | block;
-                }
-                if let Some(last) = rem.first_mut() {
-                    *last = (layer[start + n] << 4) | block;
-                }
-            }
-            Self::Block(layer, sky) => {
-                let sky_hi = *sky << 4;
-                let mut dst = out;
-                let mut idx = at;
-                if idx & 1 != 0 && !dst.is_empty() {
-                    let (first, rest) = dst.split_first_mut().unwrap();
-                    *first = sky_hi | (layer[idx >> 1] >> 4);
-                    idx += 1;
-                    dst = rest;
-                }
-                let (pairs, rem) = dst.as_chunks_mut::<2>();
-                let start = idx >> 1;
-                let n = pairs.len();
-                for (pair, &byte) in pairs.iter_mut().zip(&layer[start..start + n]) {
-                    pair[0] = sky_hi | (byte & 0x0F);
-                    pair[1] = sky_hi | (byte >> 4);
-                }
-                if let Some(last) = rem.first_mut() {
-                    *last = sky_hi | (layer[start + n] & 0x0F);
-                }
+            Self::Sky(rows, block) => rows.copy_run(at, out, 4, *block, false),
+            Self::Block(rows, sky) => rows.copy_run(at, out, 0, *sky << 4, false),
+            Self::Full(full) => {
+                full.sky.copy_run(at, out, 4, 0, false);
+                full.block.copy_run(at, out, 0, 0, true);
             }
         }
     }
     /// The packed light of every block, in index order.
     pub fn to_array(&self) -> Box<[u8; 4096]> {
         match self {
-            Self::Full(a) => a.clone(),
             Self::Uniform(v) => Box::new([*v; 4096]),
             _ => {
                 let mut out = Box::new([0u8; 4096]);
@@ -622,65 +663,71 @@ impl Light {
             }
         }
     }
+    /// One kind of light as `DataLayer` bytes appended to `out` (2,048 of them).
+    pub fn extend_layer(&self, sky: bool, out: &mut Vec<u8>) {
+        let rows = match (self, sky) {
+            (Self::Sky(rows, _), true) | (Self::Block(rows, _), false) => rows,
+            (Self::Full(full), true) => &full.sky,
+            (Self::Full(full), false) => &full.block,
+            (Self::Uniform(v), _) => {
+                let v = if sky { v >> 4 } else { v & 15 };
+                out.resize(out.len() + 2048, v | v << 4);
+                return;
+            }
+            (Self::Sky(_, v), false) | (Self::Block(_, v), true) => {
+                out.resize(out.len() + 2048, v | v << 4);
+                return;
+            }
+        };
+        rows.extend_layer(out);
+    }
     /// Whether any block's packed light has a bit of `mask` set.
     pub fn any(&self, mask: u8) -> bool {
-        let layer_any = |layer: &[u8; 2048]| {
-            layer
-                .as_chunks::<8>()
-                .0
-                .iter()
-                .any(|w| u64::from_ne_bytes(*w) != 0)
-        };
         match self {
             Self::Uniform(v) => v & mask != 0,
-            Self::Sky(layer, block) => block & mask != 0 || (mask & 0xF0 != 0 && layer_any(layer)),
-            Self::Block(layer, sky) => {
-                (sky << 4) & mask != 0 || (mask & 15 != 0 && layer_any(layer))
+            Self::Sky(rows, block) => {
+                block & mask != 0 || (mask & 0xF0 != 0 && rows.any_not(mask >> 4, 0))
             }
-            Self::Full(a) => {
-                let mask64 = u64::from_ne_bytes([mask; 8]);
-                a.as_chunks::<8>()
-                    .0
-                    .iter()
-                    .any(|w| u64::from_ne_bytes(*w) & mask64 != 0)
+            Self::Block(rows, sky) => {
+                (sky << 4) & mask != 0 || (mask & 15 != 0 && rows.any_not(mask & 15, 0))
+            }
+            Self::Full(full) => {
+                (mask & 0xF0 != 0 && full.sky.any_not(mask >> 4, 0))
+                    || (mask & 15 != 0 && full.block.any_not(mask & 15, 0))
             }
         }
     }
     /// Whether any block's packed light differs from `v` in the bits of `mask`.
     pub fn any_not(&self, mask: u8, v: u8) -> bool {
-        let layer_any_not = |layer: &[u8; 2048], nibble_mask: u8, nibble_v: u8| {
-            let bm = nibble_mask | (nibble_mask << 4);
-            let bv = nibble_v | (nibble_v << 4);
-            let bm64 = u64::from_ne_bytes([bm; 8]);
-            let bv64 = u64::from_ne_bytes([bv; 8]);
-            layer
-                .as_chunks::<8>()
-                .0
-                .iter()
-                .any(|w| (u64::from_ne_bytes(*w) ^ bv64) & bm64 != 0)
-        };
         match self {
             Self::Uniform(u) => (u ^ v) & mask != 0,
-            Self::Sky(layer, block) => {
+            Self::Sky(rows, block) => {
                 (*block ^ v) & (mask & 0x0F) != 0
-                    || (mask & 0xF0 != 0 && layer_any_not(layer, mask >> 4, v >> 4))
+                    || (mask & 0xF0 != 0 && rows.any_not(mask >> 4, v >> 4))
             }
-            Self::Block(layer, sky) => {
+            Self::Block(rows, sky) => {
                 ((*sky << 4) ^ v) & (mask & 0xF0) != 0
-                    || (mask & 0x0F != 0 && layer_any_not(layer, mask & 0x0F, v & 0x0F))
+                    || (mask & 0x0F != 0 && rows.any_not(mask & 0x0F, v & 0x0F))
             }
-            Self::Full(a) => {
-                let mask64 = u64::from_ne_bytes([mask; 8]);
-                let v64 = u64::from_ne_bytes([v; 8]);
-                a.as_chunks::<8>()
-                    .0
-                    .iter()
-                    .any(|w| (u64::from_ne_bytes(*w) ^ v64) & mask64 != 0)
+            Self::Full(full) => {
+                (mask & 0xF0 != 0 && full.sky.any_not(mask >> 4, v >> 4))
+                    || (mask & 0x0F != 0 && full.block.any_not(mask & 0x0F, v & 0x0F))
             }
         }
     }
     /// Heap bytes it holds.
     pub fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Uniform(_) => 0,
+            Self::Sky(rows, _) | Self::Block(rows, _) => rows.heap_bytes(),
+            Self::Full(full) => {
+                std::mem::size_of::<FullLight>() + full.sky.heap_bytes() + full.block.heap_bytes()
+            }
+        }
+    }
+    /// What a `DataLayer` per varying kind would hold: the form this replaced
+    /// (`horizon-ctl memory`'s light savings).
+    pub fn layer_bytes(&self) -> usize {
         match self {
             Self::Uniform(_) => 0,
             Self::Sky(..) | Self::Block(..) => 2048,
@@ -690,6 +737,7 @@ impl Light {
     /// Whether every block's light is the same as in `other`.
     pub fn same_as(&self, other: &Self) -> bool {
         match (self, other) {
+            // The forms are canonical: equal storage is equal light.
             (Self::Uniform(a), Self::Uniform(b)) => a == b,
             (Self::Full(a), Self::Full(b)) => a == b,
             (Self::Sky(a, x), Self::Sky(b, y)) | (Self::Block(a, x), Self::Block(b, y)) => {
@@ -701,7 +749,7 @@ impl Light {
                 let v = sky << 4 | block;
                 !self.any_not(0xFF, v) && !other.any_not(0xFF, v)
             }
-            _ => (0..4096).all(|i| self.get(i) == other.get(i)),
+            _ => self.to_array() == other.to_array(),
         }
     }
 }
@@ -845,6 +893,35 @@ impl Default for Section {
     }
 }
 impl Section {
+    /// Index in the resident biome palette for a section-local block index.
+    pub fn biome_at_block(&self, index: usize) -> u32 {
+        let index = if self.biomes.strategy().entries() == 64 {
+            (index >> 6 & 48) | (index >> 4 & 12) | (index >> 2 & 3)
+        } else {
+            index
+        };
+        self.biomes.get(index)
+    }
+
+    /// A biome per quart cell (y, then z, then x): the stored cells, or for a section holding a biome
+    /// per block, the biome of each cell's block `4 * q + 2` on every axis, where 26.4's zoom
+    /// keeps the cell's own biome.
+    pub fn quart_biomes(&self, out: &mut [u32; 64]) {
+        if self.biomes.strategy().entries() == 64 {
+            self.biomes.unpack(out);
+            return;
+        }
+        if let Some(v) = self.biomes.uniform() {
+            out.fill(v);
+            return;
+        }
+        for (q, cell) in out.iter_mut().enumerate() {
+            let (x, z, y) = (q & 3, q >> 2 & 3, q >> 4);
+            *cell = self
+                .biomes
+                .get((4 * y + 2) << 8 | (4 * z + 2) << 4 | (4 * x + 2));
+        }
+    }
     #[inline(always)]
     pub fn get(&self, i: usize) -> u32 {
         self.blocks.get(i)
@@ -891,11 +968,10 @@ impl Section {
             }
         }
         // Only the kind of light that varies is kept.
-        if matches!(self.light, Light::Full(_)) {
-            let Light::Full(a) = std::mem::replace(&mut self.light, Light::Uniform(0)) else {
-                unreachable!()
-            };
-            self.light = Light::packed(a);
+        if let Light::Full(full) = &self.light
+            && (full.sky.uniform().is_some() || full.block.uniform().is_some())
+        {
+            self.light = Light::from_slice(&self.light.to_array());
         }
     }
 }
@@ -915,6 +991,10 @@ pub struct ColumnCensus {
     pub block_bytes: usize,
     pub biome_bytes: usize,
     pub light_bytes: usize,
+    /// What the light arrays would hold as `DataLayer`s, the form before rows (`Light::layer_bytes`).
+    pub light_layer_bytes: usize,
+    /// Distinct sections whose block words are packed (the warm tier, `terrain_tiers`).
+    pub packed_block_sections: usize,
     pub heightmap_bytes: usize,
     /// The section records themselves (`Arc<Section>`).
     pub section_record_bytes: usize,
@@ -1507,18 +1587,40 @@ impl Chunk {
             if section.light.heap_bytes() != 0 {
                 census.light_arrays += 1;
                 census.light_bytes += section.light.heap_bytes();
+                census.light_layer_bytes += section.light.layer_bytes();
+            }
+            if section.blocks.is_compressed() {
+                census.packed_block_sections += 1;
             }
         }
     }
-    /// Biome table index at a block position (`ChunkAccess.getNoiseBiome` with
-    /// the quart y clamped to the column).
+    /// Biome table index at a block position, y clamped to the column: the block's own biome where
+    /// the column holds one per block (26.4's `ChunkAccess.getBiome`, a 26.4 server's), else its quart
+    /// cell's (`ChunkAccess.getNoiseBiome` through 26.3, which `BiomeManager`'s zoom reads).
     #[inline(always)]
     pub fn biome(&self, x: i32, y: i32, z: i32) -> u16 {
         biome_in_sections(self.min_y, &self.sections, x, y, z)
     }
+    /// Whether the column holds a biome per block (from a 26.4 server) rather than per quart cell:
+    /// its biomes are read as they are, with no zoom.
+    pub fn block_biomes(&self) -> bool {
+        self.sections
+            .first()
+            .is_some_and(|s| s.biomes.strategy().kind == horizon_core::paletted::Kind::BlockBiomes)
+    }
     /// Sets the biome of one quart cell (`qy` counts from the column's bottom).
+    /// A column holding a biome per block takes it in each of the cell's 64 blocks.
     pub fn set_biome_cell(&mut self, qx: i32, qy: i32, qz: i32, biome: u16) {
         let section = Arc::make_mut(&mut self.sections[(qy >> 2) as usize]);
+        if section.biomes.strategy().kind == horizon_core::paletted::Kind::BlockBiomes {
+            let [x, y, z] = [qx & 3, qy & 3, qz & 3].map(|q| q * 4);
+            for i in 0..64 {
+                let (dx, dy, dz) = (i & 3, i >> 4, i >> 2 & 3);
+                let at = (y + dy) << 8 | (z + dz) << 4 | (x + dx);
+                section.biomes.set(at as usize, u32::from(biome));
+            }
+            return;
+        }
         section.biomes.set(
             ((qy & 3) << 4 | (qz & 3) << 2 | (qx & 3)) as usize,
             u32::from(biome),
@@ -1535,10 +1637,14 @@ pub(crate) fn biome_in_sections(
     y: i32,
     z: i32,
 ) -> u16 {
-    let qy = ((y - min_y) >> 2).clamp(0, sections.len() as i32 * 4 - 1);
-    sections[(qy >> 2) as usize]
-        .biomes
-        .get(((qy & 3) << 4 | ((z & 15) >> 2) << 2 | (x & 15) >> 2) as usize) as u16
+    let y = (y - min_y).clamp(0, sections.len() as i32 * 16 - 1);
+    let biomes = &sections[(y >> 4) as usize].biomes;
+    let index = if biomes.strategy().kind == horizon_core::paletted::Kind::BlockBiomes {
+        (y & 15) << 8 | (z & 15) << 4 | (x & 15)
+    } else {
+        ((y & 15) >> 2) << 4 | ((z & 15) >> 2) << 2 | (x & 15) >> 2
+    };
+    biomes.get(index as usize) as u16
 }
 
 /// A proto chunk saved before it became final. Decoration writes into a
@@ -1555,6 +1661,10 @@ pub struct SavedProto {
     pub block_entities: Vec<Tag>,
     /// Entities placed by structures, with absolute `Pos`.
     pub entities: Vec<Tag>,
+    /// Quart noise biomes retained while a proto chunk is below `features`.
+    pub noise_biomes: Option<Vec<PalettedContainer>>,
+    /// Below-zero retrogen metadata retained while the saved chunk resumes.
+    pub retrogen: Option<horizon_world::retrogen::BelowZeroRetrogen>,
 }
 
 /// Original metadata for a container whose loot has not been accessed.
@@ -1641,6 +1751,18 @@ pub struct ChunkExtras {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_built_in_level_goes_by_the_type_its_stem_names() {
+        let levels = super::LevelShapes::VANILLA;
+        let named = |id| levels.dimension_type_over(id, |_| "test:high");
+        assert_eq!(named("minecraft:overworld"), "test:high");
+        assert_eq!(named("test:pocket"), "test:pocket", "only built-in levels");
+        assert_eq!(
+            levels.dimension_type("minecraft:the_end"),
+            "minecraft:the_end"
+        );
+    }
+
+    #[test]
     fn a_worlds_extra_levels_keep_their_shape_and_type() {
         let shape = super::LevelShape::new(-128, 448, 448, true, false).unwrap();
         let levels = super::LevelShapes {
@@ -1665,6 +1787,82 @@ mod tests {
     }
 
     use super::*;
+    #[test]
+    fn the_global_unknown_scan_matches_reading_every_entry() {
+        let mut state = 0x853c_49e6_748f_ea9bu64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            state >> 11
+        };
+        for bits in [13u8, 15, 16, 17, 20] {
+            let strategy = Strategy::blocks(bits);
+            let words: Vec<u64> = (0..horizon_core::paletted::storage_len(bits, 4096))
+                .map(|_| next())
+                .collect();
+            let container =
+                PalettedContainer::from_wire(strategy, bits, Vec::new(), words).unwrap();
+            for limit in [0u64, 1, 1000, 35_723, 65_536, u64::from(u32::MAX)] {
+                let want = container.has(|id| u64::from(id) >= limit);
+                assert_eq!(
+                    global_any_at_least(&container, limit),
+                    want,
+                    "bits {bits} limit {limit}"
+                );
+            }
+        }
+    }
+    #[test]
+    fn the_global_unknown_scan_reaches_the_last_entry() {
+        // Every entry known (1), with `bad_at` entries at `limit` and the
+        // padding fields of the last word at the width's maximum: only the
+        // entries may trip the scan, and the very last entry must be reached
+        // (at 16 bits it ends a full word, at 17/20 it is the tail field).
+        let set_field = |words: &mut [u64], bits: u8, i: usize, v: u64| {
+            let per = 64 / usize::from(bits);
+            let shift = (i % per) * usize::from(bits);
+            let mask = ((1u64 << bits) - 1) << shift;
+            words[i / per] = (words[i / per] & !mask) | ((v << shift) & mask);
+        };
+        for bits in [16u8, 17, 20] {
+            let limit = if bits == 16 { 60_000u64 } else { 100_000 };
+            let per = 64 / usize::from(bits);
+            let total_fields = horizon_core::paletted::storage_len(bits, 4096) * per;
+            for bad_at in [0usize, 4094, 4095] {
+                let mut words = vec![0u64; horizon_core::paletted::storage_len(bits, 4096)];
+                for i in 0..4096 {
+                    set_field(&mut words, bits, i, 1);
+                }
+                for i in 4096..total_fields {
+                    set_field(&mut words, bits, i, (1u64 << bits) - 1);
+                }
+                set_field(&mut words, bits, bad_at, limit);
+                let container =
+                    PalettedContainer::from_wire(Strategy::blocks(bits), bits, Vec::new(), words)
+                        .unwrap();
+                assert!(
+                    global_any_at_least(&container, limit),
+                    "bits {bits} bad entry {bad_at}"
+                );
+            }
+            // No bad entry: the padding alone must not trip the scan.
+            let mut words = vec![0u64; horizon_core::paletted::storage_len(bits, 4096)];
+            for i in 0..4096 {
+                set_field(&mut words, bits, i, 1);
+            }
+            for i in 4096..total_fields {
+                set_field(&mut words, bits, i, (1u64 << bits) - 1);
+            }
+            let container =
+                PalettedContainer::from_wire(Strategy::blocks(bits), bits, Vec::new(), words)
+                    .unwrap();
+            assert!(
+                !global_any_at_least(&container, limit),
+                "bits {bits} padding only"
+            );
+        }
+    }
     #[test]
     fn extreme_y_queries_are_air_and_writes_leave_the_column_unchanged() {
         for layout in [ColumnLayout::VANILLA, ColumnLayout::new(0, 256).unwrap()] {
@@ -2092,8 +2290,14 @@ mod tests {
         assert_eq!(chunk.biome(0, 5000, 0), 9);
     }
 
+    #[cfg(test)]
+    static SHARED_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn shared_uniform_sections_reject_stale_palette_width_and_generation() {
+        let _guard = SHARED_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let layout = ColumnLayout::new(0, 32).unwrap();
         let current_bits = block_state_bits();
         let stale_bits = current_bits + 1;
@@ -2110,11 +2314,11 @@ mod tests {
         };
         assert_eq!(
             uniform_key(&stale_section),
-            Some((stale_block, 3, 0xF0, stale_bits))
+            Some((stale_block, 3, 0xF0, stale_bits, false))
         );
         assert_eq!(
             uniform_key(&current_section),
-            Some((stale_block, 3, 0xF0, current_bits))
+            Some((stale_block, 3, 0xF0, current_bits, false))
         );
 
         // Stale palette width must never enter SHARED via share_uniform or from_sections.
@@ -2130,7 +2334,7 @@ mod tests {
         if let Ok(shared) = SHARED.read()
             && let Some(map) = shared.as_ref()
         {
-            assert!(!map.contains_key(&(stale_block, 3, 0xF0, stale_bits)));
+            assert!(!map.contains_key(&(stale_block, 3, 0xF0, stale_bits, false)));
         }
 
         // Current-width sections share with each other and never adopt the stale-width section.
@@ -2162,7 +2366,7 @@ mod tests {
         if let Ok(shared) = SHARED.read()
             && let Some(map) = shared.as_ref()
         {
-            assert!(!map.contains_key(&(gen_block, 5, 0xA0, current_bits)));
+            assert!(!map.contains_key(&(gen_block, 5, 0xA0, current_bits, false)));
         }
         let mut fresh_a = vec![gen_section.clone(); layout.sections()];
         let fresh_chunk_a =
@@ -2178,5 +2382,75 @@ mod tests {
             &fresh_chunk_a.sections[0],
             &fresh_chunk_b.sections[0]
         ));
+    }
+
+    #[test]
+    fn prune_and_clear_shared_uniform_manage_entries_and_generation() {
+        let _guard = SHARED_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        clear_shared_uniform();
+        let current_bits = block_state_bits();
+        let live_key = (0x7FFF_3001, 2, 0xF0, current_bits, false);
+        let live_section = Section {
+            blocks: PalettedContainer::new(block_strategy(), live_key.0),
+            biomes: PalettedContainer::new(BIOME_STRATEGY, live_key.1),
+            light: Light::Uniform(live_key.2),
+        };
+        let mut live_holder = [Arc::new(live_section)];
+        share_uniform(&mut live_holder);
+
+        // Insert many short-lived uniform sections so capacity grows well above 64, then drop them.
+        for offset in 0..200u32 {
+            let dead_block = 0x7FFF_4000 + offset;
+            let dead_section = Section {
+                blocks: PalettedContainer::new(block_strategy(), dead_block),
+                biomes: PalettedContainer::new(BIOME_STRATEGY, 1),
+                light: Light::Uniform(0xF0),
+            };
+            let mut single = [Arc::new(dead_section)];
+            share_uniform(&mut single);
+        }
+        let capacity_before = SHARED
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .expect("SHARED populated")
+            .capacity();
+        assert!(capacity_before >= 201);
+
+        prune_shared_uniform();
+        {
+            let guard = SHARED
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let map = guard.as_ref().expect("SHARED remains initialized");
+            assert!(map.contains_key(&live_key));
+            assert!(Arc::ptr_eq(&map[&live_key], &live_holder[0]));
+            for offset in 0..200u32 {
+                assert!(
+                    !map.contains_key(&(0x7FFF_4000 + offset, 1, 0xF0, current_bits, false)),
+                    "dead uniform section {offset} should have been pruned"
+                );
+            }
+            assert!(
+                map.capacity() < capacity_before,
+                "expected shrink: {} -> {}",
+                capacity_before,
+                map.capacity()
+            );
+        }
+
+        let gen_before = shared_generation();
+        clear_shared_uniform();
+        assert!(shared_generation() > gen_before);
+        let cleared = SHARED
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(
+            cleared
+                .as_ref()
+                .is_none_or(|map| !map.contains_key(&live_key))
+        );
     }
 }

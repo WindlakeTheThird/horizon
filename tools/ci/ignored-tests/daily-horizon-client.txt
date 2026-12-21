@@ -45,6 +45,8 @@ horizon-client game::container_loot::tests::transfers_between_containers lib dai
 horizon-client game::crafting_recipe_kind_tests::registered_crafting_remainder_drops_through_server_item_toss lib daily resources
 horizon-client game::crafting_recipe_kind_tests::unregistered_serializer_failed_reload_preserves_previous_recipes lib daily resources
 horizon-client game::creatures::mob_pearl_hook_tests::a_landed_ender_pearl_bursts_into_portal_particles lib daily resources
+horizon-client game::creatures::spawn_eggs_tests::an_egg_on_your_own_wolf_gives_a_tame_pup_of_yours lib daily resources
+horizon-client game::creatures::spawn_eggs_tests::an_egg_used_on_a_block_plays_the_new_mobs_ambient_sound lib daily resources
 horizon-client game::dedicated::tests::console_logging_survives_closed_stdout lib daily child-process
 horizon-client game::dispenser::decision_tests::crown_is_prepared_once_for_three_and_eight_dispenser_candidates lib daily resources
 horizon-client game::dispenser::tests::dispensed_shears_cut_the_leads_a_server_player_holds lib daily game-boot
@@ -65,6 +67,7 @@ horizon-client game::equip_answers::tests::local_shift_click_prepares_once_and_p
 horizon-client game::equip_answers::tests::menu_replacement_with_an_unsubscribed_item_stays_stale lib daily resources
 horizon-client game::equip_answers::tests::missing_despawned_and_readmitted_entities_refuse_but_no_listener_keeps_data lib daily resources
 horizon-client game::equip_answers::tests::source_mutations_refuse_prepared_equip_without_reconversion_or_callback lib daily resources
+horizon-client game::explosion::exposure_shortcut_tests::exposure_by_the_table_and_the_cell_walk_is_the_rays_exposure lib daily resources
 horizon-client game::explosion_detonate::tests::a_nested_blast_keeps_its_own_spared lib daily game-boot
 horizon-client game::explosion_detonate::tests::a_position_taken_out_keeps_its_block lib daily game-boot
 horizon-client game::explosion_detonate::tests::an_added_entity_is_hurt_and_an_empty_handle_is_refused lib daily game-boot
@@ -95,6 +98,7 @@ horizon-client game::gui_clips::dispatch_tests::a_hook_call_clips_what_its_mod_d
 horizon-client game::gui_entity::tests::a_screen_draws_a_mob_by_type_once_and_refuses_what_it_cant_draw lib daily game-boot
 horizon-client game::horse_jump_sound_tests::a_guests_riding_jump_plays_the_jump_sound_once lib daily resources
 horizon-client game::initial_spawn_tests::a_spawn_search_follows_the_level_seed lib daily resources
+horizon-client game::integrated::tests::a_split_guest_cannot_drain_edits_while_the_owner_waits_for_its_lod_source lib daily resources
 horizon-client game::item_actions::interaction_click_tests::a_click_on_a_server_interaction_records_it_and_ends_there lib daily game-boot
 horizon-client game::item_entities::give_fake_item_tests::give_that_fits_draws_from_the_players_random lib daily resources
 horizon-client game::item_entities::give_fake_item_tests::give_that_fits_spawns_a_fake_item_that_is_never_picked_up lib daily resources
@@ -315,12 +319,16 @@ horizon-client game::server_reload::tests::datapack_publication_tests::data_map_
 horizon-client game::server_reload::tests::datapack_publication_tests::data_map_reload_add_uses_staged_membership lib daily game-boot
 horizon-client game::server_reload::tests::datapack_publication_tests::data_map_reload_remove_uses_staged_membership lib daily game-boot
 horizon-client game::server_reload::tests::datapack_publication_tests::datapack_game_open_reload_and_exhaustion_are_atomic lib daily game-boot
+horizon-client game::server_reload::tests::datapack_publication_tests::failed_registry_load_keeps_the_old_recipes_until_repaired lib daily game-boot
 horizon-client game::server_reload::tests::datapack_publication_tests::refused_reload_names_the_pack_and_keeps_the_old_generation lib daily game-boot
 horizon-client game::server_reload::tests::datapack_publication_tests::remote_reload_never_decodes_local_registry_files lib daily game-boot
 horizon-client game::server_travel::changed_dimension_tests::a_command_teleport_into_the_nether_is_heard_once_on_every_server lib daily resources
 horizon-client game::server_travel::changed_dimension_tests::a_nether_portal_trip_is_heard_once_on_every_server lib daily resources
 horizon-client game::server_travel::changed_dimension_tests::an_end_gateway_jump_within_the_level_is_not_heard_on_any_server lib daily resources
 horizon-client game::server_travel::credits_respawn_tests::the_credits_respawn_waits_for_the_client_to_load lib daily resources
+horizon-client game::server_travel::end_exit_tests::a_gone_bed_at_the_end_exit_sends_no_respawn_block_available lib daily resources
+horizon-client game::server_travel::end_exit_tests::a_player_with_no_respawn_point_leaves_the_end_facing_the_spawn_angle lib daily resources
+horizon-client game::server_travel::end_exit_tests::the_end_exit_arrives_level_at_the_bed_it_slept_in lib daily resources
 horizon-client game::server_travel::hold_tests::a_cross_level_tp_finds_the_sleeper_again_after_a_listener_removes_a_fake lib daily resources
 horizon-client game::server_travel::hold_tests::a_cross_level_tp_stops_the_item_in_use lib daily resources
 horizon-client game::server_travel::hold_tests::a_cross_level_tp_wakes_the_sleeper_it_moves lib daily resources

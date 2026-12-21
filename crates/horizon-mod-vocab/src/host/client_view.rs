@@ -35,6 +35,44 @@ pub trait ClientViewClientHost {
     #[access(ClientSetup)]
     fn set_hud_mode(&mut self, mode: HudMode);
     /// Side: client.
+    /// Which contextual bar the HUD shows above the hotbar now
+    /// (`Hud.nextContextualInfoState`): the jump bar while a controlled
+    /// jumpable mount is charging or recharging (or whenever one is ridden
+    /// and no waypoints are tracked), else the experience bar while
+    /// experience changed in the last 100 ticks or an experience-bar pin is
+    /// in force, else the locator bar while the server tracks waypoints,
+    /// else the experience bar in survival and adventure, else `Empty`.
+    /// `Empty` outside a client world. This is the choice the
+    /// `minecraft:contextual_info_bar` layer body branches on, pin included,
+    /// so a mod painting in `gui_layer_post` can gate on it instead of
+    /// re-deriving the choice from the waypoint, mount and experience reads.
+    /// It reports the choice, not whether the HUD is drawn: F1 and the other
+    /// visibility gates still apply to the drawing.
+    #[access(ClientSetup)]
+    fn current_contextual_bar(&self) -> ContextualBar;
+    /// Side: client.
+    /// Pins the experience bar as the contextual bar for as long as the
+    /// calling mod keeps the pin, or releases the calling mod's pin with
+    /// `false`. While any enabled mod pins it, the experience bar wins over
+    /// the locator bar even when no experience changed recently, as if
+    /// `Hud.willPrioritizeExperienceInfo` were always true; the level number
+    /// draws as it does for the recent-change bar. The pin never beats the
+    /// jump bar: while the player controls a jumpable mount the pin is
+    /// suppressed and the vanilla choice stands, and it takes effect again
+    /// on dismount. It also does nothing where there is no experience bar to
+    /// show (creative and spectator keep the locator bar or `Empty`). The
+    /// pin changes only which bar wins: experience gain, the 100-tick
+    /// recent-change window and the locator bar's own tracking are
+    /// untouched, and releasing the last pin returns to the vanilla choice
+    /// at once. Each mod holds its own pin, so one mod releasing does not
+    /// unpin another's; a disabled mod's pin does not count. Call it from a
+    /// tick or setup when the setting changes, not from a draw hook.
+    /// Returns `false`, recording nothing, when the call is not a mod's or
+    /// not on the client window; `true` means the calling mod's pin state
+    /// was recorded, not that the experience bar is the one showing now.
+    #[access(ClientSetup)]
+    fn set_experience_bar_pinned(&mut self, pinned: bool) -> bool;
+    /// Side: client.
     /// Show styled `line` in this client's action bar, replacing the previous overlay
     /// message and restarting its normal 60-tick lifetime. Available while playing,
     /// including from local key callbacks on a remote server; sends nothing to the server.
@@ -72,6 +110,19 @@ pub trait ClientViewClientHost {
     /// reconfiguring.
     #[access(ClientSetup)]
     fn tick_rate(&self) -> Option<ClientTickRate>;
+    /// Side: client.
+    /// The saved data of filled map `id` as this client holds it: its centre, scale,
+    /// dimension, flags and 128 by 128 packed pixels ([`MapState::colors`]). None outside
+    /// a client world, for an id no map has and for a map this client has not received.
+    #[access(ClientSetup)]
+    fn map_data(&self, id: i32) -> Option<MapState>;
+    /// Side: client.
+    /// The 62 vanilla map base colours as ARGB integers, indexed by the upper six bits
+    /// of each packed pixel in [`MapState::colors`]. Entry 0 is transparent and entries
+    /// 1 to 61 are opaque. The lower two bits of a pixel are its shade (0 to 3);
+    /// `BlockStates::map_color_rgba` decodes a packed pixel to shaded RGBA bytes.
+    #[access(ClientSetup)]
+    fn map_palette(&self) -> Vec<u32>;
     /// Side: client.
     /// The first block along the view within `distance` (at most 1024), past the loaded chunks over the distant terrain.
     #[access(ClientSetup)]
@@ -239,6 +290,14 @@ pub trait ClientViewClientHost {
     #[access(WorldOnly)]
     fn set_camera_entity(&mut self, entity: EntityRef) -> bool;
     /// Side: client.
+    /// Whether vanilla's crosshair attack indicator sees a living, alive entity in the current
+    /// main-hand attack reach. `true` is the target state; `false` means the crosshair is
+    /// not over an attackable living target, there is no client world, or no local player.
+    /// This is the same target check the HUD uses for the full attack indicator.
+    #[access(ClientSetup)]
+    #[game_method(native_crosshair_living)]
+    fn crosshair_living(&self) -> bool;
+    /// Side: client.
     /// The ordinary block-or-entity pick (Minecraft.hitResult), using the
     /// game's targeting ray, reach and occlusion. None without a client world
     /// or on a miss. Entity hits carry this client level's epoch. Unlike
@@ -265,4 +324,18 @@ pub trait ClientViewClientHost {
     /// outside a world.
     #[access(ClientSetup)]
     fn mining_destroy_delay(&self) -> u32;
+    /// Side: client.
+    /// The jumpable vehicle the local player currently controls
+    /// (`LocalPlayer.jumpableVehicle`): a saddled horse, donkey, mule,
+    /// skeleton/zombie horse, nautilus, or a saddled camel that is neither
+    /// sitting nor in a pose transition (`Camel.canJump`), and only in the
+    /// controlling seat. None when not riding a jumpable vehicle or outside a
+    /// client world.
+    #[access(ClientSetup)]
+    fn jumpable_vehicle(&self) -> Option<EntityRef>;
+    /// Side: client.
+    /// Whether the client's locator bar currently tracks any waypoints
+    /// (`ClientWaypointManager.hasWaypoints`). False outside a client world.
+    #[access(ClientSetup)]
+    fn has_waypoints(&self) -> bool;
 }

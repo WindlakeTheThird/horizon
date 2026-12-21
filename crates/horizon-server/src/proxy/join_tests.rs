@@ -42,7 +42,7 @@ impl FakeGame {
 
     /// On `port` (0: any), as a game restarted where the last one was.
     pub fn start_on(port: u16, secret: &[u8]) -> Self {
-        let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let listener = bind_retrying(port);
         let port = listener.local_addr().unwrap().port();
         let seen = Arc::new(Mutex::new(Seen::default()));
         let streams: Arc<Mutex<Vec<TcpStream>>> = Arc::default();
@@ -162,6 +162,7 @@ fn serve(stream: TcpStream, seen: &Mutex<Seen>, secret: &[u8]) -> Result<(), wir
                 properties: vec![],
             },
             session: uuid,
+            options: 0,
         })
         .encode(),
     )?;
@@ -192,6 +193,34 @@ fn serve(stream: TcpStream, seen: &Mutex<Seen>, secret: &[u8]) -> Result<(), wir
     }
 }
 
+/// The player's end of login: LoginFinished names the connection options (26.4), which the
+/// client switches on around its LoginAcknowledged, as `login_client` does for a real client.
+fn finish_login(c: &mut Connection, name: Option<&str>) {
+    let mut threshold = None;
+    loop {
+        let (id, payload) = c.recv().unwrap();
+        match login::Clientbound::decode(id, &payload).unwrap() {
+            login::Clientbound::SetupCompression(t) => threshold = Some(t.threshold),
+            login::Clientbound::LoginFinished(done) => {
+                if let Some(name) = name {
+                    assert_eq!(done.profile.name, name);
+                }
+                let ack = login::Serverbound::LoginAcknowledged(wire::Empty).encode();
+                wire::login_client::apply_connection_options(
+                    c,
+                    done.options,
+                    threshold,
+                    None,
+                    &ack,
+                )
+                .unwrap();
+                return;
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
 /// A client's whole join through the proxy at `port`, up to the game's Login packet; the connection is kept.
 pub fn join(port: u16, name: &str, said: &[(i32, Vec<u8>)]) -> Connection {
     let mut c = Connection::connect("127.0.0.1", port, Duration::from_secs(5)).unwrap();
@@ -216,19 +245,7 @@ pub fn join(port: u16, name: &str, said: &[(i32, Vec<u8>)]) -> Connection {
         .encode(),
     )
     .unwrap();
-    loop {
-        let (id, payload) = c.recv().unwrap();
-        match login::Clientbound::decode(id, &payload).unwrap() {
-            login::Clientbound::Compression(t) => c.set_compression(t.threshold),
-            login::Clientbound::LoginFinished(done) => {
-                assert_eq!(done.profile.name, name);
-                break;
-            }
-            other => panic!("{other:?}"),
-        }
-    }
-    c.send(&login::Serverbound::LoginAcknowledged(wire::Empty).encode())
-        .unwrap();
+    finish_login(&mut c, Some(name));
     for (id, payload) in said {
         c.send(&body(*id, payload)).unwrap();
     }
@@ -250,6 +267,28 @@ pub fn join(port: u16, name: &str, said: &[(i32, Vec<u8>)]) -> Connection {
         (ids::play::clientbound::LOGIN, &b"login"[..])
     );
     c
+}
+
+/// Bind `port` (0: any), waiting out a restart's old sockets.
+///
+/// A restarted game rebinds the port its predecessor listened on: that game's
+/// connection threads can still hold sockets on it for a moment, and once it is
+/// free another test's ephemeral bind can take it. Both clear on their own, so
+/// retry rather than failing the run on the first `AddrInUse`.
+fn bind_retrying(port: u16) -> TcpListener {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        match TcpListener::bind(("127.0.0.1", port)) {
+            Ok(listener) => return listener,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::AddrInUse
+                    && std::time::Instant::now() < deadline =>
+            {
+                thread::sleep(std::time::Duration::from_millis(10))
+            }
+            Err(error) => panic!("could not bind the game's port {port}: {error}"),
+        }
+    }
 }
 
 pub fn free_port() -> u16 {
@@ -312,6 +351,15 @@ fn a_player_joins_chats_and_the_game_sees_who_they_are() {
     assert!(seen.config.iter().any(|(id, p)| *id
         == ids::configuration::serverbound::CLIENT_INFORMATION
         && p == &[1, 2, 3]));
+    // One acknowledgement only: a second LoginAcknowledged would reach the game as a
+    // FinishConfiguration before the client's information.
+    assert_eq!(
+        seen.config.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        [
+            ids::configuration::serverbound::CLIENT_INFORMATION,
+            ids::configuration::serverbound::FINISH_CONFIGURATION
+        ]
+    );
     assert_eq!(seen.play.last().unwrap(), &(ECHO, b"hello".to_vec()));
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -501,16 +549,7 @@ impl Player {
             .encode(),
         )
         .unwrap();
-        loop {
-            let (id, payload) = c.recv().unwrap();
-            match login::Clientbound::decode(id, &payload).unwrap() {
-                login::Clientbound::Compression(t) => c.set_compression(t.threshold),
-                login::Clientbound::LoginFinished(_) => break,
-                other => panic!("{other:?}"),
-            }
-        }
-        c.send(&login::Serverbound::LoginAcknowledged(wire::Empty).encode())
-            .unwrap();
+        finish_login(&mut c, None);
         Self {
             c,
             state: Phase::Config,

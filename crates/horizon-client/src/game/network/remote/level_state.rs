@@ -3,7 +3,7 @@
 use super::*;
 
 impl Game<'_> {
-    pub(super) fn set_registries_body(&mut self, registries: Arc<Dynamic>) {
+    pub(super) fn set_registries_body(&mut self, registries: Arc<Dynamic>) -> Result<()> {
         let entries: Vec<(&str, serde_json::Value)> = registries
             .registries
             .get("minecraft:enchantment")
@@ -16,18 +16,43 @@ impl Game<'_> {
                 ))
             })
             .collect();
-        let enchantments = match self
+        let enchantments = self
             .stations()
             .enchantments
             .with_entries(entries.iter().map(|(n, v)| (*n, v)))
-        {
-            Ok(table) => table.map(Arc::new),
-            Err(error) => {
-                log::warn!("Horizon: refused enchantment registry: {error}");
-                return;
-            }
-        };
+            .map_err(|why| format!("enchantment registry: {why}"))?
+            .map(Arc::new);
         let banners = self.stations().banners.synced(&registries).map(Arc::new);
+        let items = self.server_items(&registries);
+        let files = Arc::new(horizon_client::lan::data::world::Definitions::received(
+            &registries,
+        )?);
+        let has = |key: &str| registries.registries.contains_key(key);
+        let tests = has("minecraft:test_instance")
+            .then(|| crate::game::test_instances::Tests::bind(&files, &self.ui.rules))
+            .transpose()?;
+        let transformers = has("minecraft:block_transformer")
+            .then(|| {
+                horizon_client::block_transform::Transformers::from_entries(
+                    self.pack.assets.registry,
+                    files.entries("block_transformer"),
+                    files.entries("worldgen/block_state_provider"),
+                )
+            })
+            .transpose()?;
+        let sulfur = has("minecraft:sulfur_cube_archetype")
+            .then(|| {
+                horizon_client::mobs::sulfur_cube::Archetypes::bind(
+                    &files,
+                    items.as_deref().unwrap_or_else(|| self.items()),
+                    &self.res.motion().attributes,
+                    &|name| horizon_client::mobs::NamedDamage::received(&registries, name),
+                )
+            })
+            .transpose()?
+            .map(Arc::new);
+
+        // No table becomes visible until every registry above has bound.
         // The server's biomes the game lacks (a world data pack's) join the
         // game's table, from the data it sent: colours, meshing and the
         // chunk format all go through that table. The window's own server
@@ -45,6 +70,14 @@ impl Game<'_> {
                 self.streaming.reload_resources(&mut self.world, context);
             }
         }
+        // The server's painting variants (a pack's included, data and all)
+        // are stored on the remote session so this window resolves remote
+        // paintings by the same names and sizes the server placed them with,
+        // while keeping `self.painting_variants` untouched as the prepared fallback.
+        let painting_variants = crate::game::paintings::PaintingVariants::from_synced(
+            &registries,
+            &self.painting_variants,
+        );
         let biomes: Vec<u16> = registries
             .registries
             .get(BIOME_REGISTRY)
@@ -54,20 +87,42 @@ impl Game<'_> {
                     .collect()
             })
             .unwrap_or_default();
-        let items = self.server_items(&registries);
         self.set_server_items(items);
+        if registries
+            .registries
+            .contains_key("minecraft:decorated_pot_pattern")
+        {
+            self.res.block_entity_render().bind_pot_patterns(
+                self.res.item_defaults().entries(),
+                files.entries("decorated_pot_pattern"),
+            );
+        }
         if let Some(r) = self.remote.as_mut() {
+            if let Some(table) = &sulfur {
+                table.publish_client();
+            }
+            r.sulfur = sulfur;
+            r.transformers = transformers;
+            r.definitions = Some(files);
+            r.tests = tests;
             r.enchantments = enchantments;
             r.banners = banners;
+            r.painting_variants = painting_variants;
             let bits = ceil_log2(biomes.len());
             let column = r.chunk_format.layout();
-            r.chunk_format =
-                Arc::new(ChunkFormat::new(&r.dimension, biomes, bits).in_column(column));
+            let noise_biomes =
+                !r.session.server_version().is_pinned_layout();
+            r.chunk_format = Arc::new(
+                ChunkFormat::new(&r.dimension, biomes, bits)
+                    .with_noise_biomes(noise_biomes)
+                    .in_column(column),
+            );
             r.registries = registries;
             r.resolve_clocks();
         }
         self.sync_enchantment_registries();
         self.invalidate_tagged_shader_ids();
+        Ok(())
     }
     /// Switch to a (possibly new) dimension: a fresh client level.
     pub(super) fn enter_remote_dimension_body(
@@ -105,17 +160,40 @@ impl Game<'_> {
         // A Horizon server's bulk edit sends whole columns with the light
         // from before its relight; any other server's packet light is final.
         let relight_resent = r.quiet_commands;
-        let format = r.level_format(spawn, self.res.environment());
+        let dimension_name = r
+            .registries
+            .name("minecraft:dimension_type", spawn.dimension_type)
+            .unwrap_or("minecraft:overworld");
+        let base = self.res.environment_of(dimension_name);
+        let format = r.level_format(spawn, base);
         let (dimension, shape) = (format.dimension, format.shape);
         r.chunk_format = format.chunk_format;
         r.level_facts = format.facts;
-        r.level_environment = format.environment;
+        let packed = self.pack.environment_of(&spawn.dimension);
+        let timelines = format.timelines;
+        r.level_environment = format
+            .environment
+            .zip(format.type_data)
+            .map(|(base, data)| {
+                level_format::LevelEnvironment::with_timelines(
+                    base,
+                    data,
+                    timelines,
+                    &spawn.dimension,
+                    packed,
+                )
+            });
+        // A same-level respawn may replace the type without changing the clock or rain.
+        self.sky_darken_memo.set(None);
         r.dimension = dimension;
         r.resolve_clocks();
         self.world.day_time = r.clock_time(r.default_clock);
         r.level = spawn.dimension.clone();
         r.level_key = mod_api::__private::dimension_key(&spawn.dimension);
-        r.hashed_seed = spawn.seed;
+        // 26.4's spawn info has no seed (its chunks hold their biomes zoomed); an older server's
+        // adapter keeps the one it sent.
+        let biome_seed = r.session.biome_seed();
+        r.hashed_seed = biome_seed.unwrap_or(0);
         r.game_mode = spawn.game_type;
         r.flat = spawn.flat;
         r.loaded_sent = false;
@@ -160,7 +238,7 @@ impl Game<'_> {
             streaming.radius = self.streaming.radius;
             self.streaming = streaming;
             let (time, day) = (self.world.game_time, self.world.day_time);
-            self.reset_client_world(spawn.seed);
+            self.reset_client_world(biome_seed.unwrap_or(0));
             // Entity IDs belong to this ClientLevel, not the connection. A
             // same-level respawn keeps it; a replacement invalidates handles.
             self.native_lifecycle_open_started();
@@ -175,6 +253,7 @@ impl Game<'_> {
             self.clear_client_particles();
             if let Some(r) = self.remote.as_mut() {
                 r.entities.clear();
+                r.general_entities.clear();
                 r.entity_mirror.clear();
                 r.passenger_vehicles.clear();
                 r.lerps.clear();
@@ -207,14 +286,18 @@ impl Game<'_> {
             }
         }
         self.streaming.relight_resent = relight_resent;
+        if biome_seed.is_none() {
+            self.clear_lod_for_world_entry();
+        }
         let has_sky = self
             .remote
             .as_ref()
             .is_none_or(|r| r.dimension.has_skylight);
         self.streaming.sky_light = has_sky;
         self.streaming.nether_shading = self.nether_lighting();
-        // The seed in SpawnInfo is already the hashed one the client's BiomeManager holds.
-        self.streaming.biome_zoom = horizon_core::biome::BiomeZoom::new(spawn.seed);
+        // An older server's seed is already the hashed one its client's BiomeManager holds; a
+        // 26.4 server's chunks hold a biome per block, which no zoom reads.
+        self.streaming.biome_zoom = horizon_core::biome::BiomeZoom::new(biome_seed.unwrap_or(0));
         let player = self.player.as_ref();
         self.particles
             .detach_tracking_target(TrackingTarget::LocalPlayer, || {
@@ -352,7 +435,7 @@ impl Game<'_> {
     /// the icon the server sends (`ServerList.saveSingleServer`). Single
     /// player has no entry.
     pub(super) fn remote_server_data_body(&mut self, icon: Option<&[u8]>) {
-        let (Some(r), Some(png)) = (self.remote.as_ref(), icon) else {
+        let Some(r) = self.remote.as_ref() else {
             return;
         };
         if self.integrated.is_some() {
@@ -362,7 +445,8 @@ impl Game<'_> {
             horizon_client::multiplayer::save_server_icon(
                 &dir.join("saves"),
                 &r.session.address,
-                png,
+                self.server_packs.server_name.as_deref(),
+                icon,
             );
         }
     }

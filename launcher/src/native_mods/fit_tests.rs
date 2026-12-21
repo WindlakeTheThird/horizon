@@ -111,6 +111,7 @@ fn uses_table_changes_and_removal_invalidate_the_installed_build() {
             Profile::Optimized,
             Target::Client,
             None,
+            None,
             &[copied],
         )
         .unwrap();
@@ -326,10 +327,10 @@ fn every_message_names_the_mod_the_builds_and_the_worlds() {
         ],
     };
     let build = "nightly-2026-11-13 (afe471c)";
-    let expected = "Greeter doesn't fit this game.\nIt was made for another Horizon version and this instance runs \
-         nightly-2026-11-13 (afe471c). Since then the game changed 2 things that Greeter uses: the hook \
-         player_logged_in (changed); the method ServerHost::give_item (removed).\nThe game will be \
-         built without Greeter, which stays installed. Ask its author for an update made for this game.";
+    let expected = "Greeter isn't compatible with nightly-2026-11-13 (afe471c).\nMade for another Horizon version; this instance \
+         runs nightly-2026-11-13 (afe471c). Since then the game changed 2 things Greeter uses; details are in the \
+         build log.\nThe game will be built without Greeter, which stays installed. Ask its author for an update \
+         made for this game.";
     for age in [Age::Older, Age::Unknown] {
         assert_eq!(refusal("Greeter", &misfit(age), build), expected);
     }
@@ -352,6 +353,81 @@ fn every_message_names_the_mod_the_builds_and_the_worlds() {
          for good."
     );
     assert!(worlds_at_stake("Greeter", build, &["Home".into()]).contains("One of your worlds"));
+}
+
+/// #24312: several mods that don't fit read as one grouped refusal, not
+/// one paragraph per mod.
+#[test]
+fn several_unfit_mods_get_one_grouped_refusal() {
+    let mods: Vec<(String, Verdict)> = ["Earshot", "Greeter"]
+        .into_iter()
+        .map(|name| {
+            (
+                name.to_string(),
+                Verdict::DoesNotFit {
+                    made_for: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+                    age: Age::Older,
+                    misfits: vec![Misfit {
+                        id: "hook:player_logged_in".into(),
+                        change: Change::Changed,
+                    }],
+                },
+            )
+        })
+        .collect();
+    let said = refusal_grouped(&mods, "the Dec 13 update");
+    assert!(
+        said.starts_with("2 mods aren't compatible with the Dec 13 update."),
+        "{said}"
+    );
+    assert!(
+        said.contains("Earshot (another Horizon version) and Greeter (another Horizon version) haven't been updated"),
+        "{said}"
+    );
+    assert!(said.contains("Details are in the build log."), "{said}");
+    assert!(
+        said.contains("built without them; they stay installed"),
+        "{said}"
+    );
+    assert_eq!(said.matches("aren't compatible").count(), 1, "{said}");
+}
+
+/// #24312: mods made for the same newer build get the update direction,
+/// not the ask-the-author remedy.
+#[test]
+fn grouped_newer_mods_get_the_update_direction() {
+    let mods: Vec<(String, Verdict)> = ["Earshot", "Greeter"]
+        .into_iter()
+        .map(|name| {
+            (
+                name.to_string(),
+                Verdict::DoesNotFit {
+                    made_for: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+                    age: Age::Newer,
+                    misfits: vec![Misfit {
+                        id: "hook:player_logged_in".into(),
+                        change: Change::Changed,
+                    }],
+                },
+            )
+        })
+        .collect();
+    let said = refusal_grouped(&mods, "the Dec 13 update");
+    assert!(
+        said.starts_with("2 mods aren't compatible with the Dec 13 update."),
+        "{said}"
+    );
+    assert!(
+        said.contains(
+            "were made for another Horizon version, which is newer than the Dec 13 update"
+        ),
+        "{said}"
+    );
+    assert!(
+        said.contains("Update this instance to another Horizon version to use it"),
+        "{said}"
+    );
+    assert!(!said.contains("Ask their authors"), "{said}");
 }
 
 #[test]
@@ -817,5 +893,34 @@ fn judge_all_loads_build_data_game_fingerprints_for_mixin_mod() {
         )]
     );
 
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn only_api_source_with_matching_uses_can_cross_the_game_upgrade() {
+    let dir = project_dir("fit-previous", Some(&[("fn:give", "h1")]), None);
+    let verdict = |game: &str| {
+        let bundle = crate::native_mods::bundle_in(&dir).unwrap().unwrap();
+        let project = api::Project::read(&bundle).unwrap();
+        judge_with_game_loader(
+            &project,
+            OTHER_BUILD,
+            game,
+            &mut || Ok(Rc::new(surface(&[("fn:give", "h1")]))),
+            &mut || panic!("cross-game fit must never use game-code fingerprints"),
+        )
+        .unwrap()
+    };
+    assert!(matches!(verdict("26.4.1"), Verdict::Fits { .. }));
+    assert!(matches!(verdict("26.5"), Verdict::Exact { .. }));
+    let path = dir.join("horizon-mod.toml");
+    let base = std::fs::read_to_string(&path).unwrap();
+    for row in [
+        "[[native.mixin]]\nid='m'\ntarget='game::tick'\nkind='HEAD'\nhelper='src/m.rs'\n",
+        "[[internals]]\nkind='fn'\npath='game::helper'\nhash='int_h1'\n",
+    ] {
+        std::fs::write(&path, format!("{base}\n{row}")).unwrap();
+        assert!(matches!(verdict("26.4.1"), Verdict::Exact { .. }));
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }

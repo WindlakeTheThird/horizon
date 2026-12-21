@@ -23,7 +23,7 @@ pub(super) struct Preview {
     pub(super) left_out: Vec<nm::LeftOut>,
 }
 
-// Values: `mod-step-<key>`, `mod-error-<key>`, `mod-worlds[-many|-unbuilt]`, `mod-update-<all-fit|some|world|worlds>`,
+// Values: `mod-step-<key>`, `mod-error-<key>`, `mod-worlds[-many|-unbuilt|-startup]`, `mod-update-<all-fit|some|world|worlds>`,
 // `mod-fit`, `mod-left-out`, `mod-trust[-generic|-registry]`, `mod-log[-failed]` (keys: see `step` and `error`).
 
 /// Builds as `sdk_cache::shown` names them to players: as the Versions page does, no commit.
@@ -67,6 +67,8 @@ fn row(name: &str, kind: ModKind, error: Option<&str>) -> ModRow {
         native: None,
         internals: Vec::new(),
         kind: Some((kind, name.into())),
+        required_by: Vec::new(),
+        missing_deps: Vec::new(),
     }
 }
 
@@ -251,6 +253,25 @@ impl Launcher {
                 ));
                 self.native_done = step("done").map(|step| step.label());
             }
+            // The same wait, before preparation starts and during Home's download preview.
+            ("step", "wait" | "prepare") => {
+                let needs = "nightly-2026-11-13".to_owned();
+                if self.preparing {
+                    self.prepare_job =
+                        Some(backend::prepare_job::Preparation::preview(needs.clone()));
+                }
+                self.wait_for_prepare(nm::prepare_first::Waiting {
+                    snapshot: nm::prepare_first::Snapshot::of(
+                        &instances::selected(),
+                        None,
+                        needs.clone(),
+                        false,
+                        true,
+                    ),
+                    needs,
+                    started: false,
+                });
+            }
             ("step", "start") => {
                 self.native_step = Some(tr("Starting the build").into());
                 self.first_build = Some(compiler_bytes());
@@ -281,6 +302,11 @@ impl Launcher {
                 let stake = stake(worlds, unbuilt);
                 self.native_error = Some(stake.text.clone());
                 self.keep_stop(&stake);
+                // `mod-worlds-startup`: on the tab Home starts on, as right after startup, rather
+                // than on Installed mods (#25695).
+                if key == "startup" {
+                    self.home_tab = home_tabs::HomeTab::Overview;
+                }
             }
             ("update", key) => {
                 let to = "nightly-2026-11-13".to_owned();

@@ -15,11 +15,11 @@ use super::{
         NoiseBasedAquifer, RegistryAquiferBlockStates,
     },
     biome::BiomeId,
-    biome_chunk::{BiomeChunk, BiomeRegionError},
+    biome_chunk::{BiomeChunk, BiomeRegionError, BlockBiomeChunk, bake_block_biomes},
     biome_chunks::BiomeChunks,
     biome_source::{BiomeSourceCatalog, ResolvedBiomeSource, regions::RegionLayout},
     biome_temperature::{BiomeTemperature, BiomeTemperatureSettings},
-    carver::{CarverCatalog, WorldCarver, generate_carving_mask},
+    carver::{CarverCatalog, WorldCarver, generate_carving_mask_seeded},
     carving::{CarvingBlocks, apply_carving_mask_shared},
     climate::{ClimateSampler, decode_parameter, quantize},
     decode_noise,
@@ -30,7 +30,10 @@ use super::{
         MaterialRule, MaterialRuleError, MaterialRuleLibrary, MaterialSurfaceQueries,
     },
     material_extensions::{ExtensionBlocks, ExtensionNoises, MaterialExtensions},
-    material_stage::{SurfaceInputs, TopMaterialInputs, build_surface_shared},
+    material_stage::{
+        FusedTerrainInputs, SurfaceInputs, TopMaterialInputs, build_surface_shared,
+        build_terrain_fused,
+    },
     material_surface::{ClayBandBlocks, MaterialSurface, SurfaceGrid},
     overrides::{self, WorldgenOverrides},
     router::{NoiseRouter, RouterField, RouterSamplers},
@@ -218,6 +221,7 @@ fn joined<T>(thread: std::thread::JoinHandle<T>) -> T {
 pub struct ProtoChunk {
     pub terrain: TerrainChunk<'static, GenBlockStates>,
     biomes: Arc<BiomeChunk<BiomeId>>,
+    baked_biomes: Arc<BlockBiomeChunk<BiomeId>>,
     data: Arc<GeneratorData>,
     decorated: bool,
     /// Block-entity data placed by structures and template features, in
@@ -246,7 +250,7 @@ impl ProtoChunk {
             lists,
             heightmaps,
             other,
-            self.biomes.heap_bytes(),
+            self.biomes.heap_bytes() + self.baked_biomes.heap_bytes(),
             std::mem::size_of::<Self>()
                 + self.block_entities.capacity()
                     * std::mem::size_of::<([i32; 3], horizon_core::nbt::Compound)>()
@@ -315,6 +319,25 @@ impl ProtoChunk {
     }
     pub fn biomes(&self) -> &BiomeChunk<BiomeId> {
         &self.biomes
+    }
+    pub fn noise_biome_sections(&self) -> impl Iterator<Item = &[BiomeId; 64]> {
+        (0..).map_while(|index| self.biomes.section(index))
+    }
+    pub fn replace_noise_biomes(&mut self, sections: Vec<[BiomeId; 64]>) {
+        let mut replacement = BiomeChunk::new(
+            self.position(),
+            self.biomes.quart_range().0 * 4,
+            self.terrain.height(),
+            BiomeId(0),
+        )
+        .expect("existing biome bounds");
+        for (index, values) in sections.into_iter().enumerate() {
+            replacement.set_section(index, values);
+        }
+        self.biomes = Arc::new(replacement);
+    }
+    pub fn baked_biomes(&self) -> &BlockBiomeChunk<BiomeId> {
+        &self.baked_biomes
     }
     pub fn data(&self) -> &Arc<GeneratorData> {
         &self.data
@@ -387,6 +410,8 @@ struct Settings {
 struct Pipeline<R: RandomSource> {
     data: Arc<GeneratorData>,
     seed: i64,
+    /// The level's dimension id (`minecraft:overworld`), threaded into decoration.
+    dimension: Option<String>,
     settings: Settings,
     root: R::Positional,
     router: RouterSamplers,
@@ -398,6 +423,8 @@ struct Pipeline<R: RandomSource> {
     surface: MaterialSurface<R::Positional>,
     noises: BTreeMap<String, Arc<dyn Noise>>,
     extensions: MaterialExtensions<R::Positional>,
+    /// The level's coordinate map (`coordinate_map::coordinate_map_for`), for what reads chunks, not columns.
+    coordinate_map: Option<Arc<dyn horizon_core::density::CoordinateMap>>,
     picker: GlobalFluidPicker,
     zoom: BiomeZoom,
     biome_cache: BiomeCache,
@@ -417,6 +444,8 @@ struct Pipeline<R: RandomSource> {
     spawn_target: Vec<SpawnTargetPoint>,
     /// The chunks an older version generated, which new chunks blend with.
     old_world: std::sync::OnceLock<Arc<dyn super::blending::OldWorld>>,
+    /// Optional server salt mixed into placed-feature decoration seeding (`0` = vanilla).
+    feature_seed_salt: std::sync::atomic::AtomicI64,
     /// The noise settings' `debug_functions`: label and sampler.
     debug_density: Vec<(String, Arc<dyn DensitySampler>)>,
     spawn_position: std::sync::OnceLock<[i32; 2]>,
@@ -433,6 +462,7 @@ struct Recipe {
     stem: Value,
     with_structures: bool,
     regions: Option<Arc<RegionLayout>>,
+    coordinate_map: Option<Arc<dyn horizon_core::density::CoordinateMap>>,
     /// The level's dimension, so a reseeded generator asks for its chunk shaper again
     /// (`chunk_shaper::chunk_shaper_for`) under the new seed.
     dimension: Option<String>,
@@ -547,53 +577,28 @@ impl BiomeCache {
     }
 }
 
-struct LatticeCache(Box<[RwLock<FxHashMap<(i32, i32), Arc<Vec<LatticeSamples>>>>]>);
-impl LatticeCache {
+type LatticeCache = PositionCache<Arc<Vec<LatticeSamples>>, LATTICE_CACHE_LIMIT>;
+type CarverCache = PositionCache<BiomeId, CARVER_CACHE_LIMIT>;
+
+struct PositionCache<V, const LIMIT: usize>(Box<[RwLock<FxHashMap<(i32, i32), V>>]>);
+impl<V: Clone, const LIMIT: usize> PositionCache<V, LIMIT> {
     fn new() -> Self {
         Self((0..CACHE_SHARDS).map(|_| RwLock::default()).collect())
     }
-    fn get(&self, key: &(i32, i32)) -> Option<Arc<Vec<LatticeSamples>>> {
+    fn get(&self, key: &(i32, i32)) -> Option<V> {
         self.0[shard_of(*key, CACHE_SHARDS)]
             .read()
             .unwrap()
             .get(key)
             .cloned()
     }
-    fn insert(&self, key: (i32, i32), value: Arc<Vec<LatticeSamples>>) {
+    fn insert(&self, key: (i32, i32), value: V) {
         let mut shard = self.0[shard_of(key, CACHE_SHARDS)].write().unwrap();
-        if shard.len() >= (LATTICE_CACHE_LIMIT / CACHE_SHARDS).max(1) {
-            shard.clear();
-        }
-        shard.insert(key, value);
-    }
-    fn clear(&self) {
-        let mut dropped = Vec::with_capacity(CACHE_SHARDS);
-        for shard in &self.0 {
-            let old = std::mem::take(&mut *shard.write().unwrap());
-            dropped.push(old);
-        }
-        drop(dropped);
-    }
-}
-
-struct CarverCache(Box<[RwLock<FxHashMap<(i32, i32), BiomeId>>]>);
-impl CarverCache {
-    fn new() -> Self {
-        Self((0..CACHE_SHARDS).map(|_| RwLock::default()).collect())
-    }
-    fn get(&self, key: &(i32, i32)) -> Option<BiomeId> {
-        self.0[shard_of(*key, CACHE_SHARDS)]
-            .read()
-            .unwrap()
-            .get(key)
-            .copied()
-    }
-    fn insert(&self, key: (i32, i32), value: BiomeId) {
-        let mut shard = self.0[shard_of(key, CACHE_SHARDS)].write().unwrap();
-        if shard.len() >= (CARVER_CACHE_LIMIT / CACHE_SHARDS).max(1) {
-            shard.clear();
-        }
-        shard.insert(key, value);
+        let evicted =
+            (shard.len() >= (LIMIT / CACHE_SHARDS).max(1)).then(|| std::mem::take(&mut *shard));
+        let replaced = shard.insert(key, value);
+        drop(shard);
+        drop((evicted, replaced));
     }
     fn clear(&self) {
         let mut dropped = Vec::with_capacity(CACHE_SHARDS);
@@ -680,12 +685,36 @@ where
     fn new(
         data: Arc<GeneratorData>,
         seed: i64,
+        random: R,
+        generator: &Value,
+        settings_json: &Value,
+        with_structures: bool,
+        level: Option<(i32, i32)>,
+        regions: Option<&RegionLayout>,
+    ) -> Result<Self, GeneratorError> {
+        Self::new_mapped(
+            data,
+            seed,
+            random,
+            generator,
+            settings_json,
+            with_structures,
+            level,
+            regions,
+            None,
+        )
+    }
+    /// [`Self::new`] for a level whose noises read at `coordinate_map`'s columns.
+    fn new_mapped(
+        data: Arc<GeneratorData>,
+        seed: i64,
         mut random: R,
         generator: &Value,
         settings_json: &Value,
         with_structures: bool,
         level: Option<(i32, i32)>,
         regions: Option<&RegionLayout>,
+        coordinate_map: Option<std::sync::Arc<dyn horizon_core::density::CoordinateMap>>,
     ) -> Result<Self, GeneratorError> {
         let registry = data.registry;
         let root = random.fork_positional();
@@ -696,7 +725,8 @@ where
             aquifer,
             rule,
             spawn_target,
-        } = data.decode_noise_settings(settings_json, seed, level)?;
+        } =
+            data.decode_noise_settings_mapped(settings_json, seed, level, coordinate_map.clone())?;
         let preliminary = router.get(RouterField::ChunkSurfaceLevel).clone();
         let mut source_json = generator["biome_source"].to_string();
         let definition = data.source_catalog.decode(&source_json)?;
@@ -734,12 +764,20 @@ where
                 .cloned()
                 .ok_or_else(|| resource(format!("missing noise {name}")))
         };
+        // The surface's noises read block columns as they are, so a coordinate map wraps them
+        // whole; the extensions scale theirs first and map the column themselves.
+        let mapped = |noise: Arc<dyn Noise>| -> Arc<dyn Noise> {
+            match &coordinate_map {
+                Some(map) => Arc::new(super::mapped_noise::MappedNoise::new(noise, map.clone())),
+                None => noise,
+            }
+        };
         let surface = MaterialSurface::new(
             root.clone(),
             ClayBandBlocks::from_registry(registry).ok_or_else(|| resource("clay bands"))?,
-            noise("minecraft:clay_bands_offset")?,
-            noise("minecraft:surface")?,
-            noise("minecraft:surface_secondary")?,
+            mapped(noise("minecraft:clay_bands_offset")?),
+            mapped(noise("minecraft:surface")?),
+            mapped(noise("minecraft:surface_secondary")?),
         );
         let default = |name: &str| {
             registry
@@ -763,7 +801,13 @@ where
                 iceberg_roof: noise("minecraft:iceberg_pillar_roof")?,
             },
             settings.sea_level,
-        );
+        )
+        .with_coordinate_map(coordinate_map.clone());
+        // Surface rules' `noise_threshold` conditions read these at block columns too.
+        let noises: BTreeMap<String, Arc<dyn Noise>> = noises
+            .into_iter()
+            .map(|(name, noise)| (name, mapped(noise)))
+            .collect();
         let picker = GlobalFluidPicker::new(
             settings.sea_level,
             settings.default_fluid,
@@ -771,6 +815,7 @@ where
             default("minecraft:air")?,
         );
         let mut pipeline = Self {
+            coordinate_map,
             zoom: BiomeZoom::new(obfuscate_seed(seed)),
             data,
             seed,
@@ -796,11 +841,13 @@ where
             manual_structures: std::sync::OnceLock::new(),
             spawn_target,
             old_world: std::sync::OnceLock::new(),
+            feature_seed_salt: std::sync::atomic::AtomicI64::new(0),
             debug_density,
             spawn_position: std::sync::OnceLock::new(),
             flat: None,
             mod_terrain: None,
             recipe: std::sync::OnceLock::new(),
+            dimension: None,
         };
         pipeline.decoration = pipeline
             .data
@@ -812,7 +859,13 @@ where
                 .into_iter()
                 .filter_map(|name| pipeline.data.biome_id(name))
                 .collect();
-            let rings = pipeline.data.rings_for(seed, generator);
+            // The ring searches read the level's biomes, which a coordinate map moves: a mapped
+            // level keeps its own rings, not the ones shared by seed and generator.
+            let rings = if pipeline.coordinate_map.is_some() {
+                Arc::new(std::sync::OnceLock::new())
+            } else {
+                pipeline.data.rings_for(seed, generator)
+            };
             pipeline.structures =
                 super::generator_structures::StructureState::new(&pipeline.data, &possible, rings)?;
             if let Some(state) = pipeline.structures.as_mut() {
@@ -834,6 +887,20 @@ where
             }
         }
         Ok(pipeline)
+    }
+    fn with_structure_candidates(
+        mut self,
+        level: Option<&str>,
+        generator: &Value,
+    ) -> Result<Self, GeneratorError> {
+        if let (Some(level), Some(state)) = (level, &mut self.structures) {
+            state.registry.bind_candidate_selectors(level, generator)?;
+        }
+        Ok(self)
+    }
+    pub(super) fn with_dimension(mut self, dimension: Option<&str>) -> Self {
+        self.dimension = dimension.map(str::to_owned);
+        self
     }
     /// `NoiseBasedChunkGenerator.getOrigin`'s spawn column: the
     /// NoiseSpawnFinder position, or 0 0 when the noise settings have no
@@ -999,6 +1066,8 @@ where
             volume.recycle(climate_buffers);
         }
         fill_result.map_err(stage("biomes"))?;
+        self.apply_mod_biomes(pos, &mut chunk)
+            .map_err(stage("biomes"))?;
         let chunk = Arc::new(chunk);
         self.biome_cache.insert((pos.x, pos.z), chunk.clone());
         Ok(Some(chunk))
@@ -1151,6 +1220,15 @@ where
         let neighbors = neighbors_opt.map(Option::unwrap);
         let center = Arc::clone(&neighbors[4]);
         let biomes = SurfaceBiomeRegion::new(pos, neighbors, self.zoom).map_err(stage("biomes"))?;
+        let baked_biomes = bake_block_biomes(
+            pos,
+            self.settings.level_min_y,
+            self.settings.level_height,
+            obfuscate_seed(self.seed),
+            |quart| biomes.noise_biome(quart).unwrap_or(BiomeId(0)),
+        )
+        .map_err(stage("biomes"))?;
+        let baked_biomes = Arc::new(baked_biomes);
         worker.timings.biomes += lap(&mut clock);
         let mut chunk = TerrainChunk::new(
             pos,
@@ -1160,6 +1238,7 @@ where
             data.states.clone(),
         )
         .map_err(stage("noise"))?;
+        chunk.update_retro_gen_status(PreLightChunkStage::Biomes.status());
         chunk.set_generation_stage(PreLightChunkStage::Biomes);
         let (references, own_starts) = match &self.structures {
             Some(structures)
@@ -1203,20 +1282,26 @@ where
                     }
                 }
             }
+            // As for the noise fill below: vanilla's terrain post-step
+            // (ChunkStatusTasks.buildTerrain) primes the final maps and copies
+            // WORLD_SURFACE/OCEAN_FLOOR onto the `*_WG` ones, freezing them over the
+            // finished layers for decoration.
             chunk
                 .prime_heightmaps(&[
-                    HeightmapType::WorldSurfaceWg,
-                    HeightmapType::OceanFloorWg,
                     HeightmapType::MotionBlocking,
                     HeightmapType::MotionBlockingNoLeaves,
                     HeightmapType::OceanFloor,
                     HeightmapType::WorldSurface,
+                    HeightmapType::OceanFloorWg,
+                    HeightmapType::WorldSurfaceWg,
                 ])
                 .map_err(stage("heightmaps"))?;
+            chunk.update_retro_gen_status(PreLightChunkStage::Terrain.status());
             chunk.set_generation_stage(PreLightChunkStage::Terrain);
             return Ok(ProtoChunk {
                 terrain: chunk,
                 biomes: center,
+                baked_biomes: baked_biomes.clone(),
                 data: data.clone(),
                 decorated: false,
                 block_entities: Vec::new(),
@@ -1299,28 +1384,8 @@ where
             }
         }
         context.set_lattice(lattice);
-        let filled = match &self.mod_terrain {
-            Some(terrain) if terrain.owns(pos) => terrain.fill(
-                &mut chunk,
-                data.registry,
-                self.seed,
-                [min, height],
-                &center,
-                data,
-            ),
-            _ => fill_noise(
-                &mut chunk,
-                volume,
-                self.router.get(RouterField::FinalDensity).as_ref(),
-                context,
-                aquifer.as_mut(),
-                self.settings.default_block,
-            ),
-        };
-        context.clear_lattice();
-        filled.map_err(stage("noise"))?;
+        let mut block_entities = Vec::new();
         let generation = self.generation();
-        worker.timings.noise += lap(&mut clock);
         // The surface rule, compiled by this worker's first chunk.
         let mut shared = worker
             .surface_rule
@@ -1331,15 +1396,49 @@ where
             .mod_terrain
             .as_ref()
             .map(|terrain| terrain.stages_at(pos));
-        if stages.is_none_or(|stages| stages.surface) && !self.identity_end_surface(pos) {
+        let mod_owned = self
+            .mod_terrain
+            .as_ref()
+            .is_some_and(|terrain| terrain.owns(pos));
+        let seed_chunk = |origin: ChunkPos| match &self.coordinate_map {
+            Some(map) => {
+                let [x, z] = map.seed_chunk(origin.x, origin.z);
+                ChunkPos::new(x, z)
+            }
+            None => origin,
+        };
+        if !mod_owned && !self.identity_end_surface(pos) {
+            // Vanilla 26.4 `buildTerrain`: the carving mask is generated
+            // before `ChunkTerrainBuilder.fillChunk`'s fused per-column
+            // fill, surface and carving. A mod's own terrain (and the End
+            // identity shortcut) keeps the separate stages below.
+            worker.timings.noise += lap(&mut clock);
+            let carvers = &data.biome_carvers;
+            let mask = generate_carving_mask_seeded(
+                self.seed,
+                pos,
+                generation,
+                false,
+                |origin| {
+                    self.carver_biome(worker, origin)
+                        .map(|id| carvers[id.0 as usize].as_slice())
+                },
+                &seed_chunk,
+            )
+            .map_err(stage("carvers"))?;
+            worker.timings.carvers += lap(&mut clock);
             worker
                 .uniform_biomes
                 .reset(pos, self.settings.level_min_y, self.settings.level_height);
-            build_surface_shared(
+            let water_block = data
+                .registry
+                .default_state("minecraft:water")
+                .ok_or_else(|| stage("surface")("missing minecraft:water"))?;
+            build_terrain_fused(
                 &mut chunk,
                 &self.rule,
                 &mut shared,
-                SurfaceInputs::<R, _> {
+                FusedTerrainInputs::<R, _> {
                     generation,
                     noise_volume: volume,
                     root: self.root.clone(),
@@ -1353,74 +1452,142 @@ where
                     },
                     preliminary_surface: self.preliminary.clone(),
                     density_context: context,
-                    write_min_y: min,
-                    write_max_y: min + height - 1,
                 },
                 &self.extensions,
-            )
-            .map_err(stage("surface"))?;
-        }
-        worker.timings.surface += lap(&mut clock);
-        let carvers = &data.biome_carvers;
-        let carves = stages.is_none_or(|stages| stages.carvers);
-        let mask = generate_carving_mask(self.seed, pos, generation, false, |origin| {
-            if !carves {
-                return Ok(&[][..]);
-            }
-            self.carver_biome(worker, origin)
-                .map(|id| carvers[id.0 as usize].as_slice())
-        })
-        .map_err(stage("carvers"))?;
-        worker.timings.carvers += lap(&mut clock);
-        if !mask.is_empty() {
-            let mut resolver = self.source.resolver(
-                &self.climate,
-                self.router.get(RouterField::Erosion).as_ref(),
-            );
-            let mut biome_context = SamplerContext::default();
-            apply_carving_mask_shared(
-                &mut chunk,
-                &mask,
-                &self.rule,
-                &mut shared,
-                TopMaterialInputs::<R, _> {
-                    generation,
-                    root: self.root.clone(),
-                    surface: SurfaceQueries {
-                        pipeline: self,
-                        temperatures: &mut worker.temperatures,
-                        biome: Biomes::Resolver(&mut resolver, &mut biome_context),
-                        uniform_biomes: None,
-                        grid: None,
-                        possible_ids: None,
-                    },
-                    preliminary_surface: self.preliminary.clone(),
-                    density_context: context,
-                },
+                water_block,
+                self.router.get(RouterField::FinalDensity).as_ref(),
                 aquifer.as_mut(),
+                &mask,
                 &data.carving_blocks,
                 |[x, y, z]| blender.carving_filter(x, y, z).unwrap_or(true),
             )
+            .map_err(stage("noise"))?;
+            context.clear_lattice();
+            worker.timings.noise += lap(&mut clock);
+        } else {
+            let filled = self
+                .try_fill_mod_terrain(pos, &mut chunk, &mut block_entities, [min, height], &center)
+                .unwrap_or_else(|| {
+                    fill_noise(
+                        &mut chunk,
+                        volume,
+                        self.router.get(RouterField::FinalDensity).as_ref(),
+                        context,
+                        aquifer.as_mut(),
+                        self.settings.default_block,
+                    )
+                });
+            context.clear_lattice();
+            filled.map_err(stage("noise"))?;
+            worker.timings.noise += lap(&mut clock);
+            if stages.is_none_or(|stages| stages.surface) && !self.identity_end_surface(pos) {
+                worker.uniform_biomes.reset(
+                    pos,
+                    self.settings.level_min_y,
+                    self.settings.level_height,
+                );
+                build_surface_shared(
+                    &mut chunk,
+                    &self.rule,
+                    &mut shared,
+                    SurfaceInputs::<R, _> {
+                        generation,
+                        noise_volume: volume,
+                        root: self.root.clone(),
+                        surface: SurfaceQueries {
+                            pipeline: self,
+                            temperatures: &mut worker.temperatures,
+                            biome: Biomes::Region(&biomes),
+                            uniform_biomes: Some(&mut worker.uniform_biomes),
+                            grid: Some(&mut SurfaceGrid::new(&self.surface, pos)),
+                            possible_ids: Some(possible_ids),
+                        },
+                        preliminary_surface: self.preliminary.clone(),
+                        density_context: context,
+                        write_min_y: min,
+                        write_max_y: min + height - 1,
+                    },
+                    &self.extensions,
+                )
+                .map_err(stage("surface"))?;
+            }
+            worker.timings.surface += lap(&mut clock);
+            let carvers = &data.biome_carvers;
+            let carves = stages.is_none_or(|stages| stages.carvers);
+            let mask = generate_carving_mask_seeded(
+                self.seed,
+                pos,
+                generation,
+                false,
+                |origin| {
+                    if !carves {
+                        return Ok(&[][..]);
+                    }
+                    self.carver_biome(worker, origin)
+                        .map(|id| carvers[id.0 as usize].as_slice())
+                },
+                &seed_chunk,
+            )
             .map_err(stage("carvers"))?;
+            worker.timings.carvers += lap(&mut clock);
+            if !mask.is_empty() {
+                let mut resolver = self.source.resolver(
+                    &self.climate,
+                    self.router.get(RouterField::Erosion).as_ref(),
+                );
+                let mut biome_context = SamplerContext::default();
+                apply_carving_mask_shared(
+                    &mut chunk,
+                    &mask,
+                    &self.rule,
+                    &mut shared,
+                    TopMaterialInputs::<R, _> {
+                        generation,
+                        root: self.root.clone(),
+                        surface: SurfaceQueries {
+                            pipeline: self,
+                            temperatures: &mut worker.temperatures,
+                            biome: Biomes::Resolver(&mut resolver, &mut biome_context),
+                            uniform_biomes: None,
+                            grid: None,
+                            possible_ids: None,
+                        },
+                        preliminary_surface: self.preliminary.clone(),
+                        density_context: context,
+                    },
+                    aquifer.as_mut(),
+                    &data.carving_blocks,
+                    |[x, y, z]| blender.carving_filter(x, y, z).unwrap_or(true),
+                )
+                .map_err(stage("carvers"))?;
+            }
         }
         worker.surface_rule = shared.map(|rule| Box::new(rule) as Box<dyn Any + Send>);
         worker.timings.carvers += lap(&mut clock);
+        // Vanilla's terrain post-step (ChunkStatusTasks.buildTerrain) primes the
+        // final heightmaps and copies WORLD_SURFACE/OCEAN_FLOOR onto their `*_WG`
+        // counterparts, freezing the WG maps over the finished terrain for
+        // decoration. Priming them here, over the terrain as assembled, is that copy.
         chunk
             .prime_heightmaps(&[
                 HeightmapType::MotionBlocking,
                 HeightmapType::MotionBlockingNoLeaves,
                 HeightmapType::OceanFloor,
                 HeightmapType::WorldSurface,
+                HeightmapType::OceanFloorWg,
+                HeightmapType::WorldSurfaceWg,
             ])
             .map_err(stage("heightmaps"))?;
+        chunk.update_retro_gen_status(PreLightChunkStage::Terrain.status());
         chunk.set_generation_stage(PreLightChunkStage::Terrain);
         let _ = sea;
         Ok(ProtoChunk {
             terrain: chunk,
             biomes: center,
+            baked_biomes,
             data: data.clone(),
             decorated: false,
-            block_entities: Vec::new(),
+            block_entities,
             structure_starts: references,
             own_starts,
             entities: Vec::new(),
@@ -2179,6 +2346,8 @@ trait SeededPipeline: Send + Sync {
     fn set_saved_starts(&self, source: Arc<SavedStructureStarts>);
     /// Trims the structure starts built from now on to the pieces `shaper` keeps.
     fn set_piece_filter(&self, shaper: Arc<dyn horizon_core::chunk_shape::ChunkShaper>);
+    /// Install optional random-spread seed selection before workers run.
+    fn set_spread_seed(&self, selector: std::sync::Arc<dyn super::structure::start::SpreadSeed>);
     fn generate(
         &self,
         worker: &mut WorkerState,
@@ -2282,6 +2451,9 @@ trait SeededPipeline: Send + Sync {
     ) -> Option<(String, [i32; 3])>;
     /// The chunks an older version generated, for `Blender.of`.
     fn set_old_world(&self, world: Arc<dyn super::blending::OldWorld>);
+    /// Optional server salt mixed into placed-feature decoration seeding (`0` = vanilla).
+    fn set_feature_seed_salt(&self, salt: i64);
+    fn feature_seed_salt(&self) -> i64;
     /// `NoiseBasedChunkGenerator.addDebugScreenInfo`.
     fn debug_density_line(&self, feet: [i32; 3]) -> Option<String>;
     /// `BiomeSource.addDebugInfo`.
@@ -2333,6 +2505,9 @@ where
                 decoration.decorate(
                     &self.data,
                     self.seed,
+                    self.feature_seed_salt
+                        .load(std::sync::atomic::Ordering::Relaxed),
+                    self.dimension.as_deref(),
                     self.generation(),
                     worker,
                     region,
@@ -2342,6 +2517,9 @@ where
             }
             // A mod's level that asks for neither structures nor features has nothing to place.
             None if self.mod_terrain.is_some() => {
+                region[4]
+                    .terrain
+                    .update_retro_gen_status(PreLightChunkStage::Features.status());
                 region[4]
                     .terrain
                     .set_generation_stage(PreLightChunkStage::Features);
@@ -2382,7 +2560,11 @@ where
             self.router.get(RouterField::Erosion).as_ref(),
         );
         let mut context = SamplerContext::cached();
-        decoration.origins(self.seed, chunk, |position| {
+        let feature_seed = self.seed
+            ^ self
+                .feature_seed_salt
+                .load(std::sync::atomic::Ordering::Relaxed);
+        decoration.origins(feature_seed, chunk, |position| {
             let quart = [position[0] >> 2, position[1] >> 2, position[2] >> 2];
             resolver.sample(&mut context, quart).ok() == Some("minecraft:small_end_islands")
         })
@@ -2399,12 +2581,29 @@ where
             recipe.with_structures,
             recipe.regions.clone(),
             None,
+            recipe.coordinate_map.clone(),
             recipe.dimension.as_deref(),
         );
-        Some(match (built, &recipe.dimension) {
-            (Ok(generator), Some(dimension)) => Ok(generator.with_chunk_shaper(dimension, seed)),
-            (built, _) => built,
-        })
+        let salt = self
+            .feature_seed_salt
+            .load(std::sync::atomic::Ordering::Relaxed);
+        Some(built.map(|generator| {
+            let generator = match &recipe.dimension {
+                Some(dimension) => generator.with_chunk_shaper(dimension, seed),
+                None => generator,
+            };
+            if salt != 0 {
+                generator.set_feature_seed_salt(salt);
+            }
+            if let Some(selector) = self
+                .structures
+                .as_ref()
+                .and_then(|s| s.registry.spread_seed.get())
+            {
+                generator.set_spread_seed(selector.clone());
+            }
+            generator
+        }))
     }
     fn mod_mobs_at(&self, pos: ChunkPos) -> Option<bool> {
         self.mod_terrain
@@ -2499,6 +2698,11 @@ where
             structures.set_piece_filter(shaper);
         }
     }
+    fn set_spread_seed(&self, selector: std::sync::Arc<dyn super::structure::start::SpreadSeed>) {
+        if let Some(structures) = &self.structures {
+            let _ = structures.registry.spread_seed.set(selector);
+        }
+    }
     fn forget_structure_starts(&self) {
         if let Some(structures) = &self.structures {
             structures.forget_starts();
@@ -2562,6 +2766,14 @@ where
     }
     fn set_old_world(&self, world: Arc<dyn super::blending::OldWorld>) {
         let _ = self.old_world.set(world);
+    }
+    fn set_feature_seed_salt(&self, salt: i64) {
+        self.feature_seed_salt
+            .store(salt, std::sync::atomic::Ordering::Relaxed);
+    }
+    fn feature_seed_salt(&self) -> i64 {
+        self.feature_seed_salt
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
     /// `NoiseBasedChunkGenerator.addDebugScreenInfo`: the labelled values of
     /// the settings' `debug_functions` at `feet`, three decimals each.
@@ -3285,6 +3497,13 @@ impl OverworldGenerator {
     pub fn set_saved_starts(&self, source: Arc<SavedStructureStarts>) {
         self.pipeline.set_saved_starts(source);
     }
+    /// Install optional random-spread seed selection before workers run.
+    pub fn set_spread_seed(
+        &self,
+        selector: std::sync::Arc<dyn super::structure::start::SpreadSeed>,
+    ) {
+        self.pipeline.set_spread_seed(selector);
+    }
     /// What the shared caches hold, for `horizon-ctl memory`.
     pub fn cache_census(&self) -> CacheCensus {
         self.pipeline.cache_census()
@@ -3305,6 +3524,16 @@ impl OverworldGenerator {
     /// (`Blender.of`); set once, before chunks are generated.
     pub fn set_old_world(&self, world: Arc<dyn super::blending::OldWorld>) {
         self.pipeline.set_old_world(world);
+    }
+    /// Optional server salt mixed into placed-feature decoration seeding (`0` = vanilla).
+    /// Set once before chunks are generated so newly generated chunks use salted feature RNG
+    /// without altering terrain, biomes, or structures.
+    pub fn set_feature_seed_salt(&self, salt: i64) {
+        self.pipeline.set_feature_seed_salt(salt);
+    }
+    /// The active placed-feature decoration seed salt (`0` = vanilla).
+    pub fn feature_seed_salt(&self) -> i64 {
+        self.pipeline.feature_seed_salt()
     }
     /// The `minecraft:overworld` dimension of the `minecraft:normal` world preset.
     pub fn new(data: Arc<GeneratorData>, seed: i64) -> Result<Self, GeneratorError> {
@@ -3382,6 +3611,7 @@ impl OverworldGenerator {
                 )));
             }
         }
+        let coordinate_map = super::coordinate_map::coordinate_map_for(dimension, seed);
         Ok(Self::from_stem(
             data,
             seed,
@@ -3389,6 +3619,7 @@ impl OverworldGenerator {
             with_structures,
             regions,
             None,
+            coordinate_map,
             Some(dimension),
         )?
         .with_chunk_shaper(dimension, seed))
@@ -3411,6 +3642,7 @@ impl OverworldGenerator {
         with_structures: bool,
         regions: Option<Arc<RegionLayout>>,
         terrain: Option<mod_terrain::ModTerrain>,
+        coordinate_map: Option<Arc<dyn horizon_core::density::CoordinateMap>>,
         dimension: Option<&str>,
     ) -> Result<Self, GeneratorError> {
         let generator = &stem["generator"];
@@ -3449,6 +3681,7 @@ impl OverworldGenerator {
                 stem: stem.clone(),
                 with_structures,
                 regions: regions.clone(),
+                coordinate_map: coordinate_map.clone(),
                 dimension: dimension.map(str::to_owned),
             })
         });
@@ -3457,7 +3690,7 @@ impl OverworldGenerator {
             .unwrap_or(false)
         {
             Arc::new(
-                Pipeline::new(
+                Pipeline::new_mapped(
                     data,
                     seed,
                     LegacyRandom::new(seed),
@@ -3466,13 +3699,16 @@ impl OverworldGenerator {
                     with_structures,
                     level,
                     regions.as_deref(),
+                    coordinate_map,
                 )?
+                .with_structure_candidates(dimension, generator)?
                 .with_mod_terrain(terrain)?
+                .with_dimension(dimension)
                 .with_recipe(recipe),
             )
         } else {
             Arc::new(
-                Pipeline::new(
+                Pipeline::new_mapped(
                     data,
                     seed,
                     XoroshiroRandom::new(seed),
@@ -3481,8 +3717,11 @@ impl OverworldGenerator {
                     with_structures,
                     level,
                     regions.as_deref(),
+                    coordinate_map,
                 )?
+                .with_structure_candidates(dimension, generator)?
                 .with_mod_terrain(terrain)?
+                .with_dimension(dimension)
                 .with_recipe(recipe),
             )
         };
@@ -4075,32 +4314,12 @@ mod tests {
             BlockRegistry::from_facts_json_bytes(&facts_bytes).expect("build block registry");
         let registry: &'static BlockRegistry = Box::leak(Box::new(registry));
 
-        let write_json = |rel: &str, value: &Value| {
-            fs::write(
-                dir.path().join(rel),
-                serde_json::to_vec(value).expect("serialize bundle file"),
-            )
-            .expect("write bundle file");
-        };
-        let write_bundle = |rel: &str, entries: &[(&str, Value)]| {
-            let map: serde_json::Map<String, Value> = entries
-                .iter()
-                .map(|(k, v)| {
-                    (
-                        (*k).to_owned(),
-                        Value::String(serde_json::to_string(v).expect("serialize bundle entry")),
-                    )
-                })
-                .collect();
-            write_json(rel, &Value::Object(map));
-        };
-
         let flags: Vec<(bool, bool)> = block_specs
             .iter()
             .map(|&(_, air, fluid)| (air, fluid))
             .collect();
-        write_json("block_flags.json", &serde_json::json!(flags));
-        write_bundle(
+        dir.write_json("block_flags.json", &serde_json::json!(flags));
+        dir.write_bundle(
             "block_tags.json",
             &[
                 (
@@ -4117,17 +4336,17 @@ mod tests {
                 ),
             ],
         );
-        write_bundle("biome_tags.json", &[]);
-        write_bundle("conditions.json", &[]);
-        write_bundle("carvers.json", &[]);
-        write_bundle("noises.json", &[]);
-        write_bundle("densities.json", &[]);
-        write_bundle("rules.json", &[]);
-        write_bundle("settings.json", &[]);
-        write_bundle("world_presets.json", &[]);
-        write_bundle("features.json", &[]);
-        write_bundle("placed_features.json", &[]);
-        write_bundle(
+        dir.write_bundle("biome_tags.json", &[]);
+        dir.write_bundle("conditions.json", &[]);
+        dir.write_bundle("carvers.json", &[]);
+        dir.write_bundle("noises.json", &[]);
+        dir.write_bundle("densities.json", &[]);
+        dir.write_bundle("rules.json", &[]);
+        dir.write_bundle("settings.json", &[]);
+        dir.write_bundle("world_presets.json", &[]);
+        dir.write_bundle("features.json", &[]);
+        dir.write_bundle("placed_features.json", &[]);
+        dir.write_bundle(
             "biomes.json",
             &[(
                 "test:one",
@@ -4139,7 +4358,7 @@ mod tests {
                 }),
             )],
         );
-        write_bundle(
+        dir.write_bundle(
             "fluid_tags.json",
             &[
                 (
@@ -4754,6 +4973,53 @@ mod tests {
         assert_eq!(second.state.carver_biomes, expected);
     }
 
+    /// A level whose coordinate map moves every column 4096 blocks along X reads the terrain
+    /// height and biome a level without one has 4096 blocks further on.
+    #[test]
+    #[ignore = "daily"]
+    fn a_coordinate_map_moves_where_terrain_and_biomes_are_read() {
+        let data = prepared_data();
+        #[derive(Debug)]
+        struct Shift;
+        impl horizon_core::density::CoordinateMap for Shift {
+            fn map(&self, x: i32, z: i32) -> [i32; 2] {
+                [x + 4096, z]
+            }
+        }
+        let preset: Value =
+            serde_json::from_str(data.world_presets.get("minecraft:normal").unwrap()).unwrap();
+        let stem = preset["dimensions"]["minecraft:overworld"].clone();
+        let flat =
+            OverworldGenerator::from_stem(data.clone(), 7, &stem, false, None, None, None, None)
+                .expect("flat generator");
+        let shifted = OverworldGenerator::from_stem(
+            data,
+            7,
+            &stem,
+            false,
+            None,
+            None,
+            Some(Arc::new(Shift)),
+            None,
+        )
+        .expect("mapped generator");
+        let (mut flat, mut shifted) = (flat.worker(), shifted.worker());
+        for x in [0, 37, 200, -515] {
+            for z in [-50, 0, 80] {
+                let a = flat
+                    .surface_sample(x + 4096, z)
+                    .map(|s| (s.height, s.biome));
+                let b = shifted.surface_sample(x, z).map(|s| (s.height, s.biome));
+                assert_eq!(a, b, "column {x} {z}");
+                let quart = [[(x + 4096) >> 2, 16, z >> 2]];
+                assert_eq!(
+                    flat.noise_biomes(&quart),
+                    shifted.noise_biomes(&[[x >> 2, 16, z >> 2]])
+                );
+            }
+        }
+    }
+
     /// The prepared worldgen data. Panics naming the missing bundle when this
     /// checkout has none: its callers are `#[ignore = "daily"]` tests.
     fn prepared_data() -> Arc<GeneratorData> {
@@ -4950,6 +5216,7 @@ mod tests {
             ],
             biome: "minecraft:plains".into(),
             structure_overrides: None,
+            structure_candidates: None,
             features: false,
             lakes: false,
         };
@@ -4967,6 +5234,74 @@ mod tests {
         // `getBaseColumn` has no cap: the grass on top is still there.
         let column = pipeline.base_column(&mut worker.state, 3, -7, HeightmapType::WorldSurfaceWg);
         assert_eq!(column.iter().rposition(|&opaque| opaque), Some(330));
+    }
+
+    /// A superflat world's `*_WG` heightmaps stand primed over its layers when
+    /// the terrain stage ends (`FlatLevelSource.buildTerrain` writes through
+    /// `ChunkAccess.setBlockState` at `BIOMES`, whose `heightmapsAfter` is the
+    /// `*_WG` set), unlike a noise world's, which the section-writing fill
+    /// leaves unprimed for the first decoration read. A decoration-stage write
+    /// above the layers therefore leaves the `*_WG` maps (but not the final
+    /// maps) at the layer top.
+    #[test]
+    #[ignore = "daily"]
+    fn a_superflat_worldgen_heightmaps_are_primed_over_the_layers() {
+        let root = test_root();
+        let registry: &'static BlockRegistry = Box::leak(Box::new(
+            crate::level::data::load_registry(&root).expect("registry"),
+        ));
+        let data = GeneratorData::load(&root.join("worldgen"), registry).expect("worldgen data");
+        let settings = FlatSettings {
+            layers: vec![
+                ("minecraft:bedrock".into(), 1),
+                ("minecraft:stone".into(), 3),
+                ("minecraft:grass_block".into(), 1),
+            ],
+            biome: "minecraft:plains".into(),
+            structure_overrides: None,
+            structure_candidates: None,
+            features: false,
+            lakes: false,
+        };
+        let pipeline =
+            Arc::new(OverworldGenerator::flat_pipeline(data, 0, &settings, false).expect("flat"));
+        let mut worker = OverworldGenerator {
+            pipeline,
+            noise_clamped: None,
+            chunk_shaper: None,
+        }
+        .worker();
+        let mut chunk = worker
+            .generate_proto(ChunkPos::new(0, 0))
+            .expect("flat proto chunk generates");
+        // Bedrock, three stone and the grass top occupy -64..=-60.
+        let top = chunk
+            .terrain
+            .heightmap(HeightmapType::WorldSurfaceWg)
+            .expect("superflat terrain primes the worldgen heightmaps")
+            .first_available(0, 0)
+            .unwrap();
+        assert_eq!(top, -59);
+        let stone = registry.default_state("minecraft:stone").unwrap();
+        chunk.terrain.set_block_worldgen(0, -59, 0, stone).unwrap();
+        assert_eq!(
+            chunk
+                .terrain
+                .heightmap(HeightmapType::WorldSurfaceWg)
+                .unwrap()
+                .first_available(0, 0)
+                .unwrap(),
+            -59
+        );
+        assert_eq!(
+            chunk
+                .terrain
+                .heightmap(HeightmapType::WorldSurface)
+                .unwrap()
+                .first_available(0, 0)
+                .unwrap(),
+            -58
+        );
     }
 
     /// A recursive exclusion can visit the same set more than once.
@@ -5658,7 +5993,7 @@ mod tests {
             .or_else(|| std::env::var_os("HORIZON_RESOURCES"))
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| {
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.3")
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.4.1")
             })
     }
     #[test]
@@ -6028,6 +6363,27 @@ mod tests {
                     )
                 });
             path
+        }
+
+        fn write_json(&self, rel: &str, value: &Value) {
+            fs::write(
+                self.path().join(rel),
+                serde_json::to_vec(value).expect("serialize bundle file"),
+            )
+            .expect("write bundle file");
+        }
+
+        fn write_bundle(&self, rel: &str, entries: &[(&str, Value)]) {
+            let map: serde_json::Map<String, Value> = entries
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        (*k).to_owned(),
+                        Value::String(serde_json::to_string(v).expect("serialize bundle entry")),
+                    )
+                })
+                .collect();
+            self.write_json(rel, &Value::Object(map));
         }
     }
 
@@ -6490,7 +6846,11 @@ mod tests {
                         "false_at_and_above": {"absolute": 4}
                     },
                     "then_run": {"type": "minecraft:block", "result_state": "minecraft:deepslate"}
-                }
+                },
+                // Vanilla's overworld rule ends in stone; 26.4's fused fill
+                // writes nothing where the rule returns null, so the
+                // synthetic rule must be total or its underground is air.
+                {"type": "minecraft:block", "result_state": "minecraft:stone"}
             ]
         });
         write_bundle(
@@ -6663,11 +7023,11 @@ mod tests {
             &[
                 (
                     "minecraft:water",
-                    serde_json::json!({"values": ["minecraft:water", "minecraft:flowing_water"]}),
+                    serde_json::json!({"values": ["minecraft:water"]}),
                 ),
                 (
                     "minecraft:lava",
-                    serde_json::json!({"values": ["minecraft:lava", "minecraft:flowing_lava"]}),
+                    serde_json::json!({"values": ["minecraft:lava"]}),
                 ),
             ],
         );
@@ -7236,34 +7596,34 @@ mod tests {
         let _ = verify_worker_reuse_on_centers(&generator, &centers, &[&order_a, &order_b]);
     }
 
-    #[test]
-    fn distant_surface_sample_does_not_alias_sliced_y_coordinates() {
-        let dir = TempDirGuard::create("horizon-wg-surface-slice-y");
+    // Array order fixes the state IDs for both synthetic surface bundles.
+    const SURFACE_BLOCKS: [(&str, bool, bool); 20] = [
+        ("minecraft:air", true, false),
+        ("minecraft:void_air", true, false),
+        ("minecraft:cave_air", true, false),
+        ("minecraft:stone", false, false),
+        ("minecraft:water", false, true),
+        ("minecraft:lava", false, true),
+        ("minecraft:grass_block", false, false),
+        ("minecraft:mycelium", false, false),
+        ("minecraft:dirt", false, false),
+        ("minecraft:sand", false, false),
+        ("minecraft:bedrock", false, false),
+        ("minecraft:packed_ice", false, false),
+        ("minecraft:snow_block", false, false),
+        ("minecraft:terracotta", false, false),
+        ("minecraft:orange_terracotta", false, false),
+        ("minecraft:yellow_terracotta", false, false),
+        ("minecraft:brown_terracotta", false, false),
+        ("minecraft:red_terracotta", false, false),
+        ("minecraft:white_terracotta", false, false),
+        ("minecraft:light_gray_terracotta", false, false),
+    ];
+
+    fn write_surface_blocks(dir: &TempDirGuard) -> &'static BlockRegistry {
         dir.create_subdir("blocks");
 
-        let block_specs: [(&str, bool, bool); 20] = [
-            ("minecraft:air", true, false),
-            ("minecraft:void_air", true, false),
-            ("minecraft:cave_air", true, false),
-            ("minecraft:stone", false, false),
-            ("minecraft:water", false, true),
-            ("minecraft:lava", false, true),
-            ("minecraft:grass_block", false, false),
-            ("minecraft:mycelium", false, false),
-            ("minecraft:dirt", false, false),
-            ("minecraft:sand", false, false),
-            ("minecraft:bedrock", false, false),
-            ("minecraft:packed_ice", false, false),
-            ("minecraft:snow_block", false, false),
-            ("minecraft:terracotta", false, false),
-            ("minecraft:orange_terracotta", false, false),
-            ("minecraft:yellow_terracotta", false, false),
-            ("minecraft:brown_terracotta", false, false),
-            ("minecraft:red_terracotta", false, false),
-            ("minecraft:white_terracotta", false, false),
-            ("minecraft:light_gray_terracotta", false, false),
-        ];
-        let states_json: Vec<Value> = block_specs
+        let states_json: Vec<Value> = SURFACE_BLOCKS
             .iter()
             .map(|&(name, air, fluid)| {
                 let state = if fluid {
@@ -7274,7 +7634,7 @@ mod tests {
                 serde_json::json!([name, air, fluid, "x", state])
             })
             .collect();
-        let defaults_json: serde_json::Map<String, Value> = block_specs
+        let defaults_json: serde_json::Map<String, Value> = SURFACE_BLOCKS
             .iter()
             .enumerate()
             .map(|(i, &(name, _, _))| (name.to_owned(), Value::from(i)))
@@ -7288,31 +7648,11 @@ mod tests {
             BlockRegistry::from_facts_json_bytes(&facts_bytes).expect("build block registry");
         let registry: &'static BlockRegistry = Box::leak(Box::new(registry));
 
-        let write_json = |rel: &str, value: &Value| {
-            fs::write(
-                dir.path().join(rel),
-                serde_json::to_vec(value).expect("serialize bundle file"),
-            )
-            .expect("write bundle file");
-        };
-        let write_bundle = |rel: &str, entries: &[(&str, Value)]| {
-            let map: serde_json::Map<String, Value> = entries
-                .iter()
-                .map(|(k, v)| {
-                    (
-                        (*k).to_owned(),
-                        Value::String(serde_json::to_string(v).expect("serialize bundle entry")),
-                    )
-                })
-                .collect();
-            write_json(rel, &Value::Object(map));
-        };
-
-        let flags: Vec<(bool, bool)> = block_specs
+        let flags: Vec<(bool, bool)> = SURFACE_BLOCKS
             .iter()
             .map(|&(_, air, fluid)| (air, fluid))
             .collect();
-        write_json("block_flags.json", &serde_json::json!(flags));
+        dir.write_json("block_flags.json", &serde_json::json!(flags));
 
         let motion_blocks = serde_json::json!({
             "values": [
@@ -7325,7 +7665,7 @@ mod tests {
                 "minecraft:lava"
             ]
         });
-        write_bundle(
+        dir.write_bundle(
             "block_tags.json",
             &[
                 (
@@ -7342,14 +7682,21 @@ mod tests {
                 ),
             ],
         );
-        write_bundle("biome_tags.json", &[]);
-        write_bundle("conditions.json", &[]);
-        write_bundle("carvers.json", &[]);
+        dir.write_bundle("biome_tags.json", &[]);
+        dir.write_bundle("conditions.json", &[]);
+        registry
+    }
+
+    #[test]
+    fn distant_surface_sample_does_not_alias_sliced_y_coordinates() {
+        let dir = TempDirGuard::create("horizon-wg-surface-slice-y");
+        let registry = write_surface_blocks(&dir);
+        dir.write_bundle("carvers.json", &[]);
 
         // One shared cached Y-gradient read through Y=0 (temperature) and Y=4096 (depth).
         // Under a 12-bit packed Y cache key, both slices collide and resolve desert + sand
         // instead of plains + grass_block inside Pipeline::surface_sample.
-        write_bundle(
+        dir.write_bundle(
             "densities.json",
             &[(
                 "test:shared_y_grad",
@@ -7382,9 +7729,9 @@ mod tests {
             .iter()
             .map(|&name| (name, serde_json::json!({"base_octave": -4})))
             .collect();
-        write_bundle("noises.json", &noise_entries);
+        dir.write_bundle("noises.json", &noise_entries);
 
-        write_bundle(
+        dir.write_bundle(
             "biomes.json",
             &[
                 (
@@ -7408,7 +7755,7 @@ mod tests {
             ],
         );
 
-        write_bundle(
+        dir.write_bundle(
             "rules.json",
             &[(
                 "test:surface",
@@ -7450,7 +7797,7 @@ mod tests {
             )],
         );
 
-        write_bundle(
+        dir.write_bundle(
             "settings.json",
             &[(
                 "minecraft:overworld",
@@ -7504,7 +7851,7 @@ mod tests {
                 "offset": 0.0
             })
         };
-        write_bundle(
+        dir.write_bundle(
             "world_presets.json",
             &[(
                 "minecraft:normal",
@@ -7728,9 +8075,17 @@ mod tests {
         }
 
         fn snapshot(worker: &mut GeneratorWorker, pos: ChunkPos) -> ChunkSnapshot {
-            let chunk = worker
+            let mut chunk = worker
                 .generate_proto(pos)
                 .expect("synthetic proto chunk generates");
+            // The `*_WG` maps are left unprimed after the terrain stage (vanilla
+            // primes them on the first decoration read); prime them here, over
+            // the terrain blocks, as that read would.
+            for kind in HeightmapType::ALL {
+                if chunk.terrain.heightmap(kind).is_none() {
+                    chunk.terrain.prime_heightmaps(&[kind]).unwrap();
+                }
+            }
             let direct_starts = serialize_starts(worker.structure_starts(pos));
             let min_y = chunk.terrain.min_y();
             let height = chunk.terrain.height();
@@ -7794,122 +8149,18 @@ mod tests {
         // multi-noise biomes, cached density functions, noise terrain, surface
         // rules, cave carving, and cross-chunk structure starts.
         let dir = TempDirGuard::create("horizon-wg-order-threads");
-        dir.create_subdir("blocks");
-
-        let block_specs: [(&str, bool, bool); 20] = [
-            ("minecraft:air", true, false),
-            ("minecraft:void_air", true, false),
-            ("minecraft:cave_air", true, false),
-            ("minecraft:stone", false, false),
-            ("minecraft:water", false, true),
-            ("minecraft:lava", false, true),
-            ("minecraft:grass_block", false, false),
-            ("minecraft:mycelium", false, false),
-            ("minecraft:dirt", false, false),
-            ("minecraft:sand", false, false),
-            ("minecraft:bedrock", false, false),
-            ("minecraft:packed_ice", false, false),
-            ("minecraft:snow_block", false, false),
-            ("minecraft:terracotta", false, false),
-            ("minecraft:orange_terracotta", false, false),
-            ("minecraft:yellow_terracotta", false, false),
-            ("minecraft:brown_terracotta", false, false),
-            ("minecraft:red_terracotta", false, false),
-            ("minecraft:white_terracotta", false, false),
-            ("minecraft:light_gray_terracotta", false, false),
-        ];
-        let states_json: Vec<Value> = block_specs
-            .iter()
-            .map(|&(name, air, fluid)| {
-                let state = if fluid {
-                    serde_json::json!({"id": name, "properties": {"level": "0"}})
-                } else {
-                    serde_json::json!(name)
-                };
-                serde_json::json!([name, air, fluid, "x", state])
-            })
-            .collect();
-        let defaults_json: serde_json::Map<String, Value> = block_specs
-            .iter()
-            .enumerate()
-            .map(|(i, &(name, _, _))| (name.to_owned(), Value::from(i)))
-            .collect();
-        let facts_bytes = serde_json::to_vec(&serde_json::json!({
-            "states": states_json,
-            "defaults": defaults_json,
-        }))
-        .expect("serialize synthetic block facts");
-        let (registry, _) =
-            BlockRegistry::from_facts_json_bytes(&facts_bytes).expect("build block registry");
-        let registry: &'static BlockRegistry = Box::leak(Box::new(registry));
+        let registry = write_surface_blocks(&dir);
         let state_count = registry.len();
-
-        let write_json = |rel: &str, value: &Value| {
-            fs::write(
-                dir.path().join(rel),
-                serde_json::to_vec(value).expect("serialize bundle file"),
-            )
-            .expect("write bundle file");
-        };
-        let write_bundle = |rel: &str, entries: &[(&str, Value)]| {
-            let map: serde_json::Map<String, Value> = entries
-                .iter()
-                .map(|(k, v)| {
-                    (
-                        (*k).to_owned(),
-                        Value::String(serde_json::to_string(v).expect("serialize bundle entry")),
-                    )
-                })
-                .collect();
-            write_json(rel, &Value::Object(map));
-        };
-
-        let flags: Vec<(bool, bool)> = block_specs
-            .iter()
-            .map(|&(_, air, fluid)| (air, fluid))
-            .collect();
-        write_json("block_flags.json", &serde_json::json!(flags));
-
-        let motion_blocks = serde_json::json!({
-            "values": [
-                "minecraft:stone",
-                "minecraft:grass_block",
-                "minecraft:dirt",
-                "minecraft:sand",
-                "minecraft:bedrock",
-                "minecraft:water",
-                "minecraft:lava"
-            ]
-        });
-        write_bundle(
-            "block_tags.json",
-            &[
-                (
-                    "minecraft:blocks_motion_in_heightmap",
-                    motion_blocks.clone(),
-                ),
-                (
-                    "minecraft:blocks_motion_in_heightmap_no_leaves",
-                    motion_blocks,
-                ),
-                (
-                    "minecraft:uncarvable",
-                    serde_json::json!({"values": ["minecraft:bedrock"]}),
-                ),
-            ],
-        );
-        write_bundle("biome_tags.json", &[]);
-        write_bundle("conditions.json", &[]);
-        write_bundle("densities.json", &[]);
-        write_bundle("template_pools.json", &[]);
+        dir.write_bundle("densities.json", &[]);
+        dir.write_bundle("template_pools.json", &[]);
 
         let rotate: Vec<[usize; 3]> = (0..state_count).map(|i| [i, i, i]).collect();
         let mirror: Vec<[usize; 2]> = (0..state_count).map(|i| [i, i]).collect();
-        let full_block: Vec<bool> = block_specs
+        let full_block: Vec<bool> = SURFACE_BLOCKS
             .iter()
             .map(|&(_, air, fluid)| !air && !fluid)
             .collect();
-        write_json(
+        dir.write_json(
             "blocks/structure-blocks.json",
             &serde_json::json!({
                 "rotate": rotate,
@@ -7941,9 +8192,9 @@ mod tests {
             .iter()
             .map(|&name| (name, serde_json::json!({"base_octave": -4})))
             .collect();
-        write_bundle("noises.json", &noise_entries);
+        dir.write_bundle("noises.json", &noise_entries);
 
-        write_bundle(
+        dir.write_bundle(
             "carvers.json",
             &[(
                 "minecraft:cave",
@@ -7965,7 +8216,7 @@ mod tests {
             )],
         );
 
-        write_bundle(
+        dir.write_bundle(
             "biomes.json",
             &[
                 (
@@ -8007,7 +8258,7 @@ mod tests {
             ],
         );
 
-        write_bundle(
+        dir.write_bundle(
             "rules.json",
             &[(
                 "test:surface",
@@ -8063,7 +8314,7 @@ mod tests {
             )],
         );
 
-        write_bundle(
+        dir.write_bundle(
             "settings.json",
             &[(
                 "minecraft:overworld",
@@ -8194,7 +8445,7 @@ mod tests {
             "minecraft:swamp",
             "minecraft:forest"
         ]);
-        write_bundle(
+        dir.write_bundle(
             "structures.json",
             &[
                 (
@@ -8217,7 +8468,7 @@ mod tests {
                 ),
             ],
         );
-        write_bundle(
+        dir.write_bundle(
             "structure_sets.json",
             &[
                 (
@@ -8258,7 +8509,7 @@ mod tests {
                 "offset": 0.0
             })
         };
-        write_bundle(
+        dir.write_bundle(
             "world_presets.json",
             &[(
                 "minecraft:normal",

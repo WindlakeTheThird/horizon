@@ -6,6 +6,7 @@ To play, use [the launcher](../launcher/README.md); the project site is [playhor
 
 - [AGENTS.md](../AGENTS.md) and [Architecture](architecture.md): where each part of the code lives, how `Game` is organised, which harness checks which area.
 - [Build from source](native-client.md#run-from-a-checkout): your own copy of the game, resource preparation, `cargo run`.
+- [Preparing without Java](prepare-without-java.md): `horizon-prepare pack-facts` writes a version's computed tables once, and `assemble` combines them with your own client jar and asset store on a machine with no JDK.
 - [How Horizon is built](how-horizon-is-built.md): who writes Horizon, how changes are checked, and why it is safe to run.
 - [Layers](layers.md): the engine, platform and Horizon dependency boundary, how Horizon crates plug in, and how CI checks it.
 - [Forking](forking.md): the `horizon-extras` feature that holds Horizon's own extras (cosmetics, Friends, its settings pages…), building without them, and Microsoft sign-in rules for forks.
@@ -68,6 +69,7 @@ To play, use [the launcher](../launcher/README.md); the project site is [playhor
 
 - [Benchmark](benchmark.md): Horizon against vanilla 26.3 and vanilla with performance mods, on the same machine, world, path and settings: what is measured, how it is kept fair, how to reproduce it.
 - [Benchmark report format](benchmark-report.md): the versioned JSON every benchmark writes (game, launcher, `tools/perf_bench.py`) and the local log.
+- [Region CPU baseline](performance/region-baseline/README.md) compares regions off and on for 0–200 bots, with per-round data, worker profiles and rerun guidance.
 - [Server benchmarks](performance/server-benchmarks.md): Horizon's server, vanilla 26.3, Paper, Fabric + Lithium and Pumpkin under the same bots at 0 to 100 players: tick time, CPU, memory, startup, chunk throughput and join; where Horizon loses, and how to run it again.
 - [Hot-path performance trends](hot-path-trends.md): the dispatch-only job that counts instructions and allocations of the tick, commands, chunk saving and mod dispatch on fixed workloads, and how to compare two runs.
 - [Memory](memory.md): what holds the game's memory (`horizon-ctl memory`, the `alloc-census` heap census and its measured cost, resident memory in benchmark reports, heap profilers on probes).

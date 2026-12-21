@@ -14,6 +14,7 @@ import zipfile
 
 from tools import datafix_paths, pr_ready
 from tests.symlinks import symlink_or_skip
+from tests.environment import patched_environment
 
 
 class DatafixPaths(unittest.TestCase):
@@ -28,9 +29,7 @@ class DatafixPaths(unittest.TestCase):
         self.stack = mock.patch.multiple(datafix_paths, ROOT=self.checkout, READ_ONLY=self.shared)
         self.stack.start()
         self.addCleanup(self.stack.stop)
-        env = mock.patch.dict(os.environ, {}, clear=True)
-        env.start()
-        self.addCleanup(env.stop)
+        self.enterContext(patched_environment({}, clear=True))
 
     def test_minecraft_input_does_not_select_output(self):
         (self.checkout / '.local').mkdir()
@@ -81,10 +80,14 @@ class DatafixPaths(unittest.TestCase):
         self.assertEqual(list(self.shared.iterdir()), [])
 
     def test_subprocess_receives_canonical_root(self):
+        # The cwd really changes: Windows Path.resolve() reads the process cwd directly,
+        # so a mocked os.getcwd would resolve against the real cwd there.
         os.environ['HORIZON_DATAFIX_ROOT'] = 'private-datafix'
         step = pr_ready.Step('Parity', 'true')
         step.datafix_selected = True
-        with mock.patch.object(datafix_paths.os, 'getcwd', return_value=str(self.checkout)), mock.patch.object(pr_ready.subprocess, 'Popen', side_effect=RuntimeError('intercepted')) as runner:
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.checkout)
+        with mock.patch.object(pr_ready.subprocess, 'Popen', side_effect=RuntimeError('intercepted')) as runner:
             with self.assertRaisesRegex(RuntimeError, 'intercepted'):
                 pr_ready.run_script([step], 'local', False)
         self.assertEqual(runner.call_args.kwargs['env']['HORIZON_DATAFIX_ROOT'], str(self.checkout / 'private-datafix'))

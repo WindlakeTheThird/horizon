@@ -21,27 +21,11 @@ pub(crate) fn error(message: &str) -> DecodeError {
     DecodeError(message.to_owned())
 }
 /// Whether a syntactically valid JSON number is classified as numeric by the
-/// native reader. Its wrapping i64 scanner can hit zero after overflow, causing
-/// the next integer digit to be rejected as if it followed a leading zero.
+/// native reader. GSON 2.15's scanner no longer misclassifies a number whose
+/// wrapping i64 accumulator overflowed to zero as a leading-zero number, but
+/// it still rejects number tokens of 1024 bytes or more.
 pub(crate) fn native_number_token(token: &str) -> bool {
-    if token.len() >= 1024 {
-        return false;
-    }
-    let mut accumulator = 0i64;
-    for (index, digit) in token
-        .trim_start_matches('-')
-        .bytes()
-        .take_while(u8::is_ascii_digit)
-        .enumerate()
-    {
-        if index > 0 && accumulator == 0 {
-            return false;
-        }
-        accumulator = accumulator
-            .wrapping_mul(10)
-            .wrapping_sub(i64::from(digit - b'0'));
-    }
-    true
+    token.len() < 1024
 }
 /// Strict stream parsing rejects numeric scanner failures everywhere, including
 /// ignored fields. Quoted copies of those tokens remain ordinary strings.
@@ -129,19 +113,45 @@ pub(crate) fn required<'a>(object: &Object<'a>, key: &str) -> Result<&'a RawValu
         .copied()
         .ok_or_else(|| error(&format!("missing {key}")))
 }
+/// The inside of a quoted token with no escapes, borrowed from the token.
+fn unquoted(text: &str) -> Option<&str> {
+    let inner = text.strip_prefix('"')?.strip_suffix('"')?;
+    if inner.bytes().any(|b| b == b'\\' || b < 0x20) {
+        return None;
+    }
+    Some(inner)
+}
 pub(crate) fn string(raw: &RawValue) -> Result<String> {
-    Ok(serde_json::from_str(raw.get())?)
+    match unquoted(raw.get()) {
+        Some(inner) => Ok(inner.to_owned()),
+        None => Ok(serde_json::from_str(raw.get())?),
+    }
 }
 /// Gson's string helper accepts any primitive and preserves a number's spelling.
 pub(crate) fn primitive_string(raw: &RawValue) -> Result<String> {
+    Ok(primitive_cow(raw)?.into_owned())
+}
+/// [`primitive_string`] without allocating when the token needs no decoding:
+/// an escape-free quoted string or a bare literal borrows the token text.
+pub(crate) fn primitive_cow(raw: &RawValue) -> Result<std::borrow::Cow<'_, str>> {
     match raw.get().as_bytes().first() {
-        Some(b'"') => string(raw),
-        Some(b't' | b'f' | b'-' | b'0'..=b'9') => Ok(raw.get().to_owned()),
+        Some(b'"') => match unquoted(raw.get()) {
+            Some(inner) => Ok(std::borrow::Cow::Borrowed(inner)),
+            None => Ok(std::borrow::Cow::Owned(string(raw)?)),
+        },
+        Some(b't' | b'f' | b'-' | b'0'..=b'9') => Ok(std::borrow::Cow::Borrowed(raw.get())),
         _ => Err(error("expected primitive")),
     }
 }
 pub(crate) fn boolean(raw: &RawValue) -> Result<bool> {
-    Ok(primitive_string(raw)?.eq_ignore_ascii_case("true"))
+    Ok(match raw.get().as_bytes().first() {
+        Some(b't' | b'f' | b'-' | b'0'..=b'9') => raw.get().eq_ignore_ascii_case("true"),
+        Some(b'"') => match unquoted(raw.get()) {
+            Some(inner) => inner.eq_ignore_ascii_case("true"),
+            None => primitive_string(raw)?.eq_ignore_ascii_case("true"),
+        },
+        _ => return Err(error("expected primitive")),
+    })
 }
 fn number(raw: &RawValue) -> Result<&str> {
     match raw.get().as_bytes().first() {
@@ -191,15 +201,52 @@ pub(crate) fn integer(raw: &RawValue) -> Result<i32> {
     } as i32)
 }
 pub(crate) fn vector<const N: usize>(raw: &RawValue) -> Result<[f32; N]> {
-    let values = array(raw)?;
-    if values.len() != N {
+    // A vector's elements are bare numbers in the token: split in place
+    // instead of allocating a `Vec<&RawValue>` for the array first.
+    let Some(inner) = raw
+        .get()
+        .strip_prefix('[')
+        .and_then(|text| text.strip_suffix(']'))
+    else {
+        return Err(error("expected array"));
+    };
+    let mut result = [0.0; N];
+    if inner.trim().is_empty() {
+        return if N == 0 {
+            Ok(result)
+        } else {
+            Err(error("wrong vector length"))
+        };
+    }
+    let mut count = 0;
+    for token in inner.split(',') {
+        if count >= N {
+            return Err(error("wrong vector length"));
+        }
+        let token = token.trim();
+        if !matches!(token.as_bytes().first(), Some(b'-' | b'0'..=b'9')) {
+            return Err(error("expected number"));
+        }
+        result[count] = token.parse().map_err(|_| error("invalid float"))?;
+        count += 1;
+    }
+    if count != N {
         return Err(error("wrong vector length"));
     }
-    let mut result = [0.0; N];
-    for (target, value) in result.iter_mut().zip(values) {
-        *target = float(value)?;
-    }
     Ok(result)
+}
+/// [`identifier`] over an owned name, reusing its allocation when the name
+/// is already a canonical `namespace:path`.
+pub(crate) fn identifier_owned(name: String) -> Result<String> {
+    let valid = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit() || b"_.-".contains(&c);
+    if let Some((namespace, path)) = name.split_once(':')
+        && !namespace.is_empty()
+        && namespace.bytes().all(valid)
+        && path.bytes().all(|c| valid(c) || c == b'/')
+    {
+        return Ok(name);
+    }
+    identifier(&name)
 }
 pub(crate) fn identifier(name: &str) -> Result<String> {
     let (namespace, path) = name.split_once(':').unwrap_or(("minecraft", name));

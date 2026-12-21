@@ -207,17 +207,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         state: BlockStateId,
         pos: BlockPos,
     ) -> super::data::ShapeInfo {
-        if self.b.facts(state).shape >= 0 {
-            return self.b.shape_info(state);
-        }
-        match self.b.dynamic.get(&state) {
-            Some(support) => support
-                .collision_shape(&mut NoBlockEntities, [pos.x, pos.y, pos.z])
-                .ok()
-                .and_then(|shape| super::data::analyse_shape(&shape).ok())
-                .unwrap_or_default(),
-            None => super::data::ShapeInfo::default(),
-        }
+        self.signals().shape_info_at(state, pos)
     }
     /// `Block.canSupportRigidBlock(level, below)`.
     pub fn can_support_rigid_block(&self, pos: BlockPos) -> bool {
@@ -229,6 +219,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         self.signals().can_support_rigid_block_on(pos, state)
     }
     /// `Block.canSupportCenter(level, pos, direction)`.
+    #[cfg(test)]
     pub fn can_support_center(&self, pos: BlockPos, direction: Direction) -> bool {
         self.signals().can_support_center(pos, direction)
     }
@@ -393,15 +384,24 @@ impl<L: super::signal_access::SignalAccess + ?Sized> Signals<'_, L> {
             .is_face_sturdy(&mut world, [pos.x, pos.y, pos.z], direction, support)
             .ok()
     }
-    pub fn sturdy(&self, pos: BlockPos, direction: Direction) -> bool {
-        let state = self.state(pos);
+    /// `state.isFaceSturdy(level, pos, direction, FULL)` for `state` at `pos`.
+    pub(super) fn sturdy_for_state(
+        &self,
+        pos: BlockPos,
+        state: BlockStateId,
+        direction: Direction,
+    ) -> bool {
         if let Some(sturdy) = self.moving_block_supports(pos, state, direction, SupportType::Full) {
             return sturdy;
         }
         if let Some(sturdy) = self.shulker_support(pos, state, direction, SupportType::Full) {
             return sturdy;
         }
-        self.b.is_face_sturdy(self.support_state(pos), direction)
+        self.b
+            .is_face_sturdy(self.support_state_for(pos, state), direction)
+    }
+    pub fn sturdy(&self, pos: BlockPos, direction: Direction) -> bool {
+        self.sturdy_for_state(pos, self.state(pos), direction)
     }
     /// `Block.canSupportRigidBlock(level, below)`.
     pub fn can_support_rigid_block(&self, pos: BlockPos) -> bool {
@@ -464,6 +464,34 @@ impl<L: super::signal_access::SignalAccess + ?Sized> Signals<'_, L> {
 }
 
 impl<L: LevelAccess + ?Sized> Signals<'_, L> {
+    /// Shape queries over `getCollisionShape(level, pos)`, including the
+    /// position-dependent shapes (bamboo, speleothems, shulker boxes).
+    pub(crate) fn shape_info_at(
+        &self,
+        state: BlockStateId,
+        pos: BlockPos,
+    ) -> super::data::ShapeInfo {
+        if self.b.facts(state).shape >= 0 {
+            return self.b.shape_info(state);
+        }
+        match self.b.dynamic.get(&state) {
+            Some(support) => support
+                .collision_shape(&mut NoBlockEntities, [pos.x, pos.y, pos.z])
+                .ok()
+                .and_then(|shape| super::data::analyse_shape(&shape).ok())
+                .unwrap_or_default(),
+            None => super::data::ShapeInfo::default(),
+        }
+    }
+    pub(crate) fn below_state(&self, pos: BlockPos) -> BlockStateId {
+        self.state(below(pos))
+    }
+    pub(crate) fn rel_state(&self, pos: BlockPos, direction: Direction) -> BlockStateId {
+        self.state(rel(pos, direction))
+    }
+    pub(crate) fn fluid_at(&self, pos: BlockPos) -> crate::fluid::FluidState {
+        self.b.fluid(self.state(pos))
+    }
     /// `Level.getRawBrightness(pos, darken)`.
     pub fn raw_brightness(&self, pos: BlockPos, darken: i32) -> i32 {
         super::raw_brightness(self.level, pos, darken)

@@ -113,6 +113,10 @@ pub struct Metadata {
     pub light_colors: Vec<horizon_shader_api::manifest::LightColor>,
     /// `[[entity_materials]]`, for `EntityInput.entity_material`.
     pub entity_materials: Vec<horizon_shader_api::manifest::EntityMaterial>,
+    /// `[[biomes]]`, for `frame.biome_key`.
+    biomes: Vec<horizon_shader_api::manifest::BiomeEntry>,
+    // A newly installed pack gets fresh metadata, even when reloading the same pack.
+    last_biome_key: Option<(String, u32)>,
 }
 
 impl Metadata {
@@ -122,12 +126,31 @@ impl Metadata {
             particle_lights: report.manifest.particle_lights.clone(),
             light_colors: report.manifest.lights.clone(),
             entity_materials: report.manifest.entity_materials.clone(),
+            biomes: report.manifest.biomes.clone(),
+            last_biome_key: None,
         }
+    }
+
+    pub(super) fn biome_key(&mut self, name: Option<&str>) -> u32 {
+        let Some(name) = name else {
+            return 0;
+        };
+        if self.biomes.is_empty() {
+            return 0;
+        }
+        if let Some((cached_name, key)) = &self.last_biome_key
+            && cached_name == name
+        {
+            return *key;
+        }
+        let key = horizon_shader_api::manifest::biome_key(&self.biomes, name);
+        self.last_biome_key = Some((name.to_owned(), key));
+        key
     }
 }
 
 /// Whether the option `id` (a bool, or a number above 0) is on, or there is none to ask.
-fn option_on(constants: &[(String, f64)], id: Option<&String>) -> bool {
+pub(super) fn option_on(constants: &[(String, f64)], id: Option<&String>) -> bool {
     id.is_none_or(|id| {
         constants
             .iter()
@@ -136,33 +159,90 @@ fn option_on(constants: &[(String, f64)], id: Option<&String>) -> bool {
     })
 }
 
-/// Whether a stage of the pack reads the world before translucent terrain (`opaque_depth`,
-/// `opaque_color`), including reads through functions called by a stage.
-fn reads_opaque(stages: &[CheckedStage], post_opaque: bool) -> bool {
-    let reads = |s: &CheckedStage, function: naga::Handle<naga::Function>| {
+/// Whether this stage reads the world before translucent terrain, including
+/// reads through functions called by the stage.
+fn reads_opaque(s: &CheckedStage) -> bool {
+    let reads = |function: naga::Handle<naga::Function>| {
         s.module
             .global_variables
             .iter()
             .filter(|(_, g)| matches!(g.name.as_deref(), Some("opaque_depth" | "opaque_color")))
             .any(|(global, _)| !s.info[function][global].is_empty())
     };
-    stages
+    s.module
+        .functions
         .iter()
-        .filter(|s| {
-            s.kind == StageKind::Material
-                || (post_opaque && matches!(s.kind, StageKind::Post | StageKind::Compute))
+        .filter(|(_, f)| {
+            f.name.as_deref() == Some(s.kind.function())
+                || (s.kind == StageKind::Material && f.name.as_deref() == Some("displacement"))
         })
-        .any(|s| {
-            s.module
-                .functions
-                .iter()
-                .filter(|(_, f)| {
-                    f.name.as_deref() == Some(s.kind.function())
-                        || (s.kind == StageKind::Material
-                            && f.name.as_deref() == Some("displacement"))
-                })
-                .any(|(function, _)| reads(s, function))
-        })
+        .any(|(function, _)| reads(function))
+}
+
+/// Opaque copies and the post chain's ray entity layer are needed only for
+/// active readers. Material and entity ray pipelines have their own scene shapes.
+fn frame_inputs(report: &Report, constants: &[(String, f64)]) -> (bool, bool) {
+    let mut active = super::native_post::kept::active_stage(&report.manifest, constants);
+    let mut opaque = false;
+    let mut entities = false;
+    for stage in report.stages.iter().filter(|s| active(s)) {
+        if stage.kind == StageKind::Material
+            || (report.manifest.post_opaque
+                && matches!(stage.kind, StageKind::Post | StageKind::Compute))
+        {
+            opaque |= reads_opaque(stage);
+        }
+        if matches!(
+            stage.kind,
+            StageKind::Post | StageKind::Compute | StageKind::BeforeWorld
+        ) {
+            entities |= stage.traces_entities();
+        }
+    }
+    (opaque, entities)
+}
+
+/// Whether a shader entry point reads the block light colour grid, directly or through a helper.
+/// The material module includes the displacement entry point as well as the material entry points.
+fn reads_block_light(stages: &[CheckedStage]) -> bool {
+    stages.iter().any(|stage| {
+        stage
+            .module
+            .global_variables
+            .iter()
+            .any(|(global, variable)| {
+                matches!(
+                    variable.name.as_deref(),
+                    Some("block_light_colors" | "block_light_grid")
+                ) && (0..stage.module.entry_points.len())
+                    .any(|entry| !stage.info.get_entry_point(entry)[global].is_empty())
+            })
+    })
+}
+
+/// `[reflection] scale`, or the value its `scale_option` picks (`0.5` when absent).
+fn chosen_reflection_scale(
+    r: Option<&horizon_shader_api::manifest::Reflection>,
+    options: &[horizon_shader_api::manifest::PackOption],
+    constants: &[(String, f64)],
+) -> f32 {
+    let Some(r) = r else {
+        return 0.5;
+    };
+    let chosen = r.scale_option.as_ref().and_then(|id| {
+        let option = options.iter().find(|o| o.id == *id)?;
+        let value = constants
+            .iter()
+            .find(|(k, _)| k == id)
+            .map_or_else(|| option.kind.default_constant(), |(_, v)| *v);
+        match option.kind {
+            horizon_shader_api::manifest::OptionKind::Bool { .. } => {
+                Some(if value != 0.0 { 1.0 } else { 0.5 })
+            }
+            _ => option.kind.number(value).map(|v| v as f32),
+        }
+    });
+    chosen.unwrap_or(r.scale.unwrap_or(0.5))
 }
 
 /// `[displacement]`'s cells: the value of its `cells_option`, if any.
@@ -455,6 +535,9 @@ impl NativePack {
             terrain.pbr,
             terrain.linear,
         )?;
+        frame
+            .block_light
+            .set_used(reads_block_light(&report.stages));
         // The shared atlas's LabPBR maps, for a pack that sets `[entity] entity_maps`: only
         // then does every stage's layout bind them.
         if (report.stages.iter()).any(|s| s.kind == StageKind::Entity && s.entity_maps()) {
@@ -464,6 +547,7 @@ impl NativePack {
             chosen_sun_path_rotation(s, &report.manifest.options, constants)
         });
         frame.set_sun_path_rotation(sun_path_rotation);
+        frame.sprite_materials = terrain.sprite_materials.iter().copied().collect();
         // `[sky] moon_period`, unless its option is off.
         frame.set_moon_period(report.sky.as_ref().and_then(|s| {
             s.moon_period
@@ -532,7 +616,7 @@ impl NativePack {
                         normals: &frame.pbr[0],
                     })
                 });
-                NativeShadow::new(
+                let mut shadow = NativeShadow::new(
                     device,
                     terrain,
                     &frame,
@@ -540,7 +624,9 @@ impl NativePack {
                     vertex,
                     constants,
                     grid,
-                )
+                )?;
+                shadow.entities = option_on(constants, s.entities_option.as_ref());
+                Ok::<_, String>(shadow)
             })
             .transpose()?;
         // The mirror is drawn for a material that reads it, while `[reflection] option` is on.
@@ -551,13 +637,23 @@ impl NativePack {
             .find(|s| s.kind == StageKind::Material)
             .is_some_and(|s| s.reads("reflection"))
             && option_on(constants, option);
-        frame.reads_opaque = reads_opaque(&report.stages, report.manifest.post_opaque);
+        frame.reflection_full = chosen_reflection_scale(
+            report.reflection.as_ref(),
+            &report.manifest.options,
+            constants,
+        ) == 1.0;
+        let (opaque, entities) = frame_inputs(&report, constants);
+        frame.reads_opaque = opaque;
         let fog = report.material_fog;
         let coverage = report.manifest.material_coverage;
         let keeps = |key: fn(&horizon_shader_api::Stage) -> Option<bool>| {
             report.sky.as_ref().and_then(key).unwrap_or(true)
         };
-        let vanilla_clouds = keeps(|s| s.clouds);
+        let vanilla_clouds = report
+            .sky
+            .as_ref()
+            .and_then(|s| s.clouds.as_ref())
+            .is_none_or(|c| c.shows(&report.manifest.options, constants));
         let vanilla_sun = keeps(|s| s.sun);
         let vanilla_moon = keeps(|s| s.moon);
         let vanilla_stars = keeps(|s| s.stars);
@@ -600,7 +696,7 @@ impl NativePack {
                     &report.manifest,
                     report.manifest.sky.as_ref(),
                     &frame,
-                );
+                )?;
                 let scale = report.manifest.sky.as_ref().and_then(|s| s.scale);
                 NativeSky::new(
                     device,
@@ -625,7 +721,11 @@ impl NativePack {
                     layout: &d.draw_layout,
                 });
                 let listed = report.manifest.material.as_ref();
-                let kept = StageReads::new(device, &report.manifest, listed, &frame);
+                let kept = StageReads::new(device, &report.manifest, listed, &frame)?;
+                let targets = super::native_material::SurfaceTargets {
+                    material: report.manifest.surface_material,
+                    albedo: report.manifest.surface_albedo,
+                };
                 NativeMaterial::new(
                     device,
                     terrain,
@@ -637,6 +737,7 @@ impl NativePack {
                     has_vertex,
                     displaced.as_ref(),
                     kept,
+                    targets,
                 )
             })
             .transpose()?;
@@ -648,22 +749,22 @@ impl NativePack {
                 let groups = [terrain.entities, terrain.retained_entities];
                 let manifest = &report.manifest;
                 let listed = manifest.entity.as_ref();
-                let kept = StageReads::new(device, manifest, listed, &frame);
+                let kept = StageReads::new(device, manifest, listed, &frame)?;
                 let shape = super::native_post::trace::TraceShape::of(terrain, false, None);
                 let stage = (stage, kept, &shape);
-                NativeEntity::new(device, format, groups, &frame, stage, constants, manifest)
+                let formats = [format, terrain.overlay];
+                NativeEntity::new(device, formats, groups, &frame, stage, constants, manifest)
             })
             .transpose()?;
         check_cancelled(cancel)?;
         // The decode and the tonemap run without a chain too.
         let tonemap = others.iter().find(|s| s.kind == StageKind::Tonemap);
-        // A `[ray_tracing]` pack's post passes as the check built them against the scene; its
-        // compute passes keep theirs (`ComputePass::scene`). Whether any of them, compute and
-        // before-world passes included, reads the entity layer.
-        let entities = post.iter().any(CheckedStage::traces_entities);
         // The light sources, once for the pack: each pass that reads them binds them.
         let lights = frame.ray_lights.as_ref().map(|l| l.buffer.clone());
+        // Raster passes hand off their scene modules here. Compute passes keep theirs.
+        let mut active = super::native_post::kept::active_stage(&report.manifest, constants);
         let scenes: Vec<(String, naga::Module)> = (post.iter_mut())
+            .filter(|s| active(s))
             .filter(|s| s.kind == StageKind::Post)
             .filter_map(|s| Some((s.label.clone(), s.scene.take()?)))
             .collect();
@@ -691,7 +792,15 @@ impl NativePack {
         let tracing = !scenes.is_empty() || post.computes_trace();
         let posted = tracing && !refused && {
             let shape = super::native_post::trace::TraceShape::of(terrain, entities, lights);
-            post.trace_scene_cancellable(device, scenes, constants, &shape, &frame.pbr, cancel)?
+            post.trace_scene_cancellable(
+                device,
+                scenes,
+                constants,
+                &shape,
+                &frame.pbr,
+                report.manifest.surface_albedo,
+                cancel,
+            )?
         };
         if refused || (tracing && !posted) {
             material.iter_mut().for_each(|m| m.scene = None);
@@ -823,6 +932,22 @@ impl NativePack {
             [1, 1]
         };
         self.frame.fit_surface(device, size);
+        let albedo = self.material.as_ref().is_some_and(|m| m.writes_albedo)
+            || self.entity.as_ref().is_some_and(|e| e.writes_albedo);
+        let size = if albedo {
+            [depth.width(), depth.height()]
+        } else {
+            [1, 1]
+        };
+        self.frame.fit_albedo(device, size);
+        let hand_size = if self.entity.as_ref().is_some_and(|e| e.scene_hand) {
+            [depth.width(), depth.height()]
+        } else {
+            [1, 1]
+        };
+        if self.frame.fit_hand_targets(device, hand_size) {
+            self.post.refresh_hand_mask(&self.frame);
+        }
     }
 
     /// The rain and snow through the pack's weather stage, in the world pass after translucent
@@ -859,7 +984,12 @@ impl NativePack {
         self.post.run_chain(
             device,
             encoder,
-            (color, depth, &self.frame.surface_view),
+            (
+                color,
+                depth,
+                &self.frame.surface_view,
+                &self.frame.albedo_view,
+            ),
             size,
             display,
             window,
@@ -886,7 +1016,9 @@ impl NativePack {
         let engine_resolve = !self.post.chain() && !self.frame.linear;
         Capabilities {
             shadow: self.shadow.is_some(),
+            entity_shadow: self.shadow.as_ref().is_some_and(|s| s.entities),
             reflection: self.frame.reflects,
+            reflection_full: self.frame.reflects && self.frame.reflection_full,
             // GPU culling doesn't list the sections `[displacement]`'s grid takes quads from.
             displacement: self.displacement.is_some(),
             material: self.material.is_some(),
@@ -969,9 +1101,10 @@ fn turned<'a>(turn: Mat4, bodies: &'a [Vertex], scratch: &'a mut Vec<Vertex>) ->
 #[cfg(test)]
 pub(in crate::gfx) mod tests {
     use super::{
-        Capabilities, NativePack, TerrainShape, chosen_shadow, reads_opaque, sky_turn, turned,
+        Capabilities, NativePack, TerrainShape, chosen_reflection_scale, chosen_shadow,
+        frame_inputs, reads_block_light, sky_turn, turned,
     };
-    use horizon_shader_api::manifest::{OptionKind, PackOption, Shadow};
+    use horizon_shader_api::manifest::{OptionKind, PackOption, Reflection, Shadow};
 
     /// The world before translucent terrain is copied only for a pack whose material, or the
     /// functions it calls, or its `displacement`, reads `opaque_depth` or `opaque_color` (#16124).
@@ -1002,10 +1135,7 @@ file = \"material.wgsl\"
             let files = [(MANIFEST, manifest), ("material.wgsl", text.as_str())]
                 .map(|(n, t)| (n.to_owned(), t.as_bytes().to_vec()))
                 .into();
-            reads_opaque(
-                &check(&Pack::from_files(files).unwrap()).unwrap().stages,
-                false,
-            )
+            frame_inputs(&check(&Pack::from_files(files).unwrap()).unwrap(), &[]).0
         };
         let plain = "return Surface(input.albedo);";
         let flat = "return 0.0;";
@@ -1032,13 +1162,146 @@ file = \"material.wgsl\"
             let files = [(MANIFEST, manifest), ("post.wgsl", &shader)]
                 .map(|(name, text)| (name.to_owned(), text.as_bytes().to_vec()))
                 .into();
-            reads_opaque(
-                &check(&Pack::from_files(files).unwrap()).unwrap().stages,
-                true,
-            )
+            frame_inputs(&check(&Pack::from_files(files).unwrap()).unwrap(), &[]).0
         };
         assert!(!post_reads("return input.color;"));
         assert!(post_reads("return vec4<f32>(behind());"));
+    }
+
+    /// The block light colour grid is rebuilt and uploaded only for a pack that reads it:
+    /// through `block_light_color`, its helpers, or the texture and uniform directly.
+    #[test]
+    fn the_block_light_grid_is_updated_only_for_a_pack_that_reads_it() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        use horizon_shader_api::{MANIFEST, Pack, check};
+        let reads = |material: &str, displacement: &str| {
+            let manifest = "schema = 1
+id = \"t\"
+name = \"T\"
+version = \"1\"
+api = \"0.2\"
+[material]
+file = \"material.wgsl\"
+[displacement]
+";
+            let text = format!(
+                "fn material(input: MaterialInput) -> Surface {{
+    {material}
+}}
+fn displacement(input: DisplacementInput) -> f32 {{
+    {displacement}
+}}
+fn behind(position: vec3<f32>) -> vec4<f32> {{ return block_light_color(position); }}
+"
+            );
+            let files = [(MANIFEST, manifest), ("material.wgsl", text.as_str())]
+                .map(|(n, t)| (n.to_owned(), t.as_bytes().to_vec()))
+                .into();
+            reads_block_light(&check(&Pack::from_files(files).unwrap()).unwrap().stages)
+        };
+        let plain = "return Surface(input.albedo);";
+        let flat = "return 0.0;";
+        assert!(!reads(plain, flat), "a helper nothing calls reads nothing");
+        assert!(reads(
+            "return Surface(input.albedo + block_light_color(input.position));",
+            flat,
+        ));
+        assert!(reads(
+            "return Surface(input.albedo + behind(input.position));",
+            flat,
+        ));
+        assert!(reads(
+            "return Surface(input.albedo * block_light_grid.x);",
+            flat
+        ));
+        assert!(reads(
+            "let c = textureSampleLevel(block_light_colors, reflection_sampler, vec3<f32>(0.5, 0.5, 0.5), 0.0); return Surface(input.albedo * c);",
+            flat,
+        ));
+        assert!(reads(plain, "return block_light_grid.w;"));
+    }
+
+    #[test]
+    fn disabled_passes_need_neither_opaque_copies_nor_the_ray_entity_layer() {
+        use horizon_shader_api::{MANIFEST, Pack, check};
+
+        let manifest = r#"
+schema = 1
+id = "t"
+name = "T"
+version = "1"
+api = "0.2"
+post_opaque = true
+[ray_tracing]
+[[options]]
+id = "capture"
+name = "Capture"
+type = "bool"
+default = false
+[[options]]
+id = "prepare"
+name = "Prepare"
+type = "bool"
+default = false
+[[options]]
+id = "both"
+name = "Both"
+type = "bool"
+default = false
+[[resource]]
+name = "hits"
+buffer = 16
+element = "f32"
+keep = "view"
+[[before_world]]
+file = "prepare.wgsl"
+option = "prepare"
+dispatch = [1, 1, 1]
+workgroup = [1, 1, 1]
+writes = ["hits"]
+[[post]]
+file = "both.wgsl"
+option = "both"
+compute = true
+dispatch = [1, 1, 1]
+workgroup = [1, 1, 1]
+writes = ["hits"]
+[[post]]
+file = "capture.wgsl"
+option = "capture"
+[[post]]
+file = "last.wgsl"
+reads = ["hits"]
+"#;
+        let files = [
+            (MANIFEST, manifest),
+            ("prepare.wgsl", "fn compute(input: ComputeInput) {
+                hits[0] = trace_layers(vec3<f32>(0.0), frame.sun_direction, 8.0, RAY_ENTITY).distance;
+            }"),
+            ("both.wgsl", "fn compute(input: ComputeInput) {
+                let h = trace_layers(vec3<f32>(0.0), frame.sun_direction, 8.0, RAY_ENTITY);
+                hits[1] = h.distance * textureLoad(opaque_depth, vec2<i32>(0), 0);
+            }"),
+            ("capture.wgsl", "fn post(input: PostInput) -> vec4<f32> {
+                return textureLoad(opaque_color, vec2<i32>(0), 0);
+            }"),
+            ("last.wgsl", "fn post(input: PostInput) -> vec4<f32> {
+                let h = trace(vec3<f32>(0.0), frame.sun_direction, 8.0);
+                return vec4<f32>(h.distance, hits[0], hits[1], select(1.0, 0.0, h.entity));
+            }"),
+        ]
+        .map(|(name, text)| (name.to_owned(), text.as_bytes().to_vec()))
+        .into();
+        let report = check(&Pack::from_files(files).unwrap()).unwrap();
+        let inputs = |enabled: &str| {
+            let constants =
+                ["capture", "prepare", "both"].map(|id| (id.to_owned(), f64::from(id == enabled)));
+            frame_inputs(&report, &constants)
+        };
+        assert_eq!(inputs(""), (false, false));
+        assert_eq!(inputs("capture"), (true, false));
+        assert_eq!(inputs("prepare"), (false, true));
+        assert_eq!(inputs("both"), (true, true));
     }
 
     /// Without a pack the sky is not turned and the sun and moon go up as they are; a turn
@@ -1158,11 +1421,11 @@ file = \"material.wgsl\"
         let Some((device, queue)) = limited_device() else {
             return;
         };
-        // Eight built-in post textures, seven custom textures and one target fit.
-        // A second target must be refused, even when the shader does not sample it.
-        for targets in [1, 2, 1] {
+        // Seven built-in post textures, seven custom textures and two targets fit (16).
+        // A third target must be refused (17 > 16), even when the shader does not sample it.
+        for targets in [2, 3, 2] {
             let built = test_pack(&device, &queue, 0, 7, Some(targets));
-            if targets == 1 {
+            if targets == 2 {
                 assert!(built.is_ok(), "{}", built.err().unwrap());
             } else {
                 let error = built.err().expect("too many post textures must return Err");
@@ -1198,8 +1461,7 @@ file = \"material.wgsl\"
     fn sixteen_post_outputs_are_refused_by_a_device_with_sixteen_textures_a_stage() {
         use horizon_shader_api::{MANIFEST, Pack, check};
         let _gpu = crate::gfx::test_gpu::lock();
-        let instance = crate::gfx::test_gpu::instance();
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+        let Some(adapter) = crate::gfx::test_gpu::adapter() else {
             return;
         };
         let mut manifest =
@@ -1218,15 +1480,19 @@ file = \"material.wgsl\"
         let build = |limit: u32| {
             let mut limits = adapter.limits();
             if limits.max_sampled_textures_per_shader_stage < limit {
+                crate::gfx::test_gpu::skip_or_fail(format_args!(
+                    "requires {limit} sampled textures per stage"
+                ));
                 return None;
             }
             limits.max_sampled_textures_per_shader_stage = limit;
-            let (device, queue) =
-                pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            let (device, queue) = crate::gfx::test_gpu::request_device(
+                &adapter,
+                &wgpu::DeviceDescriptor {
                     required_limits: limits,
                     ..Default::default()
-                }))
-                .ok()?;
+                },
+            )?;
             let (globals, empty) = terrain_layouts(&device);
             let shape = terrain_shape(&globals, &empty);
             Some(
@@ -1255,7 +1521,7 @@ file = \"material.wgsl\"
         // test threads at once deadlocked NVIDIA's driver (#5238). The lock keeps this one alone.
         // CI's `WGPU_BACKEND=dx12` keeps GPU tests off Mesa's software drivers (ci.yml); honour it.
         if wgpu::Backends::from_env().is_some_and(|b| !b.contains(wgpu::Backends::GL)) {
-            eprintln!("skipped: WGPU_BACKEND leaves out OpenGL");
+            crate::gfx::test_gpu::skip_or_fail("WGPU_BACKEND leaves out OpenGL");
             return;
         }
         let _gpu = crate::gfx::test_gpu::lock();
@@ -1263,16 +1529,16 @@ file = \"material.wgsl\"
         desc.backends = wgpu::Backends::GL;
         let instance = wgpu::Instance::new(desc);
         let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
-            eprintln!("skipped: no OpenGL adapter");
+            crate::gfx::test_gpu::skip_or_fail("no OpenGL adapter");
             return;
         };
-        let Ok((device, queue)) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        let Some((device, queue)) = crate::gfx::test_gpu::request_device(
+            &adapter,
+            &wgpu::DeviceDescriptor {
                 required_limits: adapter.limits(),
                 ..Default::default()
-            }))
-        else {
-            eprintln!("skipped: no OpenGL device");
+            },
+        ) else {
             return;
         };
         eprintln!("OpenGL: {}", adapter.get_info().name);
@@ -1320,15 +1586,18 @@ file = \"material.wgsl\"
     #[test]
     fn a_pack_tells_the_renderer_what_it_draws_in_its_place() {
         let _gpu = crate::gfx::test_gpu::lock();
-        let instance = crate::gfx::test_gpu::instance();
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+        let Some(adapter) = crate::gfx::test_gpu::adapter() else {
             return;
         };
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_limits: adapter.limits(),
-            ..Default::default()
-        }))
-        .unwrap();
+        let Some((device, queue)) = crate::gfx::test_gpu::request_device(
+            &adapter,
+            &wgpu::DeviceDescriptor {
+                required_limits: adapter.limits(),
+                ..Default::default()
+            },
+        ) else {
+            return;
+        };
         let (globals, empty) = terrain_layouts(&device);
         let does = |stages: &str| {
             let shape = terrain_shape(&globals, &empty);
@@ -1412,20 +1681,24 @@ file = \"material.wgsl\"
     }
 
     /// `[sky] moon = false` reaches the renderer as `hides_moon`, and the celestial pass then
-    /// draws the sun's quad without the moon's; the same sky without the key keeps both.
+    /// draws the sun's quad without the moon's; the same sky without the key keeps both. A
+    /// dimension's mod-owned visibility flags are applied by the outer renderer fallback.
     #[test]
     fn a_pack_sky_without_minecraft_s_moon_leaves_it_out_of_the_celestial_pass() {
         use crate::mesher::{LOW, VERY_BRIGHT, Vertex};
         let _gpu = crate::gfx::test_gpu::lock();
-        let instance = crate::gfx::test_gpu::instance();
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+        let Some(adapter) = crate::gfx::test_gpu::adapter() else {
             return;
         };
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_limits: adapter.limits(),
-            ..Default::default()
-        }))
-        .unwrap();
+        let Some((device, queue)) = crate::gfx::test_gpu::request_device(
+            &adapter,
+            &wgpu::DeviceDescriptor {
+                required_limits: adapter.limits(),
+                ..Default::default()
+            },
+        ) else {
+            return;
+        };
         let (globals, empty) = terrain_layouts(&device);
         let quad = |tier: u8| {
             let mut v: Vertex = bytemuck::Zeroable::zeroed();
@@ -1451,6 +1724,57 @@ file = \"material.wgsl\"
         };
         assert_eq!(drawn("moon = false\n"), (true, 0..6));
         assert_eq!(drawn(""), (false, 0..12));
+    }
+
+    /// `[sky] clouds = "<option>"` and `{ option = "<option>", values = [...] }` drive
+    /// `Capabilities::hides_clouds` from the active option constants.
+    #[test]
+    fn a_pack_sky_can_toggle_minecrafts_clouds_with_an_option() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some(adapter) = crate::gfx::test_gpu::adapter() else {
+            return;
+        };
+        let Some((device, queue)) = crate::gfx::test_gpu::request_device(
+            &adapter,
+            &wgpu::DeviceDescriptor {
+                required_limits: adapter.limits(),
+                ..Default::default()
+            },
+        ) else {
+            return;
+        };
+        let (globals, empty) = terrain_layouts(&device);
+        let hides = |stages: &str, constants: &[(String, f64)]| {
+            let shape = terrain_shape(&globals, &empty);
+            let built = NativePack::new(
+                &device,
+                &queue,
+                &shape,
+                pack(stages),
+                constants,
+                Default::default(),
+            );
+            built
+                .expect("the pack builds")
+                .0
+                .capabilities()
+                .hides_clouds
+        };
+        let bool_pack = "clouds = \"vanilla_clouds\"\n\
+                         [[options]]\nid = \"vanilla_clouds\"\nname = \"Vanilla\"\n\
+                         type = \"bool\"\ndefault = false\n";
+        assert!(hides(bool_pack, &[]));
+        assert!(hides(bool_pack, &[("vanilla_clouds".into(), 0.0)]));
+        assert!(!hides(bool_pack, &[("vanilla_clouds".into(), 1.0)]));
+
+        let choice_pack = "clouds = { option = \"clouds\", values = [1] }\n\
+                           [[options]]\nid = \"clouds\"\nname = \"Clouds\"\n\
+                           type = \"choice\"\nvalues = [\"Off\", \"Vanilla\", \"Volumetric\"]\n\
+                           default = \"Volumetric\"\n";
+        assert!(hides(choice_pack, &[]));
+        assert!(hides(choice_pack, &[("clouds".into(), 0.0)]));
+        assert!(!hides(choice_pack, &[("clouds".into(), 1.0)]));
+        assert!(hides(choice_pack, &[("clouds".into(), 2.0)]));
     }
 
     /// An entity stage that reads the shared atlas's LabPBR maps builds, the material stage
@@ -1552,6 +1876,7 @@ file = \"material.wgsl\"
                     format: wgpu::TextureFormat::Rgba8Unorm,
                     usage: wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 },
                 wgpu::util::TextureDataOrder::LayerMajor,
                 &map.pixels,
@@ -1590,6 +1915,23 @@ file = \"material.wgsl\"
                 "a device with room for 21 textures a stage builds the pack"
             );
         }
+    }
+
+    #[test]
+    fn biome_key_follows_biome_and_running_pack() {
+        let mut metadata =
+            super::Metadata::of(&pack("[[biomes]]\nkey = 5\nbiomes = [\"*_swamp\"]\n"));
+        let biome = Some("minecraft:mangrove_swamp");
+        assert_eq!(metadata.biome_key(biome), 5);
+        assert_eq!(metadata.biome_key(None), 0);
+        assert_eq!(metadata.biome_key(Some("minecraft:plains")), 0);
+        assert_eq!(metadata.biome_key(biome), 5);
+
+        // A different manifest can replace the running pack under the same name.
+        metadata = super::Metadata::of(&pack(
+            "[[biomes]]\nkey = 9\nbiomes = [\"mangrove_swamp\"]\n",
+        ));
+        assert_eq!(metadata.biome_key(biome), 9);
     }
 
     /// A pack with a sky stage and the manifest's `stages` after it.
@@ -1691,6 +2033,7 @@ file = \"material.wgsl\"
             sprite_views: &[],
             format: wgpu::TextureFormat::Rgba8Unorm,
             linear: false,
+            overlay: wgpu::TextureFormat::Rgba8Unorm,
             msaa: false,
             sprite_tags: &[],
             sprite_materials: &[],
@@ -1705,23 +2048,16 @@ file = \"material.wgsl\"
     }
 
     fn limited_device() -> Option<(wgpu::Device, wgpu::Queue)> {
-        let instance = crate::gfx::test_gpu::instance();
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
-            eprintln!("skipping native pack GPU test: no adapter");
-            return None;
-        };
+        let adapter = crate::gfx::test_gpu::adapter()?;
         let mut limits = adapter.limits();
         limits.max_sampled_textures_per_shader_stage = 16;
-        let Ok((device, queue)) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        crate::gfx::test_gpu::request_device(
+            &adapter,
+            &wgpu::DeviceDescriptor {
                 required_limits: limits,
                 ..Default::default()
-            }))
-        else {
-            eprintln!("skipping native pack GPU test: no device");
-            return None;
-        };
-        Some((device, queue))
+            },
+        )
     }
 
     fn test_pack(
@@ -1812,6 +2148,100 @@ file = \"material.wgsl\"
         NativePack::new(device, queue, &terrain, report, &[], Default::default())
     }
 
+    /// `[shadow] entities_option`: while its option is 0 the pack's shadow map takes the terrain
+    /// alone and entities keep their round shadows (`Capabilities::entity_shadow`); on, or
+    /// without the key, entities cast. The map itself is drawn either way.
+    #[test]
+    fn a_packs_option_turns_the_entities_in_its_shadow_map_off() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some(adapter) = crate::gfx::test_gpu::adapter() else {
+            return;
+        };
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_limits: adapter.limits(),
+            ..Default::default()
+        }))
+        .unwrap();
+        let (globals, empty) = terrain_layouts(&device);
+        let pbr = [0, 1].map(|_| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width: 4,
+                    height: 4,
+                    depth_or_array_layers: 2,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            })
+        });
+        let entities = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &super::super::entity_binding_entries(),
+        });
+        // The retained block entities' place (the renderer's static entity group 1).
+        let retained = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let shape = TerrainShape {
+            pbr: Some(&pbr),
+            entities: &entities,
+            retained_entities: &retained,
+            ..terrain_shape(&globals, &empty)
+        };
+        let mob_shadows = "[[options]]\nid = \"mob_shadows\"\nname = \"Mob shadows\"\n\
+                           type = \"bool\"\ndefault = true\n";
+        // Without the key the option would be unused, which the check refuses: the pack then
+        // has none.
+        let built = |shadow: &str, constants: &[(String, f64)]| {
+            let options = if shadow.is_empty() { "" } else { mob_shadows };
+            let report = pack(&format!(
+                "[material]\nfile = \"material.wgsl\"\n[shadow]\n{shadow}{options}"
+            ));
+            let (pack, _) = NativePack::new(
+                &device,
+                &queue,
+                &shape,
+                report,
+                constants,
+                Default::default(),
+            )
+            .unwrap();
+            let caps = pack.capabilities();
+            (caps.shadow, caps.entity_shadow)
+        };
+        let keyed = "entities_option = \"mob_shadows\"\n";
+        let off = [("mob_shadows".to_owned(), 0.0)];
+        let on = [("mob_shadows".to_owned(), 1.0)];
+        assert_eq!(
+            built(keyed, &off),
+            (true, false),
+            "option off: terrain only"
+        );
+        assert_eq!(built(keyed, &on), (true, true), "option on: entities cast");
+        assert_eq!(built(keyed, &[]), (true, true), "the option's default, on");
+        assert_eq!(
+            built("", &off),
+            (true, true),
+            "without the key: entities cast"
+        );
+    }
+
     /// A pack whose terrain takes the quads' looks (`TerrainShape::looks`): its material,
     /// shadow and `[displacement]` grid pipelines build with the looks' group, and its material
     /// and shadow terrain draw with a page's looks bound, all under wgpu's validation.
@@ -1824,14 +2254,18 @@ file = \"material.wgsl\"
         };
         // The adapter's own limits, as the game asks for: a sky and terrain take more sampled
         // textures than the defaults' 16.
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_limits: adapter.limits(),
-            ..Default::default()
-        }))
-        .unwrap();
+        let Some((device, queue)) = crate::gfx::test_gpu::request_device(
+            &adapter,
+            &wgpu::DeviceDescriptor {
+                required_limits: adapter.limits(),
+                ..Default::default()
+            },
+        ) else {
+            return;
+        };
         let flags = adapter.get_downlevel_capabilities().flags;
         if !flags.contains(wgpu::DownlevelFlags::VERTEX_STORAGE) {
-            eprintln!("no vertex storage: skipped");
+            crate::gfx::test_gpu::skip_or_fail(format_args!("no vertex storage"));
             return;
         }
         let (globals, empty) = terrain_layouts(&device);
@@ -1850,6 +2284,7 @@ file = \"material.wgsl\"
                 format,
                 usage,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         };
         let sampled = wgpu::TextureUsages::TEXTURE_BINDING;
@@ -1860,11 +2295,27 @@ file = \"material.wgsl\"
             label: None,
             entries: &super::super::entity_binding_entries(),
         });
+        // And the retained block entities' draw, their place (the renderer's static entity
+        // group 1).
+        let retained = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
         let shape = TerrainShape {
             pbr: Some(&pbr),
             entity_maps: [None, None],
             looks: Some(&looks),
             entities: &entities,
+            retained_entities: &retained,
             ..terrain_shape(&globals, &empty)
         };
         let report = pack("[material]\nfile = \"material.wgsl\"\n[shadow]\n[displacement]\n");
@@ -2016,14 +2467,19 @@ file = \"material.wgsl\"
         let Some(adapter) = crate::gfx::test_gpu::adapter() else {
             return;
         };
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_limits: adapter.limits(),
-            ..Default::default()
-        }))
-        .unwrap();
+        let Some((device, queue)) = crate::gfx::test_gpu::request_device(
+            &adapter,
+            &wgpu::DeviceDescriptor {
+                required_limits: adapter.limits(),
+                ..Default::default()
+            },
+        ) else {
+            return;
+        };
         if !(adapter.get_downlevel_capabilities().flags)
             .contains(wgpu::DownlevelFlags::VERTEX_STORAGE)
         {
+            crate::gfx::test_gpu::skip_or_fail("adapter lacks VERTEX_STORAGE");
             return;
         }
         let (globals, empty) = terrain_layouts(&device);
@@ -2042,6 +2498,7 @@ file = \"material.wgsl\"
                 format,
                 usage,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         };
         let rgba = wgpu::TextureFormat::Rgba8Unorm;
@@ -2295,6 +2752,7 @@ file = \"material.wgsl\"
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let views: Vec<_> = (0..8)
             .map(|_| {
@@ -2311,6 +2769,7 @@ file = \"material.wgsl\"
             sprite_views: &views,
             format: wgpu::TextureFormat::Rgba16Float,
             linear: true,
+            overlay: wgpu::TextureFormat::Rgba8Unorm,
             msaa: false,
             sprite_tags: &[],
             sprite_materials: &[],
@@ -2410,6 +2869,87 @@ file = \"material.wgsl\"
             chosen_shadow(&Shadow::default(), &options, &values(0.0, 1.0, 200.0))
                 .map(|s| (s.resolution, s.distance)),
             Some((2048, 128.0))
+        );
+    }
+
+    #[test]
+    fn the_water_mirror_scale_follows_its_manifest_and_option() {
+        let options = [
+            option("hi_mirror", OptionKind::Bool { default: false }),
+            option("hi_default", OptionKind::Bool { default: true }),
+            option(
+                "mirror_res",
+                OptionKind::Choice {
+                    values: vec!["0.5".into(), "1".into()],
+                    default: 1,
+                },
+            ),
+        ];
+        // Absent `[reflection]` and empty `[reflection]` default to 0.5.
+        assert_eq!(chosen_reflection_scale(None, &options, &[]), 0.5);
+        let empty = Reflection {
+            option: None,
+            scale: None,
+            scale_option: None,
+        };
+        assert_eq!(chosen_reflection_scale(Some(&empty), &options, &[]), 0.5);
+
+        // Explicit static scale.
+        let full = Reflection {
+            option: None,
+            scale: Some(1.0),
+            scale_option: None,
+        };
+        assert_eq!(chosen_reflection_scale(Some(&full), &options, &[]), 1.0);
+        let half = Reflection {
+            option: None,
+            scale: Some(0.5),
+            scale_option: None,
+        };
+        assert_eq!(chosen_reflection_scale(Some(&half), &options, &[]), 0.5);
+
+        // Bool scale_option uses option default when omitted and overrides static `scale`.
+        let by_bool = Reflection {
+            option: None,
+            scale: Some(1.0),
+            scale_option: Some("hi_mirror".into()),
+        };
+        assert_eq!(chosen_reflection_scale(Some(&by_bool), &options, &[]), 0.5);
+        assert_eq!(
+            chosen_reflection_scale(Some(&by_bool), &options, &[("hi_mirror".into(), 1.0)]),
+            1.0
+        );
+        assert_eq!(
+            chosen_reflection_scale(Some(&by_bool), &options, &[("hi_mirror".into(), 0.0)]),
+            0.5
+        );
+        let by_bool_on = Reflection {
+            option: None,
+            scale: None,
+            scale_option: Some("hi_default".into()),
+        };
+        assert_eq!(
+            chosen_reflection_scale(Some(&by_bool_on), &options, &[]),
+            1.0
+        );
+
+        // Choice scale_option uses default index when omitted and maps index to scale.
+        let by_choice = Reflection {
+            option: None,
+            scale: Some(0.5),
+            scale_option: Some("mirror_res".into()),
+        };
+        assert_eq!(
+            chosen_reflection_scale(Some(&by_choice), &options, &[]),
+            1.0
+        );
+        assert_eq!(
+            chosen_reflection_scale(Some(&by_choice), &options, &[("mirror_res".into(), 0.0)]),
+            0.5
+        );
+        assert_eq!(
+            chosen_reflection_scale(Some(&by_choice), &options, &[("mirror_res".into(), 1.0)]),
+            1.0
         );
     }
 }

@@ -19,6 +19,8 @@ pub enum ServerDamageError<E, A = LookupError> {
     Attribute(A),
     Data(DataError<E>),
     Environment(E),
+    InvalidArmorClamp,
+    InvalidHealthClamp,
 }
 impl<E: fmt::Display, A: fmt::Debug> fmt::Display for ServerDamageError<E, A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -26,6 +28,8 @@ impl<E: fmt::Display, A: fmt::Debug> fmt::Display for ServerDamageError<E, A> {
             Self::Attribute(e) => write!(f, "damage attribute lookup: {e:?}"),
             Self::Data(e) => e.fmt(f),
             Self::Environment(e) => e.fmt(f),
+            Self::InvalidArmorClamp => write!(f, "invalid armor clamp range"),
+            Self::InvalidHealthClamp => write!(f, "invalid health clamp range"),
         }
     }
 }
@@ -34,6 +38,7 @@ fn health_error<E, A>(e: PlayerHealthError<E, A>) -> ServerDamageError<E, A> {
     match e {
         PlayerHealthError::Attribute(e) => ServerDamageError::Attribute(e),
         PlayerHealthError::Data(e) => ServerDamageError::Data(e),
+        PlayerHealthError::InvalidHealthClamp => ServerDamageError::InvalidHealthClamp,
     }
 }
 pub trait ServerDamageEnvironment<A: HealthAttributes = EntityAttributes>:
@@ -66,6 +71,16 @@ pub trait ServerDamageEnvironment<A: HealthAttributes = EntityAttributes>:
     /// `DamageWorld::damage_pre`. The default does nothing.
     fn damage_pre(&mut self, _container: &mut DamageContainer) -> Result<(), EnvError<Self>> {
         Ok(())
+    }
+    /// `DamageWorld::damage_pre` with live read-only player attributes, health and absorption.
+    fn damage_pre_with_body(
+        &mut self,
+        _attributes: &A,
+        _health: f32,
+        _absorption: f32,
+        container: &mut DamageContainer,
+    ) -> Result<(), EnvError<Self>> {
+        self.damage_pre(container)
     }
 }
 pub struct ServerPlayerDamage<'a, E, A: HealthAttributes = EntityAttributes> {
@@ -176,6 +191,9 @@ impl<A: HealthAttributes, E: ServerDamageEnvironment<A>> ArmorWorld
         self.environment
             .modify_armor_effectiveness(l, w, v)
             .map_err(ServerDamageError::Environment)
+    }
+    fn invalid_armor_clamp(&mut self) -> Self::Error {
+        ServerDamageError::InvalidArmorClamp
     }
 }
 impl<A: HealthAttributes, E: ServerDamageEnvironment<A>> DamageReductionWorld
@@ -319,8 +337,16 @@ impl<A: HealthAttributes, E: ServerDamageEnvironment<A>> DamageWorld
             .map_err(ServerDamageError::Environment)
     }
     fn damage_pre(&mut self, container: &mut DamageContainer) -> Result<(), Self::Error> {
+        let health = self
+            .data
+            .get(self.ids.health)
+            .map_err(|id| ServerDamageError::Data(DataError::UnknownId(id)))?;
+        let absorption = self
+            .data
+            .get(self.ids.absorption)
+            .map_err(|id| ServerDamageError::Data(DataError::UnknownId(id)))?;
         self.environment
-            .damage_pre(container)
+            .damage_pre_with_body(self.attributes, health, absorption, container)
             .map_err(ServerDamageError::Environment)
     }
 }

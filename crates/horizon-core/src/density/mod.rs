@@ -15,6 +15,8 @@ pub use beardifier::{
 };
 mod cache;
 mod cells;
+pub mod coordinate_map;
+pub use coordinate_map::CoordinateMap;
 mod world_fields;
 pub use world_fields::{
     BlendDensitySampler, ContextBoundSampler, DensityBlender, EmptyBlender, WorldField, WorldFields,
@@ -25,9 +27,17 @@ pub mod graph;
 pub use cache::CachingDensitySampler;
 mod arithmetic;
 mod interpolation;
+mod program;
+pub use program::{
+    BinaryKind, DensityProgram, FallbackReason, GATE_SAMPLES, GateReport, TierDecision, UnaryKind,
+    compare_bit_exact, decide_tier,
+};
 mod interval;
+mod upscale;
 pub use interpolation::InterpolatedSampler;
 pub use interval::{Interval, IntervalError};
+pub use upscale::UpscaleSampler;
+pub(crate) use upscale::upscale_range;
 mod rounding;
 mod selection;
 pub use rounding::{RoundMode, RoundSampler};
@@ -53,6 +63,8 @@ pub use terrain_noise::{
 pub enum SampleError {
     Volume(DensityError),
     ZeroGradientPeriod,
+    InvalidClampBounds,
+    InvalidSplineInterval,
     ExactBufferSizeRequired,
     CacheIdOutOfRange,
     RecursiveCache,
@@ -79,6 +91,8 @@ impl std::fmt::Display for SampleError {
             Self::ExactBufferSizeRequired => {
                 f.write_str("this density sampler requires exactly a volume-sized output")
             }
+            Self::InvalidSplineInterval => f.write_str("missing spline interval"),
+            Self::InvalidClampBounds => f.write_str("invalid density clamp bounds"),
             Self::ZeroGradientPeriod => {
                 f.write_str("repeating gradient has a zero coordinate period")
             }
@@ -104,9 +118,14 @@ pub struct SamplerContext {
     /// Known lattice samples interpolated samplers may read instead of
     /// sampling their (pointwise) input again.
     lattice: Vec<LatticeSamples>,
+    /// Inside a mapped leaf (`coordinate_map`): positions are already the mapped ones.
+    mapped: bool,
     /// The column `find_top_surface` is probing, so a mod density sampler can fill
     /// the whole column once instead of being sampled height by height.
     probe_batch: Option<ProbeBatch>,
+    /// Active strided 3D grid for batched scalar evaluation (used by `find_top_surface`
+    /// volumes, `SliceSampler` projections, and sparse `InterpolatedSampler` on-lattice points).
+    sample_batch: Option<SampleBatch>,
 }
 /// A descending column of heights probed at one x/z: `top`, `top - step`, ..., `count`
 /// values in total.
@@ -159,11 +178,106 @@ impl ProbeColumn {
     pub fn fill_slot(&self, index: usize) -> usize {
         self.count - 1 - index
     }
+    pub(crate) fn as_sample_grid(&self) -> SampleGrid {
+        let (origin, step, count) = self.fill();
+        SampleGrid::new(origin, step, count)
+    }
 }
 #[derive(Debug)]
 struct ProbeBatch {
     column: ProbeColumn,
     values: crate::fast_hash::FxHashMap<usize, Vec<f32>>,
+}
+/// A strided 3D grid of positions `origin + i * step` in Y-innermost order (`count` values).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SampleGrid {
+    origin: [i32; 3],
+    step: [i32; 3],
+    count: [usize; 3],
+}
+impl SampleGrid {
+    pub fn new(origin: [i32; 3], mut step: [i32; 3], count: [usize; 3]) -> Self {
+        debug_assert!(count.iter().all(|&c| c > 0));
+        for a in 0..3 {
+            if count[a] == 1 {
+                step[a] = 0;
+            } else {
+                debug_assert!(step[a] > 0);
+            }
+        }
+        Self {
+            origin,
+            step,
+            count,
+        }
+    }
+    pub fn origin(&self) -> [i32; 3] {
+        self.origin
+    }
+    pub fn step(&self) -> [i32; 3] {
+        self.step
+    }
+    pub fn count(&self) -> [usize; 3] {
+        self.count
+    }
+    pub fn fill(&self) -> ([i32; 3], [i32; 3], [usize; 3]) {
+        (self.origin, self.step, self.count)
+    }
+    pub fn total(&self) -> usize {
+        self.count[0] * self.count[1] * self.count[2]
+    }
+    /// The slot in a Y-innermost [`Self::fill`] buffer holding `position`, if it lies on this grid.
+    pub fn slot(&self, position: [i32; 3]) -> Option<usize> {
+        let mut idx = [0usize; 3];
+        for a in 0..3 {
+            if self.count[a] == 1 {
+                if position[a] != self.origin[a] {
+                    return None;
+                }
+            } else {
+                let delta = i64::from(position[a]) - i64::from(self.origin[a]);
+                let step = i64::from(self.step[a]);
+                if delta < 0 || delta % step != 0 {
+                    return None;
+                }
+                let i = (delta / step) as usize;
+                if i >= self.count[a] {
+                    return None;
+                }
+                idx[a] = i;
+            }
+        }
+        Some((idx[0] + idx[2] * self.count[0]) * self.count[1] + idx[1])
+    }
+    pub(crate) fn max_coordinate(&self, axis: usize) -> Option<i32> {
+        i32::try_from(
+            i64::from(self.origin[axis])
+                + (self.count[axis] as i64 - 1) * i64::from(self.step[axis]),
+        )
+        .ok()
+    }
+    pub(crate) fn slice(&self, axes: slice::SliceAxes) -> Self {
+        let mut origin = self.origin;
+        let mut step = self.step;
+        let mut count = self.count;
+        for (axis, fixed) in axes.coordinates().into_iter().enumerate() {
+            if let Some(coordinate) = fixed {
+                origin[axis] = coordinate;
+                step[axis] = 0;
+                count[axis] = 1;
+            }
+        }
+        Self {
+            origin,
+            step,
+            count,
+        }
+    }
+}
+#[derive(Debug)]
+struct SampleBatch {
+    grid: SampleGrid,
+    values: crate::fast_hash::FxHashMap<(usize, SampleGrid), Vec<f32>>,
 }
 /// An interpolated sampler's input values over a volume on its cell lattice.
 #[derive(Clone, Debug)]
@@ -202,6 +316,7 @@ impl SamplerContext {
         self.capture = None;
         self.lattice = Vec::new();
         self.probe_batch = None;
+        self.sample_batch = None;
     }
     /// The column `find_top_surface` is probing, if any.
     pub fn probe_column(&self) -> Option<ProbeColumn> {
@@ -228,8 +343,84 @@ impl SamplerContext {
                 values: crate::fast_hash::FxHashMap::default(),
             }),
         );
+        let previous_sample = std::mem::replace(
+            &mut self.sample_batch,
+            column.map(|column| SampleBatch {
+                grid: column.as_sample_grid(),
+                values: crate::fast_hash::FxHashMap::default(),
+            }),
+        );
         let result = probe(self);
         self.probe_batch = previous;
+        self.sample_batch = previous_sample;
+        result
+    }
+    /// The active strided grid for batched scalar sampling, if any.
+    pub fn sample_grid(&self) -> Option<SampleGrid> {
+        self.sample_batch.as_ref().map(|batch| batch.grid)
+    }
+    /// The grid's cached fill values for `(key, grid)`, calling `build` once when not yet cached.
+    pub fn cached_sample_grid(
+        &mut self,
+        key: usize,
+        grid: SampleGrid,
+        build: impl FnOnce() -> Vec<f32>,
+    ) -> &[f32] {
+        let batch = self.sample_batch.as_mut().expect("sample grid");
+        batch.values.entry((key, grid)).or_insert_with(build);
+        &batch.values[&(key, grid)]
+    }
+    pub(crate) fn get_cached_sample_grid(&self, key: usize, grid: SampleGrid) -> Option<&[f32]> {
+        self.sample_batch
+            .as_ref()
+            .and_then(|batch| batch.values.get(&(key, grid)).map(Vec::as_slice))
+    }
+    pub(crate) fn insert_cached_sample_grid(
+        &mut self,
+        key: usize,
+        grid: SampleGrid,
+        values: Vec<f32>,
+    ) -> &[f32] {
+        let batch = self.sample_batch.as_mut().expect("sample grid");
+        batch.values.entry((key, grid)).or_insert(values);
+        &batch.values[&(key, grid)]
+    }
+    /// Run `f` with `grid` as the active sample grid (and no per-column `probe_column`),
+    /// restoring the previous batch state afterwards.
+    pub fn with_sample_grid<T>(
+        &mut self,
+        grid: Option<SampleGrid>,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let previous_probe = self.probe_batch.take();
+        let previous_sample = std::mem::replace(
+            &mut self.sample_batch,
+            grid.map(|grid| SampleBatch {
+                grid,
+                values: crate::fast_hash::FxHashMap::default(),
+            }),
+        );
+        let result = f(self);
+        self.probe_batch = previous_probe;
+        self.sample_batch = previous_sample;
+        result
+    }
+    pub(crate) fn with_sliced_grid<T>(
+        &mut self,
+        axes: slice::SliceAxes,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let previous_probe = self.probe_batch.take();
+        let previous_grid = self.sample_batch.as_mut().map(|batch| {
+            let previous = batch.grid;
+            batch.grid = previous.slice(axes);
+            previous
+        });
+        let result = f(self);
+        self.probe_batch = previous_probe;
+        if let (Some(batch), Some(previous)) = (&mut self.sample_batch, previous_grid) {
+            batch.grid = previous;
+        }
         result
     }
     /// Keep the input samples of interpolated samplers sampled on their own
@@ -335,6 +526,36 @@ pub trait DensitySampler: std::fmt::Debug + Send + Sync {
     fn pointwise_inputs(&self) -> Option<Vec<&Arc<dyn DensitySampler>>> {
         None
     }
+    /// Like [`Self::pointwise_inputs`], within a single [`SamplerContext`] (so world fields
+    /// are fixed; `single_y` indicates whether callers only query `sizes[1] == 1` volumes).
+    fn sparse_batch_inputs<'a>(
+        &'a self,
+        _context: &'a SamplerContext,
+        single_y: bool,
+    ) -> Option<(bool, Vec<&'a Arc<dyn DensitySampler>>)> {
+        self.pointwise_inputs().map(|inputs| (single_y, inputs))
+    }
+    /// `Some(inputs)` when `sample_value` and `sample_volume` produce bit-identical `f32`
+    /// results at every position whenever `inputs` do (`None` is the conservative answer).
+    fn scalar_matches_volume_inputs(&self) -> Option<Vec<&Arc<dyn DensitySampler>>> {
+        None
+    }
+    /// `true` when this sampler caches volume evaluations for `sample_value` reuse over
+    /// a subtree whose scalar and bulk results can differ.
+    fn caches_scalar_volume_mismatch(&self) -> bool {
+        false
+    }
+    /// Child samplers evaluated when this sampler runs in `context`, used to detect
+    /// cached scalar-vs-bulk mismatches anywhere in a subgraph.
+    fn cache_check_inputs<'a>(
+        &'a self,
+        context: &'a SamplerContext,
+    ) -> Vec<&'a Arc<dyn DensitySampler>> {
+        self.sparse_batch_inputs(context, false)
+            .map(|(_, inputs)| inputs)
+            .or_else(|| self.pointwise_inputs())
+            .unwrap_or_default()
+    }
 }
 /// Whether every sampler reachable from `root` is pointwise.
 pub fn is_pointwise(root: &Arc<dyn DensitySampler>) -> bool {
@@ -350,6 +571,57 @@ pub fn is_pointwise(root: &Arc<dyn DensitySampler>) -> bool {
         }
     }
     true
+}
+fn is_sparse_batchable(
+    root: &Arc<dyn DensitySampler>,
+    context: &SamplerContext,
+    single_y: bool,
+) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    let mut stack = vec![(root, single_y)];
+    while let Some((sampler, single_y)) = stack.pop() {
+        if !seen.insert((Arc::as_ptr(sampler) as *const () as usize, single_y)) {
+            continue;
+        }
+        match sampler.sparse_batch_inputs(context, single_y) {
+            Some((child_single_y, inputs)) => {
+                stack.extend(inputs.into_iter().map(|input| (input, child_single_y)));
+            }
+            None => return false,
+        }
+    }
+    true
+}
+fn scalar_matches_volume(root: &Arc<dyn DensitySampler>) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    let mut stack = vec![root];
+    while let Some(sampler) = stack.pop() {
+        if !seen.insert(Arc::as_ptr(sampler) as *const () as usize) {
+            continue;
+        }
+        match sampler.scalar_matches_volume_inputs() {
+            Some(inputs) => stack.extend(inputs),
+            None => return false,
+        }
+    }
+    true
+}
+fn has_mismatched_cache(root: &Arc<dyn DensitySampler>, context: &SamplerContext) -> bool {
+    if context.caches.is_none() {
+        return false;
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut stack = vec![root];
+    while let Some(sampler) = stack.pop() {
+        if !seen.insert(Arc::as_ptr(sampler) as *const () as usize) {
+            continue;
+        }
+        if sampler.caches_scalar_volume_mismatch() {
+            return true;
+        }
+        stack.extend(sampler.cache_check_inputs(context));
+    }
+    false
 }
 /// `sample_needed` with a mask of needed Ys, `sample_volume` without one.
 fn sample_with(
@@ -414,14 +686,15 @@ fn visit(
     mut cell: impl FnMut(usize, [i32; 3]) -> Result<(), SampleError>,
 ) -> Result<(), SampleError> {
     let [sx, sy, sz] = volume.sizes();
-    let mut index = 0;
-    for z in 0..sz {
-        let bz = volume.block(Axis::Z, z).unwrap();
-        for x in 0..sx {
-            let bx = volume.block(Axis::X, x).unwrap();
+    // Vanilla 26.4 `DensitySampler.sampleVolumeNaive` loop order: X outer,
+    // Z middle, Y inner, which is also the buffer's layout.
+    for x in 0..sx {
+        let bx = volume.block(Axis::X, x).unwrap();
+        for z in 0..sz {
+            let bz = volume.block(Axis::Z, z).unwrap();
             for y in 0..sy {
+                let index = volume.index([x, y, z]).unwrap();
                 cell(index, [bx, volume.block(Axis::Y, y).unwrap(), bz])?;
-                index += 1;
             }
         }
     }
@@ -441,6 +714,9 @@ impl DensitySampler for ConstantSampler {
     }
 
     fn pointwise_inputs(&self) -> Option<Vec<&Arc<dyn DensitySampler>>> {
+        Some(Vec::new())
+    }
+    fn scalar_matches_volume_inputs(&self) -> Option<Vec<&Arc<dyn DensitySampler>>> {
         Some(Vec::new())
     }
     fn sample_value(&self, _: &mut SamplerContext, _: [i32; 3]) -> Result<f32, SampleError> {
@@ -476,6 +752,19 @@ pub struct GradientSampler {
     factor: f32,
 }
 impl GradientSampler {
+    /// GradientFunction.compileSampler gives coincident endpoints a one-block span.
+    pub fn compile(
+        axis: Axis,
+        tiling: TilingMode,
+        from: i32,
+        to: i32,
+        from_value: f32,
+        to_value: f32,
+    ) -> Self {
+        let to = if from == to { from.wrapping_add(1) } else { to };
+        Self::new(axis, tiling, from, to, from_value, to_value)
+    }
+
     pub fn new(
         axis: Axis,
         tiling: TilingMode,
@@ -546,6 +835,9 @@ impl DensitySampler for GradientSampler {
     fn pointwise_inputs(&self) -> Option<Vec<&Arc<dyn DensitySampler>>> {
         Some(Vec::new())
     }
+    fn scalar_matches_volume_inputs(&self) -> Option<Vec<&Arc<dyn DensitySampler>>> {
+        Some(Vec::new())
+    }
     fn sample_value(&self, _: &mut SamplerContext, position: [i32; 3]) -> Result<f32, SampleError> {
         self.compute(position[self.axis as usize])
     }
@@ -576,14 +868,16 @@ impl DensitySampler for GradientSampler {
             match self.axis {
                 Axis::X => {
                     for z in 0..sz {
-                        let start = (coordinate + z * sx) * sy;
+                        let start = (z + coordinate * sz) * sy;
                         buffer[start..start + sy].fill(value);
                     }
                 }
                 Axis::Y => unreachable!("filled above"),
                 Axis::Z => {
-                    let start = coordinate * sx * sy;
-                    buffer[start..start + sx * sy].fill(value);
+                    for x in 0..sx {
+                        let start = (coordinate + x * sz) * sy;
+                        buffer[start..start + sy].fill(value);
+                    }
                 }
             }
         }
@@ -719,10 +1013,11 @@ impl ShiftedNoiseSampler {
         let mut batch_start = 0;
         let mut batch_len = 0;
         let mut index = 0;
-        for z_i in 0..sz {
-            let base_z = f64::from(volume.coordinate(2, z_i)) * xz_scale;
-            for x_i in 0..sx {
-                let base_x = f64::from(volume.coordinate(0, x_i)) * xz_scale;
+        // The shift buffers and output share 26.4's X-major layout.
+        for x_i in 0..sx {
+            let base_x = f64::from(volume.coordinate(0, x_i)) * xz_scale;
+            for z_i in 0..sz {
+                let base_z = f64::from(volume.coordinate(2, z_i)) * xz_scale;
                 for y_i in 0..sy {
                     xs[batch_len] = base_x + f64::from(buffer[index]);
                     let mut y = f64::from(volume.coordinate(1, y_i)) * y_scale;

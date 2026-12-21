@@ -62,9 +62,17 @@ struct World {
     registry: &'static BlockRegistry,
     air: BlockStateId,
     stone: BlockStateId,
+    biome: Option<&'static str>,
+    seed: Option<i64>,
+    dimension: Option<&'static str>,
     writes: Vec<([i32; 3], BlockStateId)>,
     /// Each write's flags, in order.
     flags: Vec<i32>,
+    /// The face-support and vine-attachment questions the mod asked, in order.
+    sturdy_asks: Vec<([i32; 3], horizon_core::geometry::Direction, FaceSupport)>,
+    attach_asks: Vec<([i32; 3], horizon_core::geometry::Direction)>,
+    /// The occlusion questions the mod asked, in order.
+    occlude_asks: Vec<[i32; 3]>,
 }
 impl World {
     fn new(registry: &'static BlockRegistry) -> Self {
@@ -72,12 +80,47 @@ impl World {
             registry,
             air: registry.default_state("minecraft:air").unwrap(),
             stone: registry.default_state("minecraft:stone").unwrap(),
+            biome: None,
+            seed: Some(0),
+            dimension: Some("minecraft:overworld"),
             writes: Vec::new(),
             flags: Vec::new(),
+            sturdy_asks: Vec::new(),
+            attach_asks: Vec::new(),
+            occlude_asks: Vec::new(),
         }
+    }
+    fn with_biome(mut self, biome: &'static str) -> Self {
+        self.biome = Some(biome);
+        self
     }
 }
 impl ModFeatureWorld for World {
+    fn can_occlude(&mut self, position: [i32; 3]) -> Option<bool> {
+        self.occlude_asks.push(position);
+        Some(position[1] == 70)
+    }
+    fn face_sturdy(
+        &mut self,
+        position: [i32; 3],
+        direction: horizon_core::geometry::Direction,
+        support: FaceSupport,
+    ) -> Option<bool> {
+        use horizon_core::geometry::Direction;
+        self.sturdy_asks.push((position, direction, support));
+        Some(matches!(
+            (direction, support),
+            (Direction::North, FaceSupport::Full) | (Direction::Up, FaceSupport::Center)
+        ))
+    }
+    fn can_attach_to(
+        &mut self,
+        position: [i32; 3],
+        direction: horizon_core::geometry::Direction,
+    ) -> Option<bool> {
+        self.attach_asks.push((position, direction));
+        Some(direction == horizon_core::geometry::Direction::West)
+    }
     fn registry(&self) -> Option<&BlockRegistry> {
         Some(self.registry)
     }
@@ -90,6 +133,9 @@ impl ModFeatureWorld for World {
     }
     fn block_in_tag(&mut self, _: [i32; 3], _: &str) -> Option<bool> {
         None
+    }
+    fn biome(&mut self, _: [i32; 3]) -> Option<&str> {
+        self.biome
     }
     fn sea_level(&mut self) -> Option<i32> {
         Some(63)
@@ -114,7 +160,10 @@ impl ModFeatureWorld for World {
         Some(64)
     }
     fn seed(&mut self) -> Option<i64> {
-        Some(0)
+        self.seed
+    }
+    fn dimension(&mut self) -> Option<&str> {
+        self.dimension
     }
     fn min_y(&mut self) -> Option<i32> {
         Some(-64)
@@ -393,6 +442,120 @@ fn a_features_block_writes_keep_their_flags() {
     assert_eq!(world.flags, [2, 260]);
 }
 
+/// `{"type": "test:probe"}`: asks the context what the block at the origin supports and keeps
+/// the answers.
+struct Probe {
+    answers: Arc<std::sync::Mutex<Vec<Option<bool>>>>,
+}
+impl FeatureType for Probe {
+    fn place(&self, context: &mut dyn FeatureContext, pos: [i32; 3]) -> Result<bool, FeatureError> {
+        use mod_api::{BlockFace, SupportType};
+        let answers = vec![
+            context.is_face_sturdy(pos, BlockFace::North, SupportType::Full),
+            context.is_face_sturdy(pos, BlockFace::South, SupportType::Full),
+            context.is_face_sturdy(pos, BlockFace::Up, SupportType::Center),
+            context.is_face_sturdy(pos, BlockFace::Up, SupportType::Rigid),
+            context.can_attach_to(pos, BlockFace::West),
+            context.can_attach_to(pos, BlockFace::East),
+        ];
+        *self.answers.lock().unwrap() = answers;
+        Ok(true)
+    }
+}
+
+/// A mod feature's face-support and vine-attachment questions reach the engine's world with the
+/// right directions and support kinds, and its answers come back; the rigid support is not
+/// backed during worldgen, so it is never asked and answers `None`.
+#[test]
+fn a_features_face_sturdy_and_attach_questions_reach_the_world() {
+    use horizon_core::geometry::Direction;
+    mod_platform::__private::part_tests::install_parts_fixture(&[]).unwrap();
+    let registry = registry();
+    let answers = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let probe = TypeAdapter {
+        owner: Owner {
+            mod_id: "test",
+            id: "test:probe",
+        },
+        config: Arc::new([]),
+        feature_type: Arc::new(Probe {
+            answers: answers.clone(),
+        }),
+    };
+    let feature = probe.decode(r#"{"type":"test:probe"}"#).unwrap();
+    let mut world = World::new(registry);
+    assert_eq!(
+        feature.place(&mut world, &mut Fixed(0), [4, 70, 5]),
+        Ok(true)
+    );
+    assert_eq!(
+        *answers.lock().unwrap(),
+        [
+            Some(true),
+            Some(false),
+            Some(true),
+            None,
+            Some(true),
+            Some(false)
+        ]
+    );
+    let at = [4, 70, 5];
+    assert_eq!(
+        world.sturdy_asks,
+        [
+            (at, Direction::North, FaceSupport::Full),
+            (at, Direction::South, FaceSupport::Full),
+            (at, Direction::Up, FaceSupport::Center),
+        ]
+    );
+    assert_eq!(
+        world.attach_asks,
+        [(at, Direction::West), (at, Direction::East)]
+    );
+}
+
+/// `{"type": "test:occlude"}`: asks whether the block at the origin and the one above occlude.
+struct OccludeProbe {
+    answers: Arc<std::sync::Mutex<Vec<Option<bool>>>>,
+}
+impl FeatureType for OccludeProbe {
+    fn place(&self, context: &mut dyn FeatureContext, pos: [i32; 3]) -> Result<bool, FeatureError> {
+        let answers = vec![
+            context.can_occlude(pos),
+            context.can_occlude([pos[0], pos[1] + 1, pos[2]]),
+        ];
+        *self.answers.lock().unwrap() = answers;
+        Ok(true)
+    }
+}
+
+/// A mod features question reaches the engines world with the position asked,
+/// and its answer comes back.
+#[test]
+fn a_features_can_occlude_question_reaches_the_world() {
+    mod_platform::__private::part_tests::install_parts_fixture(&[]).unwrap();
+    let registry = registry();
+    let answers = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let probe = TypeAdapter {
+        owner: Owner {
+            mod_id: "test",
+            id: "test:occlude",
+        },
+        config: Arc::new([]),
+        feature_type: Arc::new(OccludeProbe {
+            answers: answers.clone(),
+        }),
+    };
+    let feature = probe.decode(r#"{"type":"test:occlude"}"#).unwrap();
+    let mut world = World::new(registry);
+    assert_eq!(
+        feature.place(&mut world, &mut Fixed(0), [4, 70, 5]),
+        Ok(true)
+    );
+    assert_eq!(*answers.lock().unwrap(), [Some(true), Some(false)]);
+    assert_eq!(world.occlude_asks, [[4, 70, 5], [4, 71, 5]]);
+}
+
 /// Each type a mod may not register is refused at startup, naming the mod.
 #[test]
 fn invalid_feature_types_refuse_registration() {
@@ -465,5 +628,166 @@ fn a_wasm_mods_feature_type_is_refused_by_name() {
         "boulder",
         Vec::new(),
         Arc::new(Breaks),
+    );
+}
+
+/// A feature type that queries `context.biome(origin)` and places stone only when the queried
+/// biome key matches its expected key; records every `BiomeKey` it observed.
+struct BiomePlacer {
+    expected: std::sync::Mutex<Option<BiomeKey>>,
+    seen: std::sync::Mutex<Vec<Option<BiomeKey>>>,
+    block: BlockKey,
+}
+impl FeatureType for BiomePlacer {
+    fn place(
+        &self,
+        context: &mut dyn FeatureContext,
+        origin: [i32; 3],
+    ) -> Result<bool, FeatureError> {
+        let biome = context.biome(origin);
+        self.seen.lock().unwrap().push(biome);
+        if biome.is_some() && biome == *self.expected.lock().unwrap() {
+            let flags = BlockUpdateFlags::NEIGHBORS | BlockUpdateFlags::CLIENTS;
+            let state = context.state(self.block);
+            return Ok(context.set_block(origin, state, flags));
+        }
+        Ok(false)
+    }
+}
+
+/// `FeatureContext::biome` resolves the engine biome through the worker's published biome-key
+/// snapshot, returning keys from the active snapshot generation and `None` when either the
+/// world or the snapshot has no answer.
+#[test]
+fn a_feature_queries_the_published_biome_key_snapshot_and_places_by_biome() {
+    mod_platform::__private::part_tests::install_parts_fixture(&[]).unwrap();
+    let registry = registry();
+    let placer = Arc::new(BiomePlacer {
+        expected: std::sync::Mutex::new(None),
+        seen: std::sync::Mutex::new(Vec::new()),
+        block: mod_api::__private::block_key("minecraft:stone").unwrap(),
+    });
+    let adapter = TypeAdapter {
+        owner: Owner {
+            mod_id: "test",
+            id: "test:biome_placer",
+        },
+        config: Arc::new([]),
+        feature_type: placer.clone(),
+    };
+    let feature = adapter.decode(r#"{"type":"test:biome_placer"}"#).unwrap();
+
+    // No biome-key snapshot published yet: biome() answers None and places nothing.
+    let mut world = World::new(registry).with_biome("minecraft:plains");
+    assert_eq!(
+        feature.place(&mut world, &mut Fixed(0), [2, 64, 3]),
+        Ok(false)
+    );
+    assert!(world.writes.is_empty());
+    assert_eq!(placer.seen.lock().unwrap().pop(), Some(None));
+
+    // Generation 1 snapshot published: plains matches plains key; desert does not; None stays None.
+    let gen1 = Arc::new(mod_api::__private::BiomeKeys::new(
+        1,
+        ["minecraft:plains", "minecraft:desert"],
+    ));
+    let plains_gen1 = gen1.key("minecraft:plains").unwrap();
+    let desert_gen1 = gen1.key("minecraft:desert").unwrap();
+    super::super::native_worldgen::publish_biome_keys(registry, Some(gen1));
+    *placer.expected.lock().unwrap() = Some(plains_gen1);
+
+    let mut plains_world = World::new(registry).with_biome("minecraft:plains");
+    assert_eq!(
+        feature.place(&mut plains_world, &mut Fixed(0), [2, 64, 3]),
+        Ok(true)
+    );
+    assert_eq!(plains_world.writes, [([2, 64, 3], plains_world.stone)]);
+    assert_eq!(placer.seen.lock().unwrap().pop(), Some(Some(plains_gen1)));
+
+    let mut desert_world = World::new(registry).with_biome("minecraft:desert");
+    assert_eq!(
+        feature.place(&mut desert_world, &mut Fixed(0), [2, 64, 3]),
+        Ok(false)
+    );
+    assert!(desert_world.writes.is_empty());
+    assert_eq!(placer.seen.lock().unwrap().pop(), Some(Some(desert_gen1)));
+
+    let mut unavailable_world = World::new(registry);
+    assert_eq!(
+        feature.place(&mut unavailable_world, &mut Fixed(0), [2, 64, 3]),
+        Ok(false)
+    );
+    assert_eq!(placer.seen.lock().unwrap().pop(), Some(None));
+
+    // Generation 2 snapshot (e.g. after reload): biome() returns the new generation's key,
+    // which no longer equals the old generation's key.
+    let gen2 = Arc::new(mod_api::__private::BiomeKeys::new(
+        2,
+        ["minecraft:plains", "minecraft:desert"],
+    ));
+    let plains_gen2 = gen2.key("minecraft:plains").unwrap();
+    assert_ne!(plains_gen1, plains_gen2);
+    super::super::native_worldgen::publish_biome_keys(registry, Some(gen2));
+
+    let mut reloaded_world = World::new(registry).with_biome("minecraft:plains");
+    assert_eq!(
+        feature.place(&mut reloaded_world, &mut Fixed(0), [2, 64, 3]),
+        Ok(false)
+    );
+    assert_eq!(placer.seen.lock().unwrap().pop(), Some(Some(plains_gen2)));
+}
+
+#[test]
+fn feature_context_forwards_seed_and_dimension() {
+    use std::sync::Mutex;
+
+    struct Recorder(Arc<Mutex<Vec<(Option<i64>, Option<String>)>>>);
+    impl FeatureType for Recorder {
+        fn place(
+            &self,
+            context: &mut dyn FeatureContext,
+            _: [i32; 3],
+        ) -> Result<bool, FeatureError> {
+            let seed = context.seed();
+            let dimension = context.dimension().map(str::to_owned);
+            self.0.lock().unwrap().push((seed, dimension));
+            Ok(true)
+        }
+    }
+
+    mod_platform::__private::part_tests::install_parts_fixture(&[]).unwrap();
+    let registry = registry();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let adapter = TypeAdapter {
+        owner: Owner {
+            mod_id: "test",
+            id: "test:recorder",
+        },
+        config: Arc::new([]),
+        feature_type: Arc::new(Recorder(seen.clone())),
+    };
+    let feature = adapter.decode(r#"{"type":"test:recorder"}"#).unwrap();
+
+    let mut world = World::new(registry);
+    world.seed = Some(42);
+    world.dimension = Some("minecraft:the_nether");
+    assert_eq!(
+        feature.place(&mut world, &mut Fixed(0), [0, 64, 0]),
+        Ok(true)
+    );
+
+    world.seed = None;
+    world.dimension = None;
+    assert_eq!(
+        feature.place(&mut world, &mut Fixed(0), [0, 64, 0]),
+        Ok(true)
+    );
+
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![
+            (Some(42), Some("minecraft:the_nether".to_owned())),
+            (None, None),
+        ]
     );
 }

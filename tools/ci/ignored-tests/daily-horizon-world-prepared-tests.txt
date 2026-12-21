@@ -15,6 +15,8 @@ horizon-world level::fire_tests::a_level_hears_each_block_fire_burns lib daily r
 horizon-world level::fire_tests::lava_queries_exact_positions_and_faces_in_both_random_tick_branches lib daily resources
 horizon-world level::piston_carry_tests::a_block_stuck_to_honey_takes_its_block_entity_along lib daily resources
 horizon-world level::piston_carry_tests::a_block_stuck_to_slime_takes_its_block_entity_along lib daily resources
+horizon-world level::piston_carry_tests::a_push_only_block_whose_entity_cannot_be_carried_stays_refused lib daily resources
+horizon-world level::piston_carry_tests::a_push_only_block_with_a_block_entity_moves_only_in_line lib daily resources
 horizon-world level::piston_carry_tests::a_refusal_holds_a_block_at_its_position_only lib daily resources
 horizon-world level::piston_carry_tests::an_allowed_block_entity_moves_with_its_block_and_back lib daily resources
 horizon-world level::piston_carry_tests::power_lost_mid_extension_leaves_one_block_entity_where_its_block_ends lib daily resources
@@ -71,6 +73,7 @@ horizon-world level::tests::composter_extract_posts_the_emptied_state lib daily 
 horizon-world level::tests::composter_fill_event_has_no_excluded_player lib daily resources
 horizon-world level::tests::connections_follow_connects_to_both_ways lib daily resources
 horizon-world level::tests::creaking_heart_follows_its_logs_and_the_night lib daily resources
+horizon-world level::tests::creaking_heart_wakes_on_the_sampled_attribute_not_the_day_window lib daily resources
 horizon-world level::tests::creative_breaking_piston_head_does_not_drop_piston lib daily resources
 horizon-world level::tests::crops_grow_and_leaves_decay lib daily resources
 horizon-world level::tests::diodes_on_downward_pistons_survive_retraction lib daily resources
@@ -93,6 +96,8 @@ horizon-world level::tests::interact::a_cactus_flower_follows_a_shulker_boxs_liv
 horizon-world level::tests::interact::a_dragon_egg_teleports_only_inside_the_world_border lib daily resources
 horizon-world level::tests::interact::a_statue_turns_for_anything_but_an_axe lib daily resources
 horizon-world level::tests::interact::bed_border::a_bed_whose_head_is_outside_the_world_border_is_refused lib daily resources
+horizon-world level::tests::interact::scaffolding_stepping_above_the_build_limit_fails_too_high lib daily resources
+horizon-world level::tests::interact::honeycomb_passes_an_unwaxed_statue_but_turns_a_waxed_one lib daily resources
 horizon-world level::tests::lava_meets_water lib daily resources
 horizon-world level::tests::lever_on_piston_back_survives_extend_and_retract lib daily resources
 horizon-world level::tests::levers_power_wire_through_interaction lib daily resources
@@ -124,7 +129,7 @@ horizon-world level::tests::pistons_push_and_sticky_pistons_pull lib daily resou
 horizon-world level::tests::placement_merges_slabs_and_stacks lib daily resources
 horizon-world level::tests::placement_orients_blocks lib daily resources
 horizon-world level::tests::placing_and_breaking_report_the_affected_state lib daily resources
-horizon-world level::tests::player_breaks_fire_with_extinguish_not_generic_break_event lib daily resources
+horizon-world level::tests::player_breaks_fire_with_generic_break_event_like_any_block lib daily resources
 horizon-world level::tests::portals::a_portal_frame_holds_2_to_21_by_3_to_21_blocks lib daily resources
 horizon-world level::tests::random_tick_hook_can_change_the_block_and_skip_its_own_tick lib daily resources
 horizon-world level::tests::redstone::a_client_neither_bends_nor_drops_a_rail_on_its_own lib daily resources
@@ -145,6 +150,7 @@ horizon-world level::tests::redstone::a_stair_takes_its_corner_shape_from_the_st
 horizon-world level::tests::redstone::a_target_block_gives_vanillas_strength_for_where_a_projectile_hit lib daily resources
 horizon-world level::tests::redstone::a_target_block_holds_its_output_for_20_ticks_for_an_arrow_and_8_otherwise lib daily resources
 horizon-world level::tests::redstone::a_torch_toggled_eight_times_in_sixty_ticks_burns_out_and_relights_after_160 lib daily resources
+horizon-world level::tests::redstone::a_tripwire_is_pressed_by_an_entity_reaching_into_its_shape_bounds lib daily resources
 horizon-world level::tests::redstone::an_observer_ignores_changes_on_the_sides_it_does_not_face lib daily resources
 horizon-world level::tests::redstone::an_observer_pulses_from_two_to_four_ticks_after_its_faced_side_changes lib daily resources
 horizon-world level::tests::redstone::buttons_stay_pressed_for_their_own_ticks_and_a_second_click_does_not_extend_it lib daily resources
@@ -207,6 +213,7 @@ horizon-world level::tick::fire_tick_tests::each_burn_roll_asks_its_target_and_n
 horizon-world level::tick::fire_tick_tests::odds_boundaries_and_maximum_spread_speed_do_not_overflow lib daily resources
 horizon-world level::tick::fire_tick_tests::survival_shape_and_spread_ask_the_neighbours_position_and_inward_face lib daily resources
 horizon-world worldgen::generator::tests::a_chunk_holds_its_starts_whose_pieces_lie_elsewhere lib daily resources
+horizon-world worldgen::generator::tests::a_coordinate_map_moves_where_terrain_and_biomes_are_read lib daily resources
 horizon-world worldgen::generator::tests::a_chunk_shaper_keeps_structures_out_of_its_shape lib daily resources
 horizon-world worldgen::generator::tests::a_level_stem_naming_an_unknown_generator_is_an_error lib daily resources
 horizon-world worldgen::generator::tests::a_pack_level_stem_names_taller_noise_which_clamps_to_the_build_height lib daily resources

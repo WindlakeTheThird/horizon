@@ -89,7 +89,7 @@ fn a_heart_spawn_posts_entity_place_and_the_poof() {
         "the creaking's ENTITY_PLACE: {events:?}"
     );
     let poofs: Vec<_> = game
-        .lan_entity_events
+        .queued_entity_packets()
         .iter()
         .filter(|(mob, event)| *mob == id as i32 && *event == 60)
         // The packet carries only the entity id and event; clients resolve
@@ -174,6 +174,7 @@ fn shearing_a_copper_golem_posts_shear_at_the_golem() {
         [p.x, p.y, p.z]
     };
     let events = posted(&mut game, |g| {
+        *g.held_mut() = Some(horizon_client::items::ItemStack::new("minecraft:shears", 1));
         assert!(g.interact_copper_golem(index, "minecraft:shears"));
     });
     let shears: Vec<_> = events
@@ -211,7 +212,7 @@ fn melee_hit_completes_creaking_heart_reaction_before_tick() {
     let sounds = game.audio.capture.take().unwrap_or_default();
 
     assert!(
-        game.lan_entity_events
+        game.queued_entity_packets()
             .iter()
             .any(|&(mob, event)| mob == id as i32 && event == 66),
         "entity event 66 must fire inside hurt_by_player: {:?}",
@@ -257,7 +258,7 @@ fn melee_hit_completes_creaking_heart_reaction_before_tick() {
     let tick_sounds = game.audio.capture.take().unwrap_or_default();
     assert!(
         !game
-            .lan_entity_events
+            .queued_entity_packets()
             .iter()
             .any(|&(mob, event)| mob == id as i32 && event == 66),
         "tick must not repeat entity event 66: {:?}",
@@ -313,7 +314,7 @@ fn player_arrow_completes_creaking_heart_reaction_before_tick() {
     let sounds = game.audio.capture.take().unwrap_or_default();
 
     assert!(
-        game.lan_entity_events
+        game.queued_entity_packets()
             .iter()
             .any(|&(mob, event)| mob == id as i32 && event == 66),
         "entity event 66 must fire inside projectile_hit: {:?}",
@@ -341,7 +342,7 @@ fn player_arrow_completes_creaking_heart_reaction_before_tick() {
     let tick_sounds = game.audio.capture.take().unwrap_or_default();
     assert!(
         !game
-            .lan_entity_events
+            .queued_entity_packets()
             .iter()
             .any(|&(mob, event)| mob == id as i32 && event == 66),
         "tick must not repeat entity event 66"
@@ -382,7 +383,7 @@ fn credited_blast_completes_creaking_heart_reaction_before_tick() {
     let sounds = game.audio.capture.take().unwrap_or_default();
 
     assert!(
-        game.lan_entity_events
+        game.queued_entity_packets()
             .iter()
             .any(|&(mob, event)| mob == id as i32 && event == 66),
         "entity event 66 must fire inside credited blast: {:?}",
@@ -410,7 +411,7 @@ fn credited_blast_completes_creaking_heart_reaction_before_tick() {
     let tick_sounds = game.audio.capture.take().unwrap_or_default();
     assert!(
         !game
-            .lan_entity_events
+            .queued_entity_packets()
             .iter()
             .any(|&(mob, event)| mob == id as i32 && event == 66),
         "tick must not repeat entity event 66"
@@ -464,7 +465,7 @@ fn fang_hit_completes_creaking_heart_reaction_before_tick() {
     let sounds = game.audio.capture.take().unwrap_or_default();
 
     assert!(
-        game.lan_entity_events
+        game.queued_entity_packets()
             .iter()
             .any(|&(mob, event)| mob == id as i32 && event == 66),
         "entity event 66 must fire inside the fang bite: {:?}",
@@ -502,7 +503,7 @@ fn fang_hit_completes_creaking_heart_reaction_before_tick() {
     };
     assert!(
         !game
-            .lan_entity_events
+            .queued_entity_packets()
             .iter()
             .any(|&(mob, event)| mob == id as i32 && event == 66),
         "tick must not repeat entity event 66"

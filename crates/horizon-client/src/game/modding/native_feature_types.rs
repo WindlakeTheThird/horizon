@@ -2,16 +2,18 @@
 //! feature's config against the type's schema, running no mod code; the mod's code runs only to
 //! place, and the worker block snapshot it needs is looked up then, from the placing world's
 //! registry, so a feature decoded before that snapshot is bound still places once it is.
+use super::native_entity_refs::block_face_direction;
 use super::native_structure_types::engine_heightmap;
 use super::native_worldgen::WorkerResources;
 use horizon_client::crash::{ModCall, ModGuard, enter_native_mod};
 use horizon_world::worldgen::mod_features::{
-    ModFeature, ModFeatureRandom, ModFeatureType, ModFeatureTypes, ModFeatureWorld,
+    FaceSupport, ModFeature, ModFeatureRandom, ModFeatureType, ModFeatureTypes, ModFeatureWorld,
     install_mod_feature_types,
 };
 use mod_api::{
-    BiomeKey, BlockKey, BlockMetadata, BlockState, BlockUpdateFlags, Compound, DatapackEntry,
-    DatapackField, FeatureContext, FeatureType, HeightmapType, TagKey, feature::RandomSource,
+    BiomeKey, BlockFace, BlockKey, BlockMetadata, BlockState, BlockUpdateFlags, Compound,
+    DatapackEntry, DatapackField, FeatureContext, FeatureType, HeightmapType, SupportType, TagKey,
+    feature::RandomSource,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -69,10 +71,12 @@ impl ModFeature for FeatureAdapter {
             .ok_or("the placing world has no block registry")?;
         let worker = WorkerResources::shared(registry)
             .map_err(|_| "the placing world's mod block states are not bound yet")?;
+        let biome_keys = worker.biome_keys();
         let mut context = Placing {
             world,
             random: Draws(random),
             worker: &worker,
+            biome_keys,
             config: &self.config,
             owner: self.owner,
         };
@@ -119,8 +123,6 @@ fn unbacked(warned: &AtomicBool, owner: Owner, what: &str) {
         );
     }
 }
-static DIMENSION_WARNED: AtomicBool = AtomicBool::new(false);
-static BIOME_WARNED: AtomicBool = AtomicBool::new(false);
 static BLOCK_ENTITY_WARNED: AtomicBool = AtomicBool::new(false);
 
 /// The engine's feature world, as a [`FeatureContext`].
@@ -128,6 +130,7 @@ struct Placing<'a> {
     world: &'a mut dyn ModFeatureWorld,
     random: Draws<'a>,
     worker: &'a WorkerResources,
+    biome_keys: Option<Arc<mod_api::__private::BiomeKeys>>,
     config: &'a DatapackEntry,
     owner: Owner,
 }
@@ -151,8 +154,7 @@ impl FeatureContext for Placing<'_> {
         self.world.seed()
     }
     fn dimension(&mut self) -> Option<&str> {
-        unbacked(&DIMENSION_WARNED, self.owner, "the dimension id");
-        None
+        self.world.dimension()
     }
     fn state(&self, block: BlockKey) -> BlockState {
         self.worker.state(block)
@@ -174,9 +176,9 @@ impl FeatureContext for Placing<'_> {
         let name = mod_api::__private::with_tag_name(tag, |name| name.map(str::to_owned))?;
         self.world.block_in_tag(pos, &name)
     }
-    fn biome(&mut self, _: [i32; 3]) -> Option<BiomeKey> {
-        unbacked(&BIOME_WARNED, self.owner, "the biome at a position");
-        None
+    fn biome(&mut self, pos: [i32; 3]) -> Option<BiomeKey> {
+        let name = self.world.biome(pos)?;
+        self.biome_keys.as_deref()?.key(name)
     }
     fn noise_biome_is(&mut self, quart: [i32; 3], id: &str) -> Option<bool> {
         self.world.noise_biome_is(quart, id)
@@ -199,6 +201,27 @@ impl FeatureContext for Placing<'_> {
     fn block_entity(&mut self, _: [i32; 3], _: Compound) -> bool {
         unbacked(&BLOCK_ENTITY_WARNED, self.owner, "loading a block entity");
         false
+    }
+    fn is_face_sturdy(
+        &mut self,
+        pos: [i32; 3],
+        face: BlockFace,
+        support: SupportType,
+    ) -> Option<bool> {
+        let support = match support {
+            SupportType::Full => FaceSupport::Full,
+            SupportType::Center => FaceSupport::Center,
+            // The rigid support is not backed while a feature places: no answer.
+            _ => return None,
+        };
+        self.world
+            .face_sturdy(pos, block_face_direction(face), support)
+    }
+    fn can_occlude(&mut self, pos: [i32; 3]) -> Option<bool> {
+        self.world.can_occlude(pos)
+    }
+    fn can_attach_to(&mut self, pos: [i32; 3], face: BlockFace) -> Option<bool> {
+        self.world.can_attach_to(pos, block_face_direction(face))
     }
 }
 

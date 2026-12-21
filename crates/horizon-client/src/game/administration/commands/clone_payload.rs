@@ -10,6 +10,13 @@ pub(super) struct CloneBlockPayload {
     self_id: horizon_core::provenance::StackId,
     before: Vec<horizon_core::provenance::Held>,
 }
+impl CloneBlockPayload {
+    /// Whether the source block carries a block entity (`CloneCommands`'
+    /// block-entity list, checked before the solid/other split).
+    pub(super) fn has_block_entity(&self) -> bool {
+        self.entity.is_some()
+    }
+}
 impl Game<'_> {
     pub(super) fn provenance_replaced_command_block(&mut self, pos: [i32; 3]) {
         if self
@@ -113,7 +120,7 @@ impl Game<'_> {
             .unwrap_or_default();
         CloneBlockPayload {
             entity: self.world.block_entities.get(&key).cloned(),
-            name: self.world.block_names.get(&key).cloned(),
+            name: self.world.block_name(key).cloned(),
             pending: self.world.block_entity_extras(key).pending_loot,
             self_id,
             before,
@@ -129,13 +136,10 @@ impl Game<'_> {
         payload: CloneBlockPayload,
         moving: bool,
     ) {
-        let key = (pos[0], pos[1], pos[2]);
+        let key = self.world.block_entities.stored((pos[0], pos[1], pos[2]));
         if let Some(entity) = payload.entity {
             self.world.block_entities.insert(key, entity);
-            match payload.name {
-                Some(name) => self.world.block_names.insert(key, name),
-                None => self.world.block_names.remove(&key),
-            };
+            self.world.set_block_name(key, payload.name);
             self.world.with_chunk_extras(key, |extras| {
                 extras.pending_loot.remove(&key);
                 extras

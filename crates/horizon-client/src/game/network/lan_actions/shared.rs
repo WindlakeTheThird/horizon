@@ -37,9 +37,16 @@ pub(in crate::game) struct GuestPlay {
     suggestion_budget: bool,
     /// The guest's `Player.getCooldowns()` (`Game::cooldowns` for its turn).
     pub(super) cooldowns: horizon_client::cooldowns::Cooldowns,
-    attack_ticks: u32,
+    attack_ticks: i32,
+    /// The guest's own attack-strength charge (`Game::hand_strength` for its
+    /// turn), so a guest's reset never clears the host's indicator.
+    hand_strength: horizon_client::attack_strength::AttackStrength,
     /// The main hand's item at the guest's last tick (`Game::attack_item`).
     attack_item: Option<std::sync::Arc<str>>,
+    /// Whether that last-tick stack was broken at the tick: between turns the
+    /// selected stack can already be a swapped-in broken one, whose brokenness
+    /// must not gate the last-tick item's attack speed until the next tick.
+    attack_item_broken: bool,
     swing: horizon_client::first_person::SwingState,
     /// The block being dug and the face the client aimed at.
     digging: Option<([i32; 3], [i32; 3])>,
@@ -109,6 +116,9 @@ pub(in crate::game) struct GuestPlay {
     /// is a `ServerPlayer` too, whose worn armour counts
     /// (`LivingEntity.collectEquipmentChanges`).
     modifiers: Vec<(String, String)>,
+    /// Whether `apply_equipment` has run for this guest (see
+    /// `Game::equipment_modifiers_applied`).
+    equipment_applied: bool,
     equipped: Option<Vec<Option<ItemStack>>>,
     craft_grid: Vec<Option<ItemStack>>,
     /// The guest's cast fishing hook (`Player.fishing`).
@@ -167,9 +177,6 @@ pub(super) struct GuestSwap {
     previous_mode: Option<horizon_client::command::args::GameMode>,
     /// The abilities of the turn this one nests in.
     abilities: Option<horizon_client::lan::abilities::PlayerAbilities>,
-    /// The host's cached interaction ranges, restored after the guest turn.
-    entity_reach: f64,
-    block_reach: f64,
     /// The host's command permission, swapped for the guest's for its turn.
     permission: u8,
     xp: Experience,
@@ -195,8 +202,10 @@ pub(super) struct GuestSwap {
     cooldowns: horizon_client::cooldowns::Cooldowns,
     /// The guest's `takeXpDelay` (`Game::xp_delay` for its turn).
     xp_delay: u32,
-    attack_ticks: u32,
+    attack_ticks: i32,
+    hand_strength: horizon_client::attack_strength::AttackStrength,
     attack_item: Option<std::sync::Arc<str>>,
+    attack_item_broken: bool,
     swing: horizon_client::first_person::SwingState,
     left: bool,
     right: bool,
@@ -229,6 +238,8 @@ pub(super) struct GuestSwap {
     ),
     /// Whether the outer turn is a fake player.
     acting_fake: bool,
+    /// Whether the outer turn is the hidden virtual operator.
+    acting_virtual_operator: bool,
     /// That turn's other-player building boxes.
     building_boxes: BuildingPlayers,
     /// That turn's `known_movement`.
@@ -251,6 +262,8 @@ pub(super) struct GuestSwap {
     projectiles: usize,
     /// The host's equipment modifiers.
     modifiers: Vec<(String, String)>,
+    /// The host's `equipment_modifiers_applied`.
+    equipment_applied: bool,
 }
 
 impl GuestPlay {
@@ -262,8 +275,11 @@ impl GuestPlay {
     }
 
     /// The guest's `Player.attackStrengthTicker` outside its turn.
-    pub(in crate::game) fn attack_ticks(&self) -> u32 {
+    pub(in crate::game) fn attack_ticks(&self) -> i32 {
         self.attack_ticks
+    }
+    pub(in crate::game) fn set_attack_ticks(&mut self, ticks: i32) {
+        self.attack_ticks = ticks;
     }
     /// Fresh play state for a scoped fake-player action: starts with a full attack charge
     /// (100 ticks, matching a local player's initial `attack_ticks`) so weapon attacks deal
@@ -277,6 +293,10 @@ impl GuestPlay {
     /// The main-hand item of the guest's last tick (`Game.attack_item`).
     pub(in crate::game) fn attack_item(&self) -> Option<&str> {
         self.attack_item.as_deref()
+    }
+    /// Whether the last-tick stack named by `attack_item` was broken then.
+    pub(in crate::game) fn attack_item_broken(&self) -> bool {
+        self.attack_item_broken
     }
     /// The item in use: its slot and for how many ticks.
     pub(super) fn using(&self) -> Option<(usize, u32)> {
@@ -330,22 +350,15 @@ impl Rules for ItemRules<'_> {
 }
 
 /// `Player.isWithinEntityInteractionRange(entity, buffer)` for a guest: the
-/// eyes closer than the entity interaction range (3, 5 in creative) plus
+/// eyes closer than the live entity interaction range (3, 5 in creative) plus
 /// `buffer` to the entity's box.
 pub(super) fn guest_within_entity_range(
     g: &horizon_client::lan::guest::Guest,
     bounds: &horizon_core::geometry::Aabb,
     buffer: f64,
 ) -> bool {
-    let eye = [g.position[0], g.position[1] + g.eye_height(), g.position[2]];
-    let (lo, hi) = (bounds.min_position(), bounds.max_position());
-    let d = [
-        eye[0] - eye[0].clamp(lo.x, hi.x),
-        eye[1] - eye[1].clamp(lo.y, hi.y),
-        eye[2] - eye[2].clamp(lo.z, hi.z),
-    ];
-    let range = if g.creative() { 5.0 } else { 3.0 } + buffer;
-    d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < range * range
+    let range = g.entity_interaction_range() + buffer;
+    horizon_client::lan::guest::eye_to_aabb_distance_squared(g.eye(), bounds) < range * range
 }
 fn building_player(g: &horizon_client::lan::guest::Guest) -> BuildingPlayer {
     BuildingPlayer {
@@ -479,14 +492,6 @@ pub(super) fn swing_packet(id: i32, hand: Hand, animation: SwingAnimation) -> C 
     })
 }
 
-/// The block columns `Entity.isInWall` looks at: `AABB.ofSize` around the
-/// eyes, 0.8 of the body's width across (`BlockPos.betweenClosedStream`).
-fn eye_columns(at: [f64; 3], body: Dimensions) -> [std::ops::RangeInclusive<i32>; 2] {
-    let half = f64::from(body.width * 0.8) / 2.0;
-    let range = |v: f64| (v - half).floor() as i32..=(v + half).floor() as i32;
-    [range(at[0]), range(at[2])]
-}
-
 /// What `ServerPlayerGameMode.handleBlockBreakAction`'s STOP_DESTROY_BLOCK branch does with a
 /// guest's STOP.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -522,7 +527,7 @@ fn copied_respawn_point(has_config: bool, spawn: Option<[f64; 3]>) -> Option<Opt
 }
 
 /// ServerPlayer.swingAndResetAttackStrength resets only when a use starts a swing.
-fn reset_use_attack_strength(ticker: &mut u32, before: u32, after: u32) {
+fn reset_use_attack_strength(ticker: &mut i32, before: u32, after: u32) {
     if before != after {
         *ticker = 0;
     }
@@ -530,7 +535,7 @@ fn reset_use_attack_strength(ticker: &mut u32, before: u32, after: u32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{copied_respawn_point, eye_columns, reset_use_attack_strength};
+    use super::{copied_respawn_point, reset_use_attack_strength};
     use crate::game::api_values::TryIntoApi;
     use horizon_client::pose::Pose;
     #[test]
@@ -642,6 +647,7 @@ mod tests {
                     inputs: Vec::new(),
                     crafting: None,
                     links: None,
+                    player_equipment: false,
                 }));
                 for is_mod in [false, true] {
                     game.world.block_entities.insert(
@@ -1470,8 +1476,7 @@ mod tests {
             assert_eq!(game.lid_openers.get(&pos), Some(&1));
             game.guest_close_all(12);
             assert!(!game.lid_openers.contains_key(&pos));
-            // A block use starts before leaving the guest turn; its hand-off
-            // must not start the same opener a second time.
+            // A block use starts once, when the hand-off installs the menu.
             assert!(
                 game.as_guest(12, |game| game
                     .open_block_effect_menu([pos.0, pos.1, pos.2]))
@@ -1481,29 +1486,6 @@ mod tests {
             assert_eq!(game.lid_openers.get(&pos), Some(&1));
             game.guest_close_all(12);
             assert!(!game.lid_openers.contains_key(&pos));
-            struct StopMenu;
-            #[mod_api::__subscriptions]
-            impl mod_api::Hooks for StopMenu {
-                fn container_opened(
-                    &self,
-                    _: &mut dyn mod_api::ServerHost,
-                    _: &mut mod_api::ContainerOpenedEvent<'_>,
-                ) -> mod_api::Flow {
-                    mod_api::Flow::Cancel
-                }
-            }
-            mod_platform::testing::with_mods(
-                vec![mod_api::ModEntry::new("stop_menu", Box::new(StopMenu))].into(),
-                || {
-                    assert!(
-                        game.as_guest(12, |game| game
-                            .open_block_effect_menu([pos.0, pos.1, pos.2]))
-                            .is_some()
-                    );
-                    assert!(game.lan.as_ref().unwrap().hub.guests[0].menu.is_none());
-                    assert!(!game.lid_openers.contains_key(&pos));
-                },
-            );
             {
                 let value = 3;
                 game.lan
@@ -1927,6 +1909,7 @@ mod tests {
                             playing: false,
                             song_clock_present: false,
                             loaded_clock: false,
+                            playlist_slot: None,
                         },
                     ),
                 );
@@ -2591,19 +2574,22 @@ mod tests {
     /// suffocate there, as a full-sized player 0.3 from the wall doesn't.
     #[test]
     fn a_small_player_checks_only_the_blocks_at_their_small_eyes() {
-        let at = [205.95, 100.0, 530.5];
-        assert_eq!(
-            eye_columns(at, Pose::Standing.dimensions(0.1)),
-            [205..=205, 530..=530]
-        );
-        assert_eq!(
-            eye_columns(at, Pose::Standing.dimensions(1.0)),
-            [205..=206, 530..=530]
-        );
-        assert_eq!(
-            eye_columns([205.7, 100.0, 530.5], Pose::Standing.dimensions(1.0)),
-            [205..=205, 530..=530]
-        );
+        use horizon_client::mobs::suffocation::in_wall;
+        // A wall of full cubes from x 206 on.
+        let wall = |x: i32, _: i32, _: i32, eye: &horizon_core::geometry::Aabb| {
+            x >= 206 && eye.max(horizon_core::geometry::Axis::X) > 206.0
+        };
+        let eyes = |at: [f64; 3], scale: f32| {
+            let body = Pose::Standing.dimensions(scale);
+            in_wall(
+                body.width,
+                [at[0], at[1] + f64::from(body.eye_height), at[2]],
+                wall,
+            )
+        };
+        assert!(!eyes([205.95, 100.0, 530.5], 0.1));
+        assert!(eyes([205.95, 100.0, 530.5], 1.0));
+        assert!(!eyes([205.7, 100.0, 530.5], 1.0));
     }
 }
 
@@ -2958,6 +2944,7 @@ mod pickup_xp_tests {
                 value: 7,
                 age: 0,
                 on_ground: true,
+                support: Default::default(),
                 count: 1,
                 fire_ticks: 0,
                 ticks: 0,
@@ -2965,7 +2952,9 @@ mod pickup_xp_tests {
                 health: 5,
                 no_gravity: true,
                 following: None,
+                first_tick: false,
                 fall_distance: 0.0,
+                size_answer: None,
             });
             game.guest_orbs(0);
             let left = game.orbs.iter().any(|o| o.id == 40);
@@ -3918,6 +3907,10 @@ mod boat_holder_movement_tests;
 mod bundle_slot_tests;
 
 #[cfg(test)]
+#[path = "tests/container_opener_tests.rs"]
+mod container_opener_tests;
+
+#[cfg(test)]
 #[path = "tests/crack_feedback_tests.rs"]
 mod crack_feedback_tests;
 
@@ -3936,6 +3929,10 @@ mod interaction_target_box_tests;
 #[cfg(test)]
 #[path = "tests/menu_still_valid_tests.rs"]
 mod menu_still_valid_tests;
+
+#[cfg(test)]
+#[path = "tests/blockless_menu_button_tests.rs"]
+mod blockless_menu_button_tests;
 
 #[cfg(test)]
 #[path = "tests/projectile_lifecycle_tests.rs"]

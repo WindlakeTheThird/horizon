@@ -8,6 +8,7 @@ pub mod containers;
 // hidden: a module of game-side types; mods use their re-exports
 #[doc(hidden)]
 pub mod crafting;
+pub(crate) mod creative_tabs;
 pub(crate) mod enchantment_damage;
 // hidden: a module of game-side types; mods use their re-exports
 #[doc(hidden)]
@@ -24,6 +25,7 @@ pub mod item_stack;
 // hidden: a module of game-side types; mods use their re-exports
 #[doc(hidden)]
 pub mod item_tooltip;
+pub(crate) mod long_energy_capability;
 // hidden: a module of game-side types; mods use their re-exports
 #[doc(hidden)]
 pub mod menu;

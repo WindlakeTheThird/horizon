@@ -215,6 +215,33 @@ impl Game<'_> {
         }
     }
 
+    /// Resident general entity rows, as Horizon clients track them: position,
+    /// rotation, velocity, and `Entity.DATA_CUSTOM_NAME` /
+    /// `DATA_CUSTOM_NAME_VISIBLE`.
+    pub(super) fn lan_general_states(&self, out: &mut States, after: u32) {
+        if self.resident_entities.general.rows.is_empty() {
+            return;
+        }
+        let catalog = crate::game::general::general_type_catalog();
+        for row in self
+            .resident_entities
+            .general
+            .rows
+            .iter()
+            .filter(|r| r.id > after)
+        {
+            let kind = catalog.key(row.type_slot);
+            let e = out.add(row.id as i32, ints_uuid(row.uuid), kind);
+            e.position = [row.position.x, row.position.y, row.position.z];
+            e.yaw = row.rotation[0];
+            e.pitch = row.rotation[1];
+            e.head_yaw = row.rotation[0];
+            e.velocity = [row.velocity.x, row.velocity.y, row.velocity.z];
+            e.general = true;
+            general_row_meta(row, &mut e.meta, &mut e.defaults);
+        }
+    }
+
     /// Boats, minecarts, armor stands, item frames, paintings and the
     /// entities kept unsimulated, as guests track them.
     pub(super) fn lan_object_states(
@@ -602,6 +629,7 @@ impl Game<'_> {
                     .push((10, serializer::BOOLEAN, Value::Bool(false)));
             }
         }
+        self.lan_general_states(out, after);
         // Only this level's displays: the others are kept for their own level's pass.
         KEPT_DISPLAYS.with(|kept| {
             let mut kept = kept.borrow_mut();
@@ -658,6 +686,29 @@ impl Game<'_> {
             item
         })
     }
+}
+
+/// `Entity.DATA_CUSTOM_NAME` (index 2) and `DATA_CUSTOM_NAME_VISIBLE` (index 3)
+/// for a general entity row, plus their defaults when cleared or hidden.
+fn general_row_meta(
+    row: &super::general::GeneralRow,
+    meta: &mut Vec<(u8, i32, Value)>,
+    defaults: &mut Vec<(u8, i32, Value)>,
+) {
+    if let Some(name) = &row.custom_name {
+        meta.push((
+            2,
+            serializer::OPTIONAL_COMPONENT,
+            Value::OptText(Some(horizon_client::scoreboard::component_tag(
+                &name.component(),
+            ))),
+        ));
+    }
+    if row.custom_name_visible {
+        meta.push((3, serializer::BOOLEAN, Value::Bool(true)));
+    }
+    defaults.push((2, serializer::OPTIONAL_COMPONENT, Value::OptText(None)));
+    defaults.push((3, serializer::BOOLEAN, Value::Bool(false)));
 }
 
 /// A display's synched data as [`Game::lan_display_data`] built it from
@@ -758,8 +809,11 @@ impl Game<'_> {
     /// `ClientSuggestionProvider.getSelectedEntities` suggests).
     pub(super) fn lan_entity_uuids(&mut self, states: &mut States) {
         // A bare state is never paired: its UUID is never read.
+        states.resolve_uuids(|id| ints_uuid(self.uuid_for(id)));
+        if self.persist.forced_meta.is_empty() {
+            return;
+        }
         for e in states.as_mut_slice().iter_mut().filter(|e| !e.bare) {
-            e.uuid = ints_uuid(self.uuid_for(e.id as u32));
             if let Some(bits) = self.persist.forced_meta.get(&(e.id as u32)) {
                 e.forced_meta = *bits;
             }
@@ -819,6 +873,23 @@ impl Game<'_> {
     /// Primed TNT, falling blocks, projectiles, tridents, firework rockets and
     /// end crystals, as guests track them.
     fn lan_projectile_states(&mut self, out: &mut States, after: u32) {
+        // Cloud particles resolve against the game (block sprite/state, item
+        // layers); do it before the host borrow below is taken.
+        let cloud_particles: Vec<(
+            u32,
+            horizon_client::particles::ParticleOptions,
+            Option<horizon_world::registry::BlockStateId>,
+        )> = self
+            .breath_clouds
+            .iter()
+            .filter(|b| b.id > after)
+            .filter_map(|b| {
+                b.potion
+                    .as_ref()
+                    .map(|p| (b.id, self.resolved_cloud_particle(p, b.at)))
+            })
+            .map(|(id, (options, state))| (id, options, state))
+            .collect();
         let Some(host) = self.lan.as_mut() else {
             return;
         };
@@ -835,7 +906,12 @@ impl Game<'_> {
         for b in self.bolts.iter().filter(|b| b.id > after) {
             add_state(out, b.id, "minecraft:lightning_bolt", b.at, 0.0, false);
         }
-        let default_tnt_state = self.pack.assets.registry.default_state("minecraft:tnt");
+        let default_tnt_state = self
+            .tnts
+            .iter()
+            .any(|t| t.id > after)
+            .then(|| self.pack.assets.registry.default_state("minecraft:tnt"))
+            .flatten();
         for t in self.tnts.iter().filter(|t| t.id > after) {
             let e = add_state(out, t.id, "minecraft:tnt", at(t.position), 0.0, t.on_ground);
             e.velocity = at(t.velocity);
@@ -1152,7 +1228,10 @@ impl Game<'_> {
             // through `network_particle` would drop it and leave the client
             // on the default white particle.
             let particle = match &b.potion {
-                Some(p) => hub.particle(&p.particle(), None),
+                Some(_) => cloud_particles
+                    .iter()
+                    .find(|(id, _, _)| *id == b.id)
+                    .and_then(|(_, options, state)| hub.particle(options, *state)),
                 None => breath.clone(),
             };
             let e = add_state(out, b.id, "minecraft:area_effect_cloud", b.at, 0.0, false);
@@ -1836,5 +1915,82 @@ mod interaction_meta_tests {
                 "an interaction at its defaults sends none of them"
             );
         });
+    }
+
+    #[test]
+    fn general_row_custom_name_and_visibility_sync_round_trip() {
+        use crate::game::general::GeneralRow;
+        use crate::game::remote_objects::apply_general_row_data_entry;
+        use horizon_client::text::Text;
+        use horizon_core::geometry::Vec3;
+
+        let make_row = |id| GeneralRow {
+            id,
+            uuid: [id as i32, 0, 0, 1],
+            join: horizon_client::join_seq::JoinSeq::UNJOINED,
+            type_slot: 0,
+            position: Vec3::ZERO,
+            previous: Vec3::ZERO,
+            velocity: Vec3::ZERO,
+            rotation: [0.0, 0.0],
+            previous_rotation: [0.0, 0.0],
+            age: 0,
+            dimensions_override: None,
+            render_bounds_override: None,
+            fall_distance: 0.0,
+            payload_version: 1,
+            payload_bytes: Vec::new(),
+            custom_name: None,
+            custom_name_visible: false,
+            mount: None,
+            vehicle_order: 0,
+            boarding_cooldown: 0,
+            attachment_lifetime: Default::default(),
+            base: Default::default(),
+        };
+
+        let styled = Text::colored("Clank", 0xFFAA00);
+        let mut server_named = make_row(10);
+        server_named.custom_name = Some(styled.clone());
+        server_named.custom_name_visible = true;
+
+        let (mut meta, mut defaults) = (Vec::new(), Vec::new());
+        super::general_row_meta(&server_named, &mut meta, &mut defaults);
+        assert!(meta.contains(&(
+            2,
+            serializer::OPTIONAL_COMPONENT,
+            Value::OptText(Some(horizon_client::scoreboard::component_tag(
+                &styled.component()
+            )))
+        )));
+        assert!(meta.contains(&(3, serializer::BOOLEAN, Value::Bool(true))));
+        assert!(defaults.contains(&(2, serializer::OPTIONAL_COMPONENT, Value::OptText(None))));
+        assert!(defaults.contains(&(3, serializer::BOOLEAN, Value::Bool(false))));
+
+        let mut client_named = make_row(10);
+        for (index, _, value) in &meta {
+            apply_general_row_data_entry(&mut client_named, *index, value);
+        }
+        assert_eq!(client_named.custom_name.as_ref(), Some(&styled));
+        assert!(client_named.custom_name_visible);
+
+        // Clearing via defaults resets both fields on the client.
+        for (index, _, value) in &defaults {
+            apply_general_row_data_entry(&mut client_named, *index, value);
+        }
+        assert_eq!(client_named.custom_name, None);
+        assert!(!client_named.custom_name_visible);
+
+        // An unnamed row emits neither DATA_CUSTOM_NAME nor DATA_CUSTOM_NAME_VISIBLE.
+        let server_unnamed = make_row(11);
+        let mut unnamed_meta = Vec::new();
+        super::general_row_meta(&server_unnamed, &mut unnamed_meta, &mut Vec::new());
+        assert!(unnamed_meta.is_empty(), "{unnamed_meta:?}");
+        let mut client_unnamed = make_row(11);
+        for (index, _, value) in &unnamed_meta {
+            apply_general_row_data_entry(&mut client_unnamed, *index, value);
+        }
+        assert_eq!(client_unnamed.custom_name, None);
+        assert!(!client_unnamed.custom_name_visible);
     }
 }

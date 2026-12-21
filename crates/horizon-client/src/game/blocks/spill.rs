@@ -52,7 +52,7 @@ impl Pending {
         block: &str,
     ) {
         let key = (pos[0], pos[1], pos[2]);
-        let name = world.block_names.get(&key).cloned();
+        let name = world.block_name(key).cloned();
         self.record(pos, entity, block, name, world.block_lock(key));
         if is_shulker_box(block) {
             let id = world.block_stack_id(key);
@@ -771,7 +771,7 @@ impl GameLevel<'_> {
         let at = [pos.x, pos.y, pos.z];
         let mut copied = Pending::default();
         if let Some(block_entity) = self.world.block_entities.get(&key) {
-            let name = self.world.block_names.get(&key).cloned();
+            let name = self.world.block_name(key).cloned();
             copied.record(
                 at,
                 block_entity,
@@ -956,7 +956,9 @@ impl GameLevel<'_> {
             self.positions.gateways.remove(&[pos.x, pos.y, pos.z]);
         }
         if self.remove_saved_entity(pos, old, side_effects) {
-            self.positions.hoppers.remove(&key);
+            self.positions
+                .hoppers
+                .remove(&self.world.block_entities.stored(key));
             return 0;
         }
         // Sculk blocks and creaking hearts notice their removal on their own tick.
@@ -984,8 +986,10 @@ impl GameLevel<'_> {
                 .put(lease, BlockEntity::Mod(entity));
         }
         let entity = self.world.block_entities.remove(&key);
-        self.positions.hoppers.remove(&key);
-        self.world.block_names.remove(&key);
+        self.positions
+            .hoppers
+            .remove(&self.world.block_entities.stored(key));
+        self.world.set_block_name(key, None);
         let id = self.world.take_block_entity_source_stack_id(key);
         if id.is_tracked() {
             let item = self.facts.get(old).item.clone();
@@ -1320,13 +1324,23 @@ impl Game<'_> {
         (!held.is_empty()).then_some(held)
     }
 
+    /// Snapshot the entity IDs currently in `self.dropped` so provenance observations find newly
+    /// spawned item entities without assuming monotonic entity IDs across regions (regions
+    /// allocate disjoint ID blocks, so pre-existing items from another region can have IDs above
+    /// `self.next_entity`).
+    pub(in crate::game) fn provenance_dropped_snapshot(
+        &self,
+    ) -> horizon_client::fast_hash::FxHashSet<u32> {
+        self.dropped.iter().map(|item| item.id).collect()
+    }
+
     pub(super) fn record_provenance_block_departure(
         &mut self,
-        first_entity: u32,
+        existing_dropped: &horizon_client::fast_hash::FxHashSet<u32>,
         before: &[horizon_core::provenance::Held],
     ) {
         self.record_provenance_departure(
-            first_entity,
+            existing_dropped,
             before,
             &[],
             horizon_core::provenance::Cause::Drop,
@@ -1335,7 +1349,7 @@ impl Game<'_> {
 
     pub(in crate::game) fn record_provenance_departure(
         &mut self,
-        first_entity: u32,
+        existing_dropped: &horizon_client::fast_hash::FxHashSet<u32>,
         before: &[horizon_core::provenance::Held],
         destroyed: &[horizon_core::provenance::Held],
         cause: horizon_core::provenance::Cause,
@@ -1344,7 +1358,7 @@ impl Game<'_> {
         let entities: Vec<_> = self
             .dropped
             .iter()
-            .filter(|item| item.id > first_entity)
+            .filter(|item| !existing_dropped.contains(&item.id))
             .map(|item| item.id)
             .collect();
         let entities: std::collections::HashMap<_, _> = entities
@@ -1443,7 +1457,6 @@ impl Game<'_> {
                 drops,
             );
         });
-        let first_entity = self.next_entity;
         let before = self.lan.as_ref().and_then(|host| {
             let observer = host.hub.provenance_host()?;
             let dim = horizon_client::lan::provenance::dimension_id(self.dim.id());
@@ -1469,6 +1482,7 @@ impl Game<'_> {
             }));
             (!held.is_empty()).then_some(held)
         });
+        let existing_dropped = before.as_ref().map(|_| self.provenance_dropped_snapshot());
         let actor = self.provenance_on().then(|| self.block_drop_actor());
         for mut s in spill.spawns {
             if let (Some(actor), Some(pos)) = (actor, s.mint_at) {
@@ -1481,8 +1495,8 @@ impl Game<'_> {
             }
             self.add_item_entity_prepared(s.stack, s.pos, s.motion, s.delay, s.random);
         }
-        if let Some(before) = before {
-            self.record_provenance_block_departure(first_entity, &before);
+        if let (Some(before), Some(existing_dropped)) = (before, existing_dropped) {
+            self.record_provenance_block_departure(&existing_dropped, &before);
         }
         for (at, value, merge_id) in spill.orbs {
             self.award_orb(at, value, merge_id);
@@ -2057,7 +2071,7 @@ mod crafter_drop_name_tests {
                     "minecraft:stone"
                 );
                 assert_eq!(
-                    game.world.block_names.get(&key),
+                    game.world.block_name(key),
                     name.map(|n| Tag::String(n.into())).as_ref()
                 );
                 let entity = game

@@ -27,7 +27,9 @@
 use horizon_mod_package::{Content, Manifest, Package, manifest::MANIFEST};
 mod bounded;
 mod check;
+mod cli;
 mod dev;
+mod game_pins;
 mod internals;
 mod jar;
 mod layouts;
@@ -89,40 +91,23 @@ fn main() -> ExitCode {
             Some(dir) => fetched(&dir),
             None => Ok(()),
         }),
+        Some("build") => build_command(entry, &args[1..]),
         Some("wasm-std") => wasm::wasm_std(&args[1..]),
-        Some("build") => {
-            let root = Path::new(".");
-            let wasm = args.get(1).is_some_and(|a| a == "--wasm");
-            build(entry, root, &args[1..]).and_then(|()| {
-                if !wasm && dev::is_native_project(root)? {
-                    let built = dev::build_native(root)?;
-                    println!("Built native library {}", built.library_path.display());
-                    println!("Build log: {}", built.log_path.display());
-                }
-                Ok(())
-            })
-        }
         Some("run") => run(&args[1..]).map_err(|e| e.to_string()),
-        Some("check") if args.get(1).is_none_or(|a| a.starts_with("--")) => {
-            sdk_cmds::check_mod(entry, &args[1..])
-        }
-        Some("check") => check(&args[1..], &mut io::stdout().lock(), &mut io::stderr().lock()),
+        Some("check") => check_command(
+            entry,
+            &args[1..],
+            &mut io::stdout().lock(),
+            &mut io::stderr().lock(),
+        ),
         Some("hooks") => sdk_cmds::hooks(&args[1..]),
         Some("sdk") => sdk_cmds::sdk(&args[1..]),
         Some("fits") => return sdk_cmds::fits(entry, &args[1..]),
         Some("registry") => registry::main(&args[1..]),
         Some("use-jar") => jar::run(&args[1..]),
         Some("internals") => internals::run(&args[1..]),
-        Some("update") => {
-            flag(&args[1..], "--horizon")
-                .and_then(|horizon| {
-                    // The build reported is the one pinned, however the list moves meanwhile.
-                    sdk_cmds::update_report(entry, Path::new("."), horizon).and_then(|reported| {
-                        update(Path::new("."), reported.as_deref().or(horizon))
-                    })
-                })
-                .map(|()| println!("Run `cargo horizon-mod check`."))
-        }
+        Some("update") => update_command(entry, &args[1..]),
+        Some(command) => Err(format!("unknown cargo horizon-mod command `{command}`")),
         _ => Err("usage: cargo horizon-mod new <path> [--name \"Name\"] [--template content|native|wasm [--horizon <build>]] | update [--horizon <build>] | internals sync [--repo <path>] | internals add <path>… [--kind <kind>] | build [--wasm] | wasm-std <out.wasm> | run [--game <horizon-client>] [-- <game args>] | check [--uses] | check <file> [--kind <kind>] [--key <public key> --signature <file.minisig>] [--json] | hooks <text> [--all] | sdk diff <build> <build> | fits [<file.hmod>] [--build <name>]… | registry build|review|check|list | use-jar <path> [--take <prefix>]...".into()),
     };
     match result {
@@ -156,53 +141,87 @@ fn fetched(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// `args` split at the first `--`: the tool's own options, then what goes to the game untouched.
-fn split_game_args(args: &[String]) -> (&[String], &[String]) {
-    match args.iter().position(|a| a == "--") {
-        Some(i) => (&args[..i], &args[i + 1..]),
-        None => (args, &[]),
+const NEW_SPEC: cli::Spec = cli::Spec {
+    command: "new",
+    usage: "cargo horizon-mod new <path>",
+    flags: &[
+        cli::Flag::value("--name"),
+        cli::Flag::value("--template"),
+        cli::Flag::value("--horizon"),
+    ],
+    positionals: cli::Positionals::exact(1),
+    passthrough: false,
+};
+
+const BUILD_SPEC: cli::Spec = cli::Spec {
+    command: "build",
+    usage: "cargo horizon-mod build [--wasm [--with <path>]...]",
+    flags: &[cli::Flag::bool("--wasm"), cli::Flag::multi("--with")],
+    positionals: cli::Positionals::NONE,
+    passthrough: false,
+};
+
+const UPDATE_SPEC: cli::Spec = cli::Spec {
+    command: "update",
+    usage: "cargo horizon-mod update [--horizon <build>]",
+    flags: &[cli::Flag::value("--horizon")],
+    positionals: cli::Positionals::NONE,
+    passthrough: false,
+};
+
+const CHECK_SPEC: cli::Spec = cli::Spec {
+    command: "check",
+    usage: "cargo horizon-mod check [--uses] | check <file> [--kind <kind>] [--key <public key> --signature <file.minisig>] [--json]",
+    flags: &[
+        cli::Flag::bool("--uses"),
+        cli::Flag::value("--kind"),
+        cli::Flag::value("--key"),
+        cli::Flag::value("--signature"),
+        cli::Flag::bool("--json"),
+    ],
+    positionals: cli::Positionals::at_most(1),
+    passthrough: false,
+};
+
+const RUN_SPEC: cli::Spec = cli::Spec {
+    command: "run",
+    usage: "cargo horizon-mod run [--game <horizon-client>] [-- <game args>]",
+    flags: &[cli::Flag::value("--game")],
+    positionals: cli::Positionals::NONE,
+    passthrough: true,
+};
+
+fn build_command(entry: mod_surface::child::ChildEntry, args: &[String]) -> Result<(), String> {
+    let root = Path::new(".");
+    let mode = build_options(args)?;
+    let is_wasm = matches!(mode, BuildMode::Wasm(_));
+    build(entry, root, mode)?;
+    if !is_wasm && dev::is_native_project(root)? {
+        let built = dev::build_native(root)?;
+        println!("Built native library {}", built.library_path.display());
+        println!("Build log: {}", built.log_path.display());
     }
+    Ok(())
 }
 
-/// The value after `flag` among the tool's own options (before any `--`); `None` when `flag` is not
-/// given, an error when its value is missing or is itself an option.
-fn flag<'a>(args: &'a [String], flag: &str) -> Result<Option<&'a str>, String> {
-    let (own, _) = split_game_args(args);
-    let Some(i) = own.iter().position(|a| a == flag) else {
-        return Ok(None);
-    };
-    match own.get(i + 1) {
-        Some(value) if !value.starts_with("--") => Ok(Some(value)),
-        _ => Err(format!("{flag} needs a value")),
-    }
-}
-
-/// Rejects unknown flags or unexpected extra arguments passed to `cargo horizon-mod new`.
-fn validate_new_args(args: &[String]) -> Result<(), String> {
-    let mut i = 1;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--name" | "--template" | "--horizon" => match args.get(i + 1) {
-                Some(value) if !value.starts_with("--") => i += 2,
-                _ => return Err(format!("{} needs a value", args[i])),
-            },
-            other => {
-                return Err(format!(
-                    "unknown option `{other}` for `cargo horizon-mod new` (expected --name, --template, or --horizon)"
-                ));
-            }
-        }
-    }
+fn update_command(entry: mod_surface::child::ChildEntry, args: &[String]) -> Result<(), String> {
+    let parsed = UPDATE_SPEC.parse(args)?;
+    let horizon = parsed.value("--horizon");
+    // The build reported is the one pinned, however the list moves meanwhile.
+    let reported = sdk_cmds::update_report(entry, Path::new("."), horizon)?;
+    update(Path::new("."), reported.as_deref().or(horizon))?;
+    println!("Run `cargo horizon-mod check`.");
     Ok(())
 }
 
 /// Makes the mod `args` asks for; a code mod's folder is returned, for its SDK to be fetched.
 fn new(args: &[String]) -> Result<Option<PathBuf>, String> {
-    let path = args
-        .first()
-        .filter(|a| !a.starts_with("--"))
-        .ok_or("cargo horizon-mod new <path>")?;
-    validate_new_args(args)?;
+    let parsed = NEW_SPEC.parse(args)?;
+    let template = parsed.value("--template");
+    if matches!(template, None | Some("content")) && parsed.value("--horizon").is_some() {
+        return Err("--horizon requires --template native or --template wasm".into());
+    }
+    let path = parsed.positionals()[0];
     let dir = Path::new(path);
     if dir.exists() {
         return Err(format!("{} already exists", dir.display()));
@@ -221,14 +240,16 @@ fn new(args: &[String]) -> Result<Option<PathBuf>, String> {
             }
         })
         .collect();
-    let name = flag(args, "--name")?.map_or_else(|| base.replace(['-', '_'], " "), str::to_string);
+    let name = parsed
+        .value("--name")
+        .map_or_else(|| base.replace(['-', '_'], " "), str::to_string);
     // The name lands inside a TOML basic string, so it is escaped there; the id is [a-z0-9_] already.
     let name = toml_escape(&name);
     let fill = |t: &str| t.replace("{id}", &id).replace("{name}", &name);
-    let (files, folders) = match flag(args, "--template")? {
+    let (files, folders) = match template {
         None | Some("content") => (content_files(&fill), Vec::new()),
         Some(template @ ("native" | "wasm")) => (
-            new_code(&id, template == "native", flag(args, "--horizon")?, &fill)?,
+            new_code(&id, template == "native", parsed.value("--horizon"), &fill)?,
             vec!["assets", "data"],
         ),
         Some(_) => return Err("--template is content, native or wasm".into()),
@@ -562,8 +583,9 @@ fn new_code(
     let (manifest, metadata) = if native {
         (
             format!(
-                "{}\n[native]\ngame = \"26.3\"\nhorizon = \"{horizon}\"\nmixins = \"{}\"\n",
+                "{}\n[native]\ngame = \"{}\"\nhorizon = \"{horizon}\"\nmixins = \"{}\"\n",
                 include_str!("../template/native/horizon-mod.toml"),
+                horizon_mod_package::index::PINNED_GAME,
                 horizon_mod_package::mixins_tool::REV,
             ),
             String::new(),
@@ -594,27 +616,17 @@ enum BuildMode {
 }
 
 fn build_options(args: &[String]) -> Result<BuildMode, String> {
-    if args.is_empty() {
-        return Ok(BuildMode::Standard);
+    let parsed = BUILD_SPEC.parse(args)?;
+    let is_wasm = parsed.has("--wasm");
+    let with: Vec<PathBuf> = parsed.values("--with").iter().map(PathBuf::from).collect();
+    if !is_wasm && !with.is_empty() {
+        return Err("`--with` requires `--wasm` in `cargo horizon-mod build`".into());
     }
-    if args[0] != "--wasm" {
-        return Err(format!("unknown option `{}`", args[0]));
+    if is_wasm {
+        Ok(BuildMode::Wasm(with))
+    } else {
+        Ok(BuildMode::Standard)
     }
-    let mut with = Vec::new();
-    let mut i = 1;
-    while i < args.len() {
-        if args[i] == "--with" {
-            let value = args
-                .get(i + 1)
-                .filter(|v| !v.starts_with("--"))
-                .ok_or("--with needs a value")?;
-            with.push(PathBuf::from(value));
-            i += 2;
-        } else {
-            return Err(format!("unknown option `{}`", args[i]));
-        }
-    }
-    Ok(BuildMode::Wasm(with))
 }
 
 struct PackageOutput {
@@ -734,9 +746,8 @@ fn read_manifest(root: &Path) -> Result<Manifest, String> {
 fn build(
     entry: mod_surface::child::ChildEntry,
     root: &Path,
-    args: &[String],
+    mode: BuildMode,
 ) -> Result<(), String> {
-    let mode = build_options(args)?;
     let manifest = read_manifest(root)?;
     let output = PackageOutput::prepare(root, &manifest)?;
     match mode {
@@ -768,7 +779,7 @@ fn build(
     } else {
         None
     };
-    pack_prepared(root, &package, &output, uses.as_deref())?;
+    pack_prepared(root, &package, &output, uses.as_deref(), None)?;
     println!("Built {}", output.path.display());
     if package.manifest.native.is_some()
         && let Some(hint) = uses_table::package_hint(&output.path)
@@ -779,14 +790,19 @@ fn build(
 }
 
 fn build_in(root: &Path) -> Result<PathBuf, String> {
-    pack_into(root, &root.join("target/horizon-mod"), None)
+    pack_into(root, &root.join("target/horizon-mod"), None, None)
 }
 
-fn pack_into(root: &Path, dir: &Path, uses: Option<&[u8]>) -> Result<PathBuf, String> {
+fn pack_into(
+    root: &Path,
+    dir: &Path,
+    uses: Option<&[u8]>,
+    group_pins: Option<&game_pins::GamePins>,
+) -> Result<PathBuf, String> {
     let manifest = read_manifest(root)?;
     let output = PackageOutput::prepare_in(root, dir, &manifest)?;
     let package = Package::read(root)?;
-    pack_prepared(root, &package, &output, uses)?;
+    pack_prepared(root, &package, &output, uses, group_pins)?;
     Ok(output.path)
 }
 
@@ -795,6 +811,7 @@ fn pack_prepared(
     package: &Package,
     output: &PackageOutput,
     uses: Option<&[u8]>,
+    group_pins: Option<&game_pins::GamePins>,
 ) -> Result<(), String> {
     let content = Content::read(root, &package.manifest)?;
     let report = horizon_mod_package::content::references::check(&content, &package.manifest)?;
@@ -806,7 +823,7 @@ fn pack_prepared(
         return Err(report.format_errors());
     }
     if package.manifest.native.is_some() || package.manifest.wasm.is_some() {
-        layouts::build(root)?;
+        layouts::build(root, group_pins)?;
     }
     let mut files = package.directory_files(root)?;
     recipe_compat::normalize_legacy_ingredients(&mut files)?;
@@ -823,28 +840,90 @@ fn pack_prepared(
     output.publish(&bytes)
 }
 
+fn check_command(
+    entry: mod_surface::child::ChildEntry,
+    args: &[String],
+    stdout: &mut dyn io::Write,
+    stderr: &mut dyn io::Write,
+) -> Result<(), String> {
+    let parsed = CHECK_SPEC.parse(args)?;
+    if let Some(&file) = parsed.positionals().first() {
+        if parsed.has("--uses") {
+            return Err(format!(
+                "`--uses` cannot be combined with file argument `{file}` in `cargo horizon-mod check`"
+            ));
+        }
+        return check_file(
+            file,
+            parsed.value("--kind"),
+            parsed.value("--key"),
+            parsed.value("--signature"),
+            parsed.has("--json"),
+            stdout,
+            stderr,
+        );
+    }
+    for option in ["--kind", "--key", "--signature", "--json"] {
+        if parsed.has(option) || parsed.value(option).is_some() {
+            return Err(format!(
+                "`{option}` requires a file argument for `cargo horizon-mod check <file>`"
+            ));
+        }
+    }
+    sdk_cmds::check_mod(entry, parsed.has("--uses"))
+}
+
 /// `check <file>`: the registry's checks of a submission, printed; fails
 /// when one does.
+#[cfg(test)]
 fn check(
     args: &[String],
     stdout: &mut dyn io::Write,
     stderr: &mut dyn io::Write,
 ) -> Result<(), String> {
-    let file = args
-        .first()
-        .filter(|a| !a.starts_with("--"))
-        .ok_or("cargo horizon-mod check <file>")?;
+    let parsed = CHECK_SPEC.parse(args)?;
+    let Some(&file) = parsed.positionals().first() else {
+        return Err("cargo horizon-mod check <file>".into());
+    };
+    if parsed.has("--uses") {
+        return Err(format!(
+            "`--uses` cannot be combined with file argument `{file}` in `cargo horizon-mod check`"
+        ));
+    }
+    check_file(
+        file,
+        parsed.value("--kind"),
+        parsed.value("--key"),
+        parsed.value("--signature"),
+        parsed.has("--json"),
+        stdout,
+        stderr,
+    )
+}
+
+fn check_file(
+    file: &str,
+    kind: Option<&str>,
+    key: Option<&str>,
+    signature_path: Option<&str>,
+    json: bool,
+    stdout: &mut dyn io::Write,
+    stderr: &mut dyn io::Write,
+) -> Result<(), String> {
+    if key.is_some() != signature_path.is_some() {
+        return Err("--key and --signature go together".into());
+    }
     let path = Path::new(file);
-    let kind = match flag(args, "--kind")? {
+    let kind = match kind {
         Some(k) => horizon_mod_package::index::Kind::from(k.to_string()),
         None => check::kind_of(path)
             .ok_or("pass --kind mod|modpack|resourcepack: the extension doesn't say")?,
     };
-    let signature = flag(args, "--signature")?
+    let signature = signature_path
         .map(|p| std::fs::read_to_string(p).map_err(|e| format!("{p}: {e}")))
         .transpose()?;
-    let report = check::check(path, kind, flag(args, "--key")?, signature.as_deref());
-    if args.iter().any(|a| a == "--json") {
+    let report = check::check(path, kind, key, signature.as_deref());
+    if json {
         let json = match &report {
             Ok(r) => serde_json::json!({"ok": true, "report": r.json()}),
             Err(e) => serde_json::json!({"ok": false, "error": e}),
@@ -890,7 +969,8 @@ impl std::error::Error for RunError {}
 
 /// `run`'s own `--game` and the arguments after `--`, which are the game's and never read here.
 fn run_options(args: &[String]) -> Result<(Option<&str>, &[String]), String> {
-    Ok((flag(args, "--game")?, split_game_args(args).1))
+    let parsed = RUN_SPEC.parse(args)?;
+    Ok((parsed.value("--game"), parsed.passthrough()))
 }
 
 fn run(args: &[String]) -> Result<(), RunError> {
@@ -920,594 +1000,7 @@ fn run(args: &[String]) -> Result<(), RunError> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn native_package_check_keeps_the_json_output_contract() {
-        use serde_json::{Value, json};
-        use sha2::{Digest, Sha256};
-        use std::fs;
-
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("greeter.hmod");
-        let pin = "0123456789abcdef0123456789abcdef01234567";
-        let manifest = format!(
-            "id = 'greeter'\nname = 'Greeter'\nversion = '0.1.0'\napi = '0.2'\ncapabilities = ['registries']\n\
-             [native]\ngame = '26.3'\nhorizon = '{pin}'\nmixins = '{pin}'\n"
-        );
-        let cargo = b"[package]\nname = 'greeter'\nversion = '0.1.0'\n\
-                      [dependencies]\nhorizon-mod-api = { path = '.horizon/sdk/api/crates/horizon-mod-api' }\n";
-        let bytes =
-            Package::write_files(&manifest, &[("Cargo.toml", cargo), ("src/lib.rs", b"")]).unwrap();
-        fs::write(&path, &bytes).unwrap();
-
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        let args = [path.to_str().unwrap().to_owned(), "--json".into()];
-        check(&args, &mut stdout, &mut stderr).unwrap();
-
-        assert_eq!(
-            serde_json::from_slice::<Value>(&stdout).unwrap(),
-            json!({
-                "ok": true,
-                "report": {
-                    "kind": "native-mod",
-                    "id": "greeter",
-                    "version": "0.1.0",
-                    "api": format!("native-1/{pin}/{pin}"),
-                    "side": null,
-                    "capabilities": [],
-                    "game": "26.3",
-                    "requires": [],
-                    "sha256": format!("{:x}", Sha256::digest(&bytes)),
-                    "size": bytes.len(),
-                    "signed": false,
-                    "wasm": false
-                }
-            })
-        );
-        assert!(stderr.is_empty(), "{}", String::from_utf8_lossy(&stderr));
-    }
-
-    #[test]
-    fn the_content_template_builds_and_checks_with_no_code() {
-        let dir = std::env::temp_dir().join(format!("horizon-mod-content-{}", std::process::id()));
-        let path = dir.join("gems");
-        let new_args = [
-            path.display().to_string(),
-            "--template".into(),
-            "content".into(),
-        ];
-        new(&new_args).unwrap();
-        assert!(!path.join("Cargo.toml").exists());
-        let recipe_path = "data/gems/recipe/legacy.json";
-        std::fs::create_dir_all(path.join("data/gems/recipe")).unwrap();
-        let source = br#"{"type":"minecraft:crafting_shapeless","ingredients":[{"item":"minecraft:stone"}],"result":{"id":"minecraft:stick"}}"#;
-        std::fs::write(path.join(recipe_path), source).unwrap();
-        let hmod = build_in(&path).unwrap();
-        assert_eq!(hmod, path.join("target/horizon-mod/gems.hmod"));
-        let package = Package::read(&hmod).unwrap();
-        let content = Content::read(&hmod, &package.manifest).unwrap();
-        assert!(
-            content
-                .files
-                .contains(&"data/gems/horizon/block/glowing_amethyst.json".into())
-        );
-        assert!(content.files.contains(&recipe_path.into()));
-        assert_eq!(content.files.len(), 9, "{:?}", content.files);
-        let packed = Package::entry(&hmod, recipe_path, 4096).unwrap().unwrap();
-        let packed: serde_json::Value = serde_json::from_slice(&packed).unwrap();
-        assert_eq!(packed["ingredients"][0], "minecraft:stone");
-        assert_eq!(std::fs::read(path.join(recipe_path)).unwrap(), source);
-        let report = check::check(&hmod, check::kind_of(&hmod).unwrap(), None, None).unwrap();
-        assert!(
-            report.text().contains("no code: content only"),
-            "{}",
-            report.text()
-        );
-        let executable = path.join("assets/gems/mod.wasm");
-        std::fs::write(&executable, b"\0asm").unwrap();
-        assert!(
-            build_in(&path)
-                .unwrap_err()
-                .contains("unsupported executable file")
-        );
-        assert!(!hmod.exists());
-        std::fs::remove_file(executable).unwrap();
-        // Code is native now.
-        std::fs::write(path.join("Cargo.toml"), "").unwrap();
-        assert!(build_in(&path).unwrap_err().contains("native"));
-        assert!(
-            new(&[
-                dir.join("x").display().to_string(),
-                "--template".into(),
-                "lua".into()
-            ])
-            .is_err()
-        );
-        let bad_dir = dir.join("typo");
-        let err = new(&[
-            bad_dir.display().to_string(),
-            "--templat".into(),
-            "native".into(),
-        ])
-        .unwrap_err();
-        assert!(err.contains("--templat"), "{err}");
-        assert!(!bad_dir.exists());
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn a_quoted_name_reaches_the_manifest_unchanged_in_every_template() {
-        let dir = tempfile::tempdir().unwrap();
-        let commit = "0123456789abcdef0123456789abcdef01234567";
-        let name = "My \"Mod\" \\ back";
-        for template in ["content", "native", "wasm"] {
-            let path = dir.path().join(format!("quoted-{template}"));
-            new(&[
-                path.display().to_string(),
-                "--name".into(),
-                name.into(),
-                "--template".into(),
-                template.into(),
-                "--horizon".into(),
-                commit.into(),
-            ])
-            .unwrap();
-            let manifest =
-                Manifest::parse(&std::fs::read_to_string(path.join(MANIFEST)).unwrap()).unwrap();
-            assert_eq!(manifest.name, name, "{template}");
-        }
-    }
-
-    #[test]
-    fn a_name_with_a_newline_cannot_add_manifest_keys() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("sneaky");
-        let name = "x\"\nversion = \"9.9.9";
-        match new(&[path.display().to_string(), "--name".into(), name.into()]) {
-            Ok(_) => {
-                let manifest =
-                    Manifest::parse(&std::fs::read_to_string(path.join(MANIFEST)).unwrap())
-                        .unwrap();
-                assert_eq!(manifest.version, "0.1.0");
-                assert_eq!(manifest.name, name);
-            }
-            Err(_) => assert!(!path.exists()),
-        }
-    }
-
-    #[test]
-    fn an_over_long_id_fails_before_anything_is_left_on_disk() {
-        let dir = tempfile::tempdir().unwrap();
-        let commit = "0123456789abcdef0123456789abcdef01234567";
-        let long = "a".repeat(65);
-        for template in ["content", "native", "wasm"] {
-            let path = dir.path().join(format!("{long}{template}"));
-            let error = new(&[
-                path.display().to_string(),
-                "--template".into(),
-                template.into(),
-                "--horizon".into(),
-                commit.into(),
-            ])
-            .unwrap_err();
-            assert!(error.contains("id"), "{template}: {error}");
-            assert!(!path.exists(), "{template}");
-        }
-        let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
-        assert!(left.is_empty(), "{left:?}");
-    }
-
-    #[test]
-    fn a_failed_new_takes_back_the_parents_it_created_and_keeps_those_that_existed() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir(dir.path().join("old")).unwrap();
-        // A parent name no filesystem accepts: `fresh` is made, then the next component fails.
-        let long = "x".repeat(300);
-        let path = dir.path().join("old/fresh").join(&long).join("mod");
-        assert!(new(&[path.display().to_string()]).is_err());
-        assert!(dir.path().join("old").is_dir());
-        assert!(!dir.path().join("old/fresh").exists());
-        let path = dir.path().join("new/parents").join(&long).join("mod");
-        assert!(new(&[path.display().to_string()]).is_err());
-        assert!(!dir.path().join("new").exists());
-    }
-
-    #[test]
-    fn publishing_never_replaces_a_destination_that_appeared_meanwhile() {
-        let dir = tempfile::tempdir().unwrap();
-        let dest = dir.path().join("mine");
-        // The folder shows up after `new` looked, while the staged one is being checked.
-        let error = stage(&dest, &[("a.txt".into(), "x".into())], &[], |_| {
-            std::fs::create_dir(&dest).unwrap();
-            std::fs::write(dest.join("keep.txt"), "keep").unwrap();
-            Ok(())
-        })
-        .unwrap_err();
-        assert!(error.contains("mine"), "{error}");
-        assert_eq!(
-            std::fs::read_to_string(dest.join("keep.txt")).unwrap(),
-            "keep"
-        );
-        assert!(!dest.join("a.txt").exists());
-        let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
-        assert_eq!(left.len(), 1, "{left:?}");
-    }
-
-    #[test]
-    fn an_existing_empty_destination_is_not_replaced() {
-        let dir = tempfile::tempdir().unwrap();
-        let dest = dir.path().join("mine");
-        let error = stage(&dest, &[("a.txt".into(), "x".into())], &[], |_| {
-            std::fs::create_dir(&dest).unwrap();
-            Ok(())
-        })
-        .unwrap_err();
-        assert!(error.contains("mine"), "{error}");
-        assert!(dest.is_dir());
-        assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 0);
-    }
-
-    #[test]
-    fn a_relative_parents_walk_stops_before_the_empty_path() {
-        let missing = missing_parents(Path::new("zz-no-such-folder/inner"));
-        assert_eq!(
-            missing,
-            [
-                Path::new("zz-no-such-folder"),
-                Path::new("zz-no-such-folder/inner")
-            ]
-        );
-        assert!(missing_parents(Path::new("")).is_empty());
-    }
-
-    #[test]
-    fn a_long_folder_name_still_stages() {
-        let dir = tempfile::tempdir().unwrap();
-        let dest = dir.path().join("a".repeat(250));
-        stage(&dest, &[("a.txt".into(), "x".into())], &[], |_| Ok(())).unwrap();
-        assert!(dest.join("a.txt").is_file());
-    }
-
-    #[test]
-    fn a_failed_new_never_removes_a_folder_that_existed() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("taken");
-        std::fs::create_dir(&path).unwrap();
-        std::fs::write(path.join("mine.txt"), "keep").unwrap();
-        assert!(new(&[path.display().to_string()]).is_err());
-        assert_eq!(
-            std::fs::read_to_string(path.join("mine.txt")).unwrap(),
-            "keep"
-        );
-    }
-
-    #[test]
-    fn run_keeps_its_options_out_of_the_games_arguments() {
-        let args = |list: &[&str]| list.iter().map(|a| a.to_string()).collect::<Vec<_>>();
-        let given = args(&["--game", "mine", "--", "--game", "foo", "--template", "x"]);
-        let (game, extra) = run_options(&given).unwrap();
-        assert_eq!(game, Some("mine"));
-        assert_eq!(extra, ["--game", "foo", "--template", "x"]);
-        // After `--` the tool's own flag names mean nothing.
-        let given = args(&["--", "--game", "foo"]);
-        let (game, extra) = run_options(&given).unwrap();
-        assert_eq!(game, None);
-        assert_eq!(extra, ["--game", "foo"]);
-        assert_eq!(run_options(&[]).unwrap(), (None, &[][..]));
-    }
-
-    #[test]
-    fn an_option_without_a_value_is_an_error_naming_it() {
-        let args = |list: &[&str]| list.iter().map(|a| a.to_string()).collect::<Vec<_>>();
-        for (given, option) in [
-            (args(&["--game"]), "--game"),
-            (args(&["--game", "--", "x"]), "--game"),
-            (args(&["--game", "--template"]), "--game"),
-        ] {
-            let error = run_options(&given).unwrap_err();
-            assert!(error.contains(option), "{error}");
-        }
-        // The same reading serves every command: a missing value never means the default.
-        let given = args(&["gems", "--template"]);
-        assert_eq!(
-            flag(&given, "--template").unwrap_err(),
-            "--template needs a value"
-        );
-        let given = args(&["gems", "--template", "--horizon", "abc"]);
-        assert!(flag(&given, "--template").is_err());
-        assert_eq!(flag(&given, "--horizon").unwrap(), Some("abc"));
-        assert_eq!(flag(&given, "--name").unwrap(), None);
-        // A value after `--` is not this tool's.
-        let given = args(&["--", "--template", "x"]);
-        assert_eq!(flag(&given, "--template").unwrap(), None);
-    }
-
-    #[test]
-    fn native_build_and_check_share_the_content_executable_boundary() {
-        use horizon_mod_package::manifest::ContentFileError;
-        use std::io::Write;
-
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target")
-            .join(format!("native-content-contract-{}", std::process::id()));
-        let path = dir.join("mixed");
-        let _ = std::fs::remove_dir_all(&dir);
-        new(&[
-            path.display().to_string(),
-            "--template".into(),
-            "native".into(),
-            "--horizon".into(),
-            "0123456789abcdef0123456789abcdef01234567".into(),
-        ])
-        .unwrap();
-        let asset = "assets/mixed/program.bin";
-        std::fs::create_dir_all(path.join("assets/mixed")).unwrap();
-        std::fs::write(path.join(asset), b"ordinary asset").unwrap();
-        // Only selected content ships, not the Git project's executable hooks.
-        std::fs::create_dir_all(path.join(".git/hooks")).unwrap();
-        std::fs::write(path.join(".git/hooks/pre-commit"), b"#!/bin/sh\nexit 0\n").unwrap();
-        let hmod = build_in(&path).unwrap();
-        let kind = check::kind_of(&hmod).unwrap();
-        assert!(check::check(&hmod, kind.clone(), None, None).is_ok());
-
-        // Model an externally supplied archive with executable bytes under an asset name.
-        let original = std::fs::read(&hmod).unwrap();
-        let mut input = zip::ZipArchive::new(std::io::Cursor::new(original)).unwrap();
-        let mut output = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-        let options = zip::write::SimpleFileOptions::default().unix_permissions(0o644);
-        for i in 0..input.len() {
-            let mut entry = input.by_index(i).unwrap();
-            let name = entry.name().unwrap().into_owned();
-            output.start_file(&name, options).unwrap();
-            if name == asset {
-                output.write_all(b"MZ-not-an-asset").unwrap();
-            } else {
-                std::io::copy(&mut entry, &mut output).unwrap();
-            }
-        }
-        std::fs::write(&hmod, output.finish().unwrap().into_inner()).unwrap();
-        let expected = ContentFileError::Executable(asset.into()).to_string();
-        assert_eq!(
-            check::check(&hmod, kind, None, None).err().unwrap(),
-            expected
-        );
-        std::fs::remove_file(&hmod).unwrap();
-        std::fs::write(path.join(asset), b"MZ-not-an-asset").unwrap();
-        assert_eq!(build_in(&path).unwrap_err(), expected);
-        assert!(!hmod.exists());
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn the_native_template_packs_into_an_hmod_the_registry_accepts() {
-        let dir = std::env::temp_dir().join(format!("horizon-mod-native-{}", std::process::id()));
-        let path = dir.join("machine-mod");
-        let commit = "0123456789abcdef0123456789abcdef01234567";
-        let args = [
-            path.display().to_string(),
-            "--template".into(),
-            "native".into(),
-            "--horizon".into(),
-            commit.into(),
-        ];
-        assert_eq!(new(&args).unwrap(), Some(path.clone()));
-        let api = std::fs::read_to_string(path.join("Cargo.toml")).unwrap();
-        // The SDK by path, never git: the build is the manifest's pin.
-        assert!(
-            api.contains(
-                r#"horizon-mod-api = { path = ".horizon/sdk/api/crates/horizon-mod-api" }"#
-            ),
-            "{api}"
-        );
-        assert!(
-            !api.contains("git") && !api.contains("[package.metadata.horizon]"),
-            "{api}"
-        );
-        assert_eq!(sdk_fetch::pin(&path).unwrap(), commit);
-        let hmod = build_in(&path).unwrap();
-        let bundle = horizon_mod_package::index::native::Bundle::read(&hmod).unwrap();
-        assert_eq!(bundle.manifest.id, "machine_mod");
-        let names: Vec<_> = bundle.files.keys().map(String::as_str).collect();
-        assert_eq!(names, ["Cargo.toml", "horizon-mod.toml", "src/lib.rs"]);
-        assert!(path.join("horizon-mod.toml").is_file());
-        for old in [
-            "api",
-            "mixins",
-            "content",
-            "native",
-            "rust",
-            "horizon-native.json",
-            "horizon-mixin.toml",
-        ] {
-            assert!(!path.join(old).exists());
-        }
-        assert_eq!(
-            check::kind_of(&hmod),
-            Some(horizon_mod_package::index::Kind::NativeMod)
-        );
-        assert_eq!(check::kind_of(&dir.join("machine_mod.hnmod")), None);
-        let report = check::check(&hmod, check::kind_of(&hmod).unwrap(), None, None).unwrap();
-        assert!(report.text().contains("machine_mod"), "{}", report.text());
-        assert!(
-            new(&[
-                dir.join("bad").display().to_string(),
-                "--template".into(),
-                "native".into(),
-                "--horizon".into(),
-                "main".into(),
-            ])
-            .unwrap_err()
-            .contains("is not a build")
-        );
-        let newer = "89abcdef0123456789abcdef0123456789abcdef";
-        update(&path, Some(newer)).unwrap();
-        let manifest =
-            Manifest::parse(&std::fs::read_to_string(path.join(MANIFEST)).unwrap()).unwrap();
-        assert_eq!(manifest.native.unwrap().horizon, newer);
-        assert_eq!(
-            std::fs::read_to_string(path.join("Cargo.toml")).unwrap(),
-            api
-        );
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn the_wasm_template_pins_its_build_in_the_cargo_metadata() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("greeter");
-        let commit = "0123456789abcdef0123456789abcdef01234567";
-        let args = [
-            path.display().to_string(),
-            "--template".into(),
-            "wasm".into(),
-            "--horizon".into(),
-            commit.into(),
-        ];
-        assert_eq!(new(&args).unwrap(), Some(path.clone()));
-        let manifest =
-            Manifest::parse(&std::fs::read_to_string(path.join(MANIFEST)).unwrap()).unwrap();
-        assert!(manifest.native.is_none() && manifest.wasm.is_none());
-        assert_eq!(sdk_fetch::pin(&path).unwrap(), commit);
-        let api = std::fs::read_to_string(path.join("Cargo.toml")).unwrap();
-        assert!(
-            api.contains(".horizon/sdk/api/crates/horizon-mod-api"),
-            "{api}"
-        );
-        // The SDK the editor reads is never part of the mod or its repository.
-        let ignored = std::fs::read_to_string(path.join(".gitignore")).unwrap();
-        assert!(ignored.lines().any(|line| line == "/.horizon"), "{ignored}");
-    }
-
-    #[test]
-    fn failed_build_unlinks_stale_hmod_only_after_validating_invocation_and_manifest() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("stale");
-        let commit = "0123456789abcdef0123456789abcdef01234567";
-        new(&[
-            path.display().to_string(),
-            "--template".into(),
-            "native".into(),
-            "--horizon".into(),
-            commit.into(),
-        ])
-        .unwrap();
-
-        let hmod = build_in(&path).unwrap();
-        assert!(hmod.is_file());
-
-        // Invalid CLI option leaves the previous package untouched.
-        assert!(
-            build_options(&["--unknown".into()])
-                .unwrap_err()
-                .contains("--unknown")
-        );
-        assert!(hmod.is_file());
-
-        // Malformed manifest leaves the previous package untouched.
-        let manifest_path = path.join(MANIFEST);
-        let good_manifest = std::fs::read_to_string(&manifest_path).unwrap();
-        std::fs::write(&manifest_path, "id = [broken").unwrap();
-        assert!(build_in(&path).is_err());
-        assert!(hmod.is_file());
-        std::fs::write(&manifest_path, &good_manifest).unwrap();
-
-        // A failure after manifest validation removes the stale `.hmod`.
-        std::fs::create_dir_all(path.join("assets/stale")).unwrap();
-        std::fs::write(path.join("assets/stale/bad.bin"), b"MZ-not-an-asset").unwrap();
-        assert!(
-            build_in(&path)
-                .unwrap_err()
-                .contains("unsupported executable file")
-        );
-        assert!(!hmod.exists());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn package_output_refuses_symlinks_without_modifying_targets() {
-        use std::os::unix::fs::symlink;
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("linked");
-        new(&[
-            path.display().to_string(),
-            "--template".into(),
-            "content".into(),
-        ])
-        .unwrap();
-
-        let outside = dir.path().join("outside");
-        std::fs::create_dir_all(&outside).unwrap();
-        let sentinel = outside.join("linked.hmod");
-        std::fs::write(&sentinel, b"keep").unwrap();
-
-        // 1. Symlinked `target/` directory.
-        symlink(&outside, path.join("target")).unwrap();
-        let err = build_in(&path).unwrap_err();
-        assert!(err.contains("symlink"), "{err}");
-        assert_eq!(std::fs::read(&sentinel).unwrap(), b"keep");
-        std::fs::remove_file(path.join("target")).unwrap();
-
-        // 2. Symlinked `target/horizon-mod/` directory.
-        std::fs::create_dir_all(path.join("target")).unwrap();
-        symlink(&outside, path.join("target/horizon-mod")).unwrap();
-        let err = build_in(&path).unwrap_err();
-        assert!(err.contains("symlink"), "{err}");
-        assert_eq!(std::fs::read(&sentinel).unwrap(), b"keep");
-        std::fs::remove_file(path.join("target/horizon-mod")).unwrap();
-
-        // 3. Symlinked `target/horizon-mod/<id>.hmod` output file.
-        std::fs::create_dir_all(path.join("target/horizon-mod")).unwrap();
-        let hmod_link = path.join("target/horizon-mod/linked.hmod");
-        symlink(&sentinel, &hmod_link).unwrap();
-        let err = build_in(&path).unwrap_err();
-        assert!(err.contains("symlink"), "{err}");
-        assert!(
-            std::fs::symlink_metadata(&hmod_link)
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
-        assert_eq!(std::fs::read(&sentinel).unwrap(), b"keep");
-        std::fs::remove_file(&hmod_link).unwrap();
-
-        // 4. Symlinked `target/horizon-mod/<id>.hmod.partial` staging file.
-        let partial_link = path.join("target/horizon-mod/linked.hmod.partial");
-        symlink(&sentinel, &partial_link).unwrap();
-        let err = build_in(&path).unwrap_err();
-        assert!(err.contains("symlink"), "{err}");
-        assert_eq!(std::fs::read(&sentinel).unwrap(), b"keep");
-    }
-
-    #[test]
-    fn failed_build_removes_stale_package_and_reports_broken_reference() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("glowing-blocks");
-        new(&[path.display().to_string()]).unwrap();
-        let hmod = build_in(&path).unwrap();
-        assert!(hmod.is_file());
-
-        // Break the model's texture reference and rebuild: build must fail and delete the old hmod.
-        std::fs::write(
-            path.join("assets/glowing_blocks/models/block/glowing_amethyst.json"),
-            r#"{"parent":"minecraft:block/cube_all","textures":{"all":"glowing_blocks:block/missing"}}"#,
-        )
-        .unwrap();
-        let err = build_in(&path).unwrap_err();
-        assert!(
-            err.contains("assets/glowing_blocks/textures/block/missing.png"),
-            "{err}"
-        );
-        assert!(
-            !hmod.exists(),
-            "failed build should remove stale {}",
-            hmod.display()
-        );
-    }
-}
+mod tests;
 
 #[cfg(test)]
 mod wrapper_suffix_tests {

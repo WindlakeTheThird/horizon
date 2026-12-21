@@ -61,15 +61,19 @@ as vanilla's parser so `~`, `^` and the dimension list complete as in a vanilla 
 |---|---|---|
 | `vec3` | `minecraft:vec3`, whole `x` and `z` centred on the block | `Vec3([f64; 3])` |
 | `vec3_uncentered` | `minecraft:vec3`, coordinates as written | `Vec3([f64; 3])` |
+| `vec2` | `minecraft:vec2`, absolute `x` and `z` written without a decimal point are centred on the block (`5` becomes `5.5`; `5.0` and `~5` are unchanged) | `Vec2([f64; 2])` |
+| `vec2_uncentered` | `minecraft:vec2`, coordinates as written | `Vec2([f64; 2])` |
 | `column_pos` | `minecraft:column_pos` | `ColumnPos([i32; 2])`, floored |
 | `rotation` | `minecraft:rotation` | `Rotation([f32; 2])`, yaw then pitch |
 | `dimension` | `minecraft:dimension` | `Dimension(LevelRef)` |
 | `nbt` | `minecraft:nbt_compound_tag` | `Nbt(Compound)` |
 | `player_name` | `minecraft:game_profile`, completed from the online players | `String` (the typed name, online or not; a selector is refused) |
 
-`~` and `^` resolve against the command source's position and rotation, as `block_pos` does. A
+`~` resolves against the command source's position for every positional kind; `^` also resolves
+against its rotation for `block_pos`, `vec3` and `vec3_uncentered`, while `vec2`, `vec2_uncentered`
+and `column_pos` accept only `~`. A
 `dimension` the world has not loaded is refused with `argument.dimension.invalid` before a
-listener runs. A `vec3` and a `vec3_uncentered` cannot share a position in one command's
+listener runs. A `vec3` and a `vec3_uncentered` (or `vec2` and `vec2_uncentered`) cannot share a position in one command's
 usages, as they look the same to a client.
 A player's source is their position and rotation. The console has no source
 entity and uses the Overworld spawn's block corner with zero rotation, so `@s`
@@ -215,17 +219,20 @@ ChoiceArgument::new(["low", "high"]))`. It refuses other words, listing the vali
 ones, and completes the choices that start with the typed text.
 
 `CommandArgumentKind::Word` takes one word of ASCII letters, digits and `_ - . +`; the
-word ends at the first other character, a space included, so a value with `:` or `/`
-needs `Greedy`, which takes the rest of the line, or the `token:` form of a `Word` type:
+word ends at the first other character, a space included. For a vanilla identifier containing `:`
+or `/`, return `CommandArgumentKind::Id`, which uses vanilla's `minecraft:resource_location`
+reader (stopping at the first invalid character, passing the original spelling to `parse`, and
+allowing more arguments to follow). For arbitrary text with spaces, use `Greedy`, which takes the
+rest of the line, or the `token:` form of a `Word` type:
 `<who:token:mymod:account>` reads the registered type `mymod:account` as every character up to the
 next space and lets more arguments follow (`eco give * 5`, `eco give ** 5`, an id such as
 `mod:acct/1`). A token is never empty and takes no quotes; a vanilla client that does not know
 the type parses it as a word and may show a `*` in red, while the server takes it as written.
-`suggest` receives that text as typed so far: one word or token, or the whole tail of the line
+`suggest` receives that text as typed so far: one word, identifier or token, or the whole tail of the line
 up to the cursor. Players whose client does not know
 the type parse and complete the command: the server sends the argument as a Brigadier string
-of that shape with `minecraft:ask_server`, and their chat asks the server for the
-suggestions.
+of that shape — or, for an `Id` type, as vanilla's `minecraft:resource_location` — with
+`minecraft:ask_server`, and their chat asks the server for the suggestions.
 
 The namespaced id is in the registering mod's namespace; an id registered twice, a
 name in another namespace or an empty name refuses the mods at startup, naming the
@@ -234,6 +241,38 @@ available to `register_client_commands`. A client command usage's `level` is che
 against the local player's permission level (singleplayer owner level on a local
 world, server-sent permission elsewhere): usages above that level are withheld from
 both completion and execution.
+
+A client command runs in the `command` hook, on the client. Its arguments are already parsed by
+the chat box's tree, and `host.client_session().client_command_invocation(event.command)` gives
+them back as a `CommandInvocation` with the same named, typed values a server command gets:
+the literal path, the arguments, the player's dimension, position and rotation, and the local
+player. It returns `None` unless the line is an executable client mod command, and for an
+argument the client cannot resolve: an entity selector that does not select the local player,
+a dimension other than the one shown, or a kind no client command uses.
+
+```rust,ignore
+fn command(&self, host: &mut dyn ClientHost, event: &mut CommandEvent<'_>) -> Flow {
+    let Some(invocation) = host.client_session().client_command_invocation(event.command) else {
+        return Flow::Continue;
+    };
+    if invocation.literals.first().map(String::as_str) != Some("marker") {
+        return Flow::Continue;
+    }
+    // The client's own copy of the level: reads only, no chunk is loaded for them.
+    let dimension = host.dimension();
+    if let Some(level) = host.level(dimension) {
+        let _state = level.block_state(host, [0, 64, 0]);
+    }
+    Flow::Cancel
+}
+```
+
+The client does not own the world, so it never writes blocks directly, in single player too:
+the world runs on a server thread. Change it through the server (`host.send_chat("/setblock ...")`,
+or a command your mod registered with `register_commands`) or by acting as the player
+(`host.click_mapping("key.use")` after `host.set_local_rotation` and `host.select_hotbar_slot`,
+`host.set_mapping_down`, or a click on the local menu's handle). The server checks reach,
+permissions and the block rules as it does for the player's own clicks.
 
 ### Completing one token of a greedy text
 
@@ -291,6 +330,20 @@ shown when that player still types the command. The first usage of a root that s
 answers for the whole root; each usage's own level still decides who may run it, and a player who may run
 some usage but not the one typed gets vanilla's answer. The text is
 not styled and is not translated. Paper's `messages.no-permission` is the nearest equivalent.
+
+`Command::alias("t")` registers the usage's words under a further root word too, the way
+`plugin.yml` lists `aliases`. The alias runs, completes and is listed as any root is, and
+`host.commands().command_info("t")` answers as the command, with `aliases` naming `t`. An alias a
+vanilla command, another mod's root or an earlier alias already uses is left out with a warning.
+
+`Command::secret_input()` marks a usage whose arguments are secret (an API key). A console,
+remote console or control line of that root that fails is answered with a fixed line instead
+of the parser's context, which would echo what was typed. Chat and player commands reach the mods
+(`server_chat`, `player_command`) before the server logs, relays or records them, so a mod that
+cancels the event keeps the text out of the log; what the mod itself logs or replies is its own.
+
+`host.commands().run_console_command(line)` runs a line as the dedicated console does, including its own
+commands (`restart`, `say`, `ban-ip`...), and returns the feedback as `run_command_with_output` does.
 
 ## Custom selector tokens
 

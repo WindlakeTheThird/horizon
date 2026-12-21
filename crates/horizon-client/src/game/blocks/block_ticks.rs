@@ -20,11 +20,26 @@ impl Game<'_> {
         scratch: &mut TickScratch,
     ) -> Result<Option<usize>> {
         let mut laps = horizon_client::spans::laps();
+        // An aliased level's ticks are kept at their stored positions. The alias is given at level
+        // open; this only catches a world whose alias was swapped since (a test's).
+        if !self.block_ticks.alias().same(self.world.chunks.alias()) {
+            self.block_ticks
+                .set_alias(self.world.chunks.alias().clone());
+        }
         // ServerChunkCache.tick: the tickets that time out.
         let world = &self.world;
         self.tickets
             .tick_portal(|ticket| portal_ticket_can_expire(world, ticket));
         self.sync_tick_chunks();
+        // `tick_blocks` took `tick_scratch` out, so the sync above pruned the
+        // empty placeholder it left behind: prune the taken scratch read
+        // below too. `removed()` still lists the last batch and no cache
+        // entry is read before this point, so a batch an earlier sync already
+        // pruned re-removes as a no-op.
+        for &key in self.tick_chunks.removed() {
+            scratch.sensing_sections.remove(&key);
+            scratch.dripleaf_sections.remove(&key);
+        }
         self.start_ticking_chunks();
         laps.lap("tb_tickets");
         // Entity.checkInsideBlocks for the plates, tripwires, detector rails and
@@ -89,69 +104,100 @@ impl Game<'_> {
         // layer is inside. The host, LAN guests, mobs, dropped items, boats,
         // minecarts and other entities feed it; fishing hooks are still separate.
         scratch.standing.clear();
-        for p in self.player.iter().filter(|_| !self.spectator()) {
-            standing_feet(
-                &mut scratch.standing,
-                [p.position.x, p.position.y, p.position.z],
-                p.ground.on_ground,
-                f64::from(p.dimensions.width) / 2.0,
-            );
-        }
-        for (at, on_ground) in self.lan_guest_feet() {
-            standing_feet(&mut scratch.standing, at, on_ground, 0.3);
-        }
-        {
-            use entity::{Entity as _, entity_lists_of, for_each_entity};
-            let lists = entity_lists_of!(self);
-            for_each_entity!(lists, e => {
-                // A kind that `applyEffectsFromBlocks` never reaches says so
-                // (`sweeps_blocks_inside`); the carts, swept with the players
-                // below, say so too.
-                let at = e.position();
-                if !e.is_removed()
-                    && e.is_alive()
-                    && e.sweeps_blocks_inside()
-                    && entity_ticking(at.x.floor_i32(), at.z.floor_i32())
-                {
-                    let b = e.bounds();
-                    standing_feet(
-                        &mut scratch.standing,
-                        [at.x, at.y, at.z],
-                        e.on_ground(),
-                        (b.max_position().x - b.min_position().x) / 2.0,
-                    );
-                }
-            });
-            // AbstractArrow.applyEffectsFromBlocks reaches a trident in the
-            // ground too: it is off the box sweep only because `tick_blocks`
-            // takes a trident's blocks from its path (`arrows::blocks_inside`).
-            for t in lists.tridents {
-                let at = t.position;
-                if !t.is_removed()
-                    && t.is_alive()
-                    && entity_ticking(at.x.floor_i32(), at.z.floor_i32())
-                {
-                    let b = t.bounds();
-                    standing_feet(
-                        &mut scratch.standing,
-                        [at.x, at.y, at.z],
-                        t.on_ground,
-                        (b.max_position().x - b.min_position().x) / 2.0,
-                    );
+        // Only a big dripleaf under an entity's feet and an entity-sensing
+        // block under an entity's box act below, so with none in any loaded
+        // palette (the usual overworld) both sweeps read nothing: the
+        // answers are kept per chunk (`sensing_sections`/`dripleaf_sections`)
+        // and re-read only for chunks touched since. A global palette asks
+        // about state ids no registry holds, which `state_count` turns away.
+        let behaviours = self.res.behaviours();
+        let state_count = behaviours.table.state_count();
+        let any_dripleaf = scratch.dripleaf_sections.any(&self.world.chunks, |v| {
+            (v as usize) < state_count
+                && behaviours
+                    .data(BlockStateId(v))
+                    .is(horizon_world::level::classes::Class::BigDripleaf)
+        });
+        let any_sensing = scratch.sensing_sections.any(&self.world.chunks, |v| {
+            (v as usize) < state_count && behaviours.senses_entities(BlockStateId(v))
+        });
+        if any_dripleaf {
+            for p in self.player.iter().filter(|_| !self.spectator()) {
+                standing_feet(
+                    &mut scratch.standing,
+                    [p.position.x, p.position.y, p.position.z],
+                    p.ground.on_ground,
+                    f64::from(p.dimensions.width) / 2.0,
+                    self.own_entity_id() as u32,
+                );
+            }
+            for (at, on_ground, id) in self.lan_guest_feet() {
+                standing_feet(&mut scratch.standing, at, on_ground, 0.3, id);
+            }
+            {
+                use entity::{Entity as _, entity_lists_of, for_each_entity};
+                let lists = entity_lists_of!(self);
+                for_each_entity!(lists, e => {
+                    // A kind that `applyEffectsFromBlocks` never reaches says so
+                    // (`sweeps_blocks_inside`); the carts, swept with the players
+                    // below, say so too.
+                    let at = e.position();
+                    if !e.is_removed()
+                        && e.is_alive()
+                        && e.sweeps_blocks_inside()
+                        && entity_ticking(at.x.floor_i32(), at.z.floor_i32())
+                    {
+                        let b = e.bounds();
+                        standing_feet(
+                            &mut scratch.standing,
+                            [at.x, at.y, at.z],
+                            e.on_ground(),
+                            (b.max_position().x - b.min_position().x) / 2.0,
+                            e.id(),
+                        );
+                    }
+                });
+                // AbstractArrow.applyEffectsFromBlocks reaches a trident in the
+                // ground too: it is off the box sweep only because `tick_blocks`
+                // takes a trident's blocks from its path (`arrows::blocks_inside`).
+                for t in lists.tridents {
+                    let at = t.position;
+                    if !t.is_removed()
+                        && t.is_alive()
+                        && entity_ticking(at.x.floor_i32(), at.z.floor_i32())
+                    {
+                        let b = t.bounds();
+                        standing_feet(
+                            &mut scratch.standing,
+                            [at.x, at.y, at.z],
+                            t.on_ground,
+                            (b.max_position().x - b.min_position().x) / 2.0,
+                            t.id,
+                        );
+                    }
                 }
             }
-        }
-        for c in &self.carts {
-            let at = c.position;
-            if entity_ticking(at.x.floor_i32(), at.z.floor_i32()) {
-                standing_feet(&mut scratch.standing, [at.x, at.y, at.z], c.on_ground, 0.49);
+            for c in &self.carts {
+                let at = c.position;
+                if entity_ticking(at.x.floor_i32(), at.z.floor_i32()) {
+                    standing_feet(
+                        &mut scratch.standing,
+                        [at.x, at.y, at.z],
+                        c.on_ground,
+                        0.49,
+                        c.id,
+                    );
+                }
             }
         }
         let first_contact_drop = self.next_entity + 1;
         self.with_level(|b, level, ticks| {
             // LilyPadBlock.entityInside: a boat inside a lily pad breaks it.
             scratch.boat_cells.clear();
-            for bounds in level.boat_trigger_boxes() {
+            for (at, bounds) in level.boat_trigger_boxes_with_positions() {
+                if !entity_ticking(at.x.floor() as i32, at.z.floor() as i32) {
+                    continue;
+                }
                 let (lo, hi) = (bounds.min_position(), bounds.max_position());
                 for x in (lo.x + 1e-7).floor_i32()..=(hi.x - 1e-7).floor_i32() {
                     for y in (lo.y + 1e-7).floor_i32()..=(hi.y - 1e-7).floor_i32() {
@@ -165,36 +211,40 @@ impl Game<'_> {
                 b.boat_inside(level, ticks, pos);
             }
             // The mobs and the other entities (items, orbs, projectiles...) too.
+            // With no entity-sensing block in any loaded palette nothing they
+            // touch can act, so the boxes are not walked at all.
             scratch.touched.clear();
-            use entity::{Entity as _, for_each_entity};
-            let mut touch = |bounds: Aabb| {
-                let (lo, hi) = (bounds.min_position(), bounds.max_position());
-                for x in (lo.x + 1e-7).floor_i32()..=(hi.x - 1e-7).floor_i32() {
-                    for y in (lo.y + 1e-7).floor_i32()..=(hi.y - 1e-7).floor_i32() {
-                        for z in (lo.z + 1e-7).floor_i32()..=(hi.z - 1e-7).floor_i32() {
-                            scratch.touched.push(BlockPos::new(x, y, z));
+            if any_sensing {
+                use entity::{Entity as _, for_each_entity};
+                let mut touch = |bounds: Aabb| {
+                    let (lo, hi) = (bounds.min_position(), bounds.max_position());
+                    for x in (lo.x + 1e-7).floor_i32()..=(hi.x - 1e-7).floor_i32() {
+                        for y in (lo.y + 1e-7).floor_i32()..=(hi.y - 1e-7).floor_i32() {
+                            for z in (lo.z + 1e-7).floor_i32()..=(hi.z - 1e-7).floor_i32() {
+                                scratch.touched.push(BlockPos::new(x, y, z));
+                            }
                         }
                     }
+                };
+                for_each_entity!(level.entities(), entity => {
+                    if entity.triggers_blocks() && entity.sweeps_blocks_inside() {
+                        let at = entity.position();
+                        if entity_ticking(at.x.floor_i32(), at.z.floor_i32()) {
+                            touch(entity.bounds());
+                        }
+                    }
+                });
+                for crystal in level.crystals {
+                    touch(crystal.bounds());
                 }
-            };
-            for_each_entity!(level.entities(), entity => {
-                if entity.triggers_blocks() && entity.sweeps_blocks_inside() {
-                    let at = entity.position();
-                    if entity_ticking(at.x.floor_i32(), at.z.floor_i32()) {
-                        touch(entity.bounds());
+                for &(bounds, applies) in &level.trigger_hooks {
+                    if applies {
+                        touch(bounds);
                     }
                 }
-            });
-            for crystal in level.crystals {
-                touch(crystal.bounds());
-            }
-            for &(bounds, applies) in &level.trigger_hooks {
-                if applies {
+                for &bounds in &level.trigger_extras {
                     touch(bounds);
                 }
-            }
-            for &bounds in &level.trigger_extras {
-                touch(bounds);
             }
             for pos in scratch.inside.drain(..) {
                 b.entity_inside(level, ticks, pos);
@@ -208,8 +258,24 @@ impl Game<'_> {
             let key = |p: &BlockPos| (p.x, p.y, p.z);
             scratch.sensing.clear();
             scratch.rest.clear();
+            let bottom_y = level.world.bottom_y();
+            let top_section = level.world.layout().sections() as i32 - 1;
+            let state_count = b.table.state_count();
+            let mut memo = None;
             for pos in scratch.touched.drain(..) {
-                if b.senses_entities(level.world.block(pos.x, pos.y, pos.z)) {
+                // A section whose palette holds no sensing block holds none at
+                // `pos`: it is a rest block without reading the block. The
+                // memo asks once per chunk; the reads above changed nothing.
+                if block_may_hold(
+                    &mut scratch.sensing_sections,
+                    &level.world.chunks,
+                    bottom_y,
+                    top_section,
+                    &mut memo,
+                    pos,
+                    |v| (v as usize) < state_count && b.senses_entities(BlockStateId(v)),
+                ) && b.senses_entities(level.world.block(pos.x, pos.y, pos.z))
+                {
                     scratch.sensing.push(pos);
                 } else {
                     scratch.rest.push(pos);
@@ -243,8 +309,24 @@ impl Game<'_> {
                     break;
                 }
             }
-            for (pos, on_ground, feet_y) in scratch.standing.drain(..) {
-                b.entity_on_big_dripleaf(level, ticks, pos, on_ground, feet_y);
+            let mut memo = None;
+            for (pos, on_ground, feet_y, entity) in scratch.standing.drain(..) {
+                // As above: no big dripleaf in the section, no tilt to ask for.
+                if block_may_hold(
+                    &mut scratch.dripleaf_sections,
+                    &level.world.chunks,
+                    bottom_y,
+                    top_section,
+                    &mut memo,
+                    pos,
+                    |v| {
+                        (v as usize) < state_count
+                            && b.data(BlockStateId(v))
+                                .is(horizon_world::level::classes::Class::BigDripleaf)
+                    },
+                ) {
+                    b.entity_on_big_dripleaf(level, ticks, pos, on_ground, feet_y, entity);
+                }
             }
         });
         self.process_level_events()?;
@@ -323,6 +405,29 @@ impl Game<'_> {
                 }
                 horizon_client::spans::time("random_ticks", || {
                     for (x, z) in scratch.ticking.drain(..) {
+                        // A chunk read with no randomly ticking section, with no block
+                        // changed and no chunk loaded or unloaded since: only the
+                        // precipitation draws of `tickChunk` are left.
+                        let stamp = (
+                            level.world.revision,
+                            level.world.chunks.membership_revision(),
+                        );
+                        let pos = horizon_core::position::ChunkPos::new(x, z);
+                        let mut precipitated = false;
+                        if level.random_tick_sections.known_empty((x, z), stamp) {
+                            b.tick_chunk_precipitation(level, ticks, pos);
+                            // Precipitation may have changed a block (water to ice):
+                            // vanilla reads the sections after it, so then run the
+                            // section phase as well, without drawing precipitation again.
+                            if (
+                                level.world.revision,
+                                level.world.chunks.membership_revision(),
+                            ) == stamp
+                            {
+                                continue;
+                            }
+                            precipitated = true;
+                        }
                         // The chunk's cached sections, out of the map for this
                         // tick: asking it for the next section (below) is then
                         // no map lookup, and no chunk fetch while no block has
@@ -333,15 +438,16 @@ impl Game<'_> {
                         // that section's until a block changes; the mask itself is
                         // retained by tick_chunk_random_masked between callback asks.
                         let mut last: Option<(u64, i32, Option<i32>)> = None;
-                        let pos = horizon_core::position::ChunkPos::new(x, z);
-                        b.tick_chunk_random_masked(level, ticks, pos, |level, from| {
+                        if !precipitated {
+                            b.tick_chunk_precipitation(level, ticks, pos);
+                        }
+                        b.tick_chunk_sections_masked(level, ticks, pos, |level, from| {
                             let revision = level.world.revision;
                             if let Some((r, f, next_y)) = last
                                 && r == revision
                             {
                                 if f <= from && next_y.is_none_or(|y| from <= y) {
-                                    return next_y
-                                        .map(|y| (y, RandomTickMaskUpdate::Keep));
+                                    return next_y.map(|y| (y, RandomTickMaskUpdate::Keep));
                                 }
                                 // The next section up in a chunk no block has
                                 // changed in since it was read: the cursor's
@@ -368,7 +474,17 @@ impl Game<'_> {
                             last = Some((revision, from, next_y));
                             next.map(|(y, mask)| (y, RandomTickMaskUpdate::Replace(Some(mask))))
                         });
-                        level.random_tick_sections.put_back((x, z), cursor);
+                        if (
+                            level.world.revision,
+                            level.world.chunks.membership_revision(),
+                        ) == stamp
+                        {
+                            level
+                                .random_tick_sections
+                                .put_back_at((x, z), cursor, stamp);
+                        } else {
+                            level.random_tick_sections.put_back((x, z), cursor);
+                        }
                     }
                 });
             });
@@ -430,14 +546,21 @@ impl Game<'_> {
         if !self.tick_chunks.synchronize(&self.world.chunks) {
             return;
         }
-        // Move only the added keys out so registration can borrow all of Game.
+        // Move only the added/returned keys out so registration can borrow all of Game.
         let added = self.tick_chunks.take_added();
+        let returned = self.tick_chunks.take_returned();
         for &key in &added {
             self.register_chunk_ticks(key);
+        }
+        for &key in &returned {
+            self.register_returned_chunk_ticks(key);
         }
         for &key in self.tick_chunks.removed() {
             self.random_tick_sections.remove(&key);
             self.portals.sections.remove(&key);
+            self.tick_scratch.sensing_sections.remove(&key);
+            self.tick_scratch.dripleaf_sections.remove(&key);
+            self.end.gateway_sections.remove(&key);
             self.block_ticks
                 .remove_chunk(horizon_core::position::ChunkPos::new(key.0, key.1));
             self.block_ticks
@@ -448,11 +571,13 @@ impl Game<'_> {
             self.block_ticks
                 .moving_pistons
                 .retain(|(p, _)| (p.x >> 4, p.z >> 4) != key);
-            // Its inhabited time was saved with it (`attach_save_data`) and loads back with it
-            // (`register_chunk_ticks`); vanilla's lives in the chunk and goes with it too.
+            // Modified chunks already wrote inhabited time in `attach_save_data` and reload it in
+            // `register_chunk_ticks`; unmodified chunks drop unsaved increments, matching vanilla's
+            // `ChunkAccess.inhabitedTime` field lifetime.
             self.world.inhabited.remove(&key);
         }
         self.tick_chunks.recycle_added(added);
+        self.tick_chunks.recycle_returned(returned);
     }
 
     /// `ServerLevel.tick`: moving block entities push after entity travel.
@@ -519,24 +644,20 @@ impl Game<'_> {
         // keeps the partition below by join order even for a list edited
         // from outside.
         pistons.sort_by_key(|&(_, id)| id);
-        let mut deltas = super::piston_push::PistonDeltas::default();
+        let mut pricked = Vec::new();
         let mut next = 0;
         for (slot, joined) in geysers {
             let end = next + pistons[next..].partition_point(|&(_, id)| id < joined);
-            self.tick_piston_run(&pistons[next..end], &mut deltas);
+            self.tick_piston_run(&pistons[next..end], &mut pricked);
             next = end;
             self.launch_geyser(slot);
         }
-        self.tick_piston_run(&pistons[next..], &mut deltas);
-        self.end_piston_pushes(deltas);
+        self.tick_piston_run(&pistons[next..], &mut pricked);
+        self.hurt_cactus_pricked_vehicles(pricked);
     }
 
     /// The moving pistons in `run`, in order, then the pushes they asked for.
-    fn tick_piston_run(
-        &mut self,
-        run: &[(BlockPos, u64)],
-        deltas: &mut super::piston_push::PistonDeltas,
-    ) {
+    fn tick_piston_run(&mut self, run: &[(BlockPos, u64)], pricked: &mut Vec<u32>) {
         if run.is_empty() {
             return;
         }
@@ -546,7 +667,7 @@ impl Game<'_> {
             }
         });
         let pushes = std::mem::take(&mut self.block_ticks.piston_pushes);
-        self.push_piston_entities_in(pushes, deltas);
+        self.push_piston_entities_in(pushes, pricked);
     }
 
     fn finish_moving_pistons(&mut self) -> Result<()> {
@@ -561,20 +682,25 @@ impl Game<'_> {
     /// the side effects of each (a shrieker summoning a warden, drops, game
     /// events) happen before the next tick runs, as they do inline in vanilla.
     pub(super) fn tick_scheduled(&mut self) -> Result<()> {
-        for fluids in [false, true] {
-            let mut laps = horizon_client::spans::laps();
-            let name = if fluids { "tb_fluids" } else { "tb_scheduled" };
-            if !self.with_level(|b, level, ticks| b.scheduled_begin(level, ticks, fluids)) {
-                laps.lap(name);
-                continue;
-            }
+        let mut laps = horizon_client::spans::laps();
+        // An empty collection would build three level views (begin, step,
+        // finish), each listing the players. Keep the normal path if
+        // flushing pending work could run callbacks.
+        if self.block_ticks.blocks.can_skip_tick(self.world.game_time)
+            && self.level_events.is_empty()
+            && self.spill.is_empty()
+            && self.creatures.lan_particles.is_empty()
+            && self.creatures.lan_sounds.is_empty()
+        {
+            self.skip_level_call();
+        } else if self.with_level(|b, level, ticks| b.scheduled_begin(level, ticks, false)) {
             loop {
                 // Due ticks run against one level while each leaves nothing for
                 // the game to apply (level events, spilled items or orbs): the
                 // next one would see the same level built again.
                 let more = self.with_level(|b, level, ticks| {
                     loop {
-                        let more = b.scheduled_step(level, ticks, fluids);
+                        let more = b.scheduled_step(level, ticks, false);
                         if !more || !level.events.is_empty() || !level.spill.is_empty() {
                             break more;
                         }
@@ -587,9 +713,11 @@ impl Game<'_> {
                     break;
                 }
             }
-            self.with_level(|b, _, ticks| b.scheduled_finish(ticks, fluids));
-            laps.lap(name);
+            self.with_level(|b, _, ticks| b.scheduled_finish(ticks, false));
         }
+        laps.lap("tb_scheduled");
+        self.tick_scheduled_fluids()?;
+        laps.lap("tb_fluids");
         self.sync_dirty_tick_chunks();
         Ok(())
     }
@@ -612,23 +740,58 @@ impl Game<'_> {
     }
 }
 
+/// Whether the section holding `pos` may hold a state `pred` matches, by its
+/// palette (unused entries included). `memo` keeps the last chunk's mask:
+/// the sweeps ask about neighbouring blocks of one entity after another, and
+/// nothing is written between the asks of one sweep, so a memoised chunk
+/// cannot have changed under it.
+fn block_may_hold(
+    cache: &mut horizon_client::portal_sections::PortalSections,
+    chunks: &horizon_client::chunk_map::ChunkMap,
+    bottom_y: i32,
+    top_section: i32,
+    memo: &mut Option<((i32, i32), horizon_client::section_mask::SectionMask)>,
+    pos: BlockPos,
+    mut pred: impl FnMut(u32) -> bool,
+) -> bool {
+    let section = (pos.y - bottom_y) >> 4;
+    if !(0..=top_section).contains(&section) {
+        return false;
+    }
+    let key = (pos.x >> 4, pos.z >> 4);
+    let mask = match *memo {
+        Some((held, mask)) if held == key => mask,
+        _ => {
+            let mask = chunks
+                .get(&key)
+                .map_or(horizon_client::section_mask::SectionMask::EMPTY, |chunk| {
+                    cache.get(key, chunk, &mut pred)
+                });
+            *memo = Some((key, mask));
+            mask
+        }
+    };
+    mask.contains(section as usize)
+}
+
 /// The blocks the feet layer of an entity centred at `at` and `w` wide is
 /// inside, with whether it stands on the ground and how high its feet are:
-/// what `BigDripleafBlock.canEntityTilt` reads. Vanilla's `checkInsideBlocks`
+/// what `BigDripleafBlock.canEntityTilt` reads, and its id `entity`. Vanilla's `checkInsideBlocks`
 /// sweeps the whole deflated box, but `canEntityTilt` needs the feet above the
 /// leaf's 0.6875 and a box starts at its feet, so only a leaf in the feet
 /// layer can pass it.
 pub(in crate::game) fn standing_feet(
-    out: &mut Vec<(BlockPos, bool, f64)>,
+    out: &mut Vec<(BlockPos, bool, f64, u32)>,
     at: [f64; 3],
     on_ground: bool,
     w: f64,
+    entity: u32,
 ) {
     let epsilon = f64::from(1.0e-5_f32);
     let y = (at[1] + epsilon).floor_i32();
     for x in (at[0] - w + epsilon).floor_i32()..=(at[0] + w - epsilon).floor_i32() {
         for z in (at[2] - w + epsilon).floor_i32()..=(at[2] + w - epsilon).floor_i32() {
-            out.push((BlockPos::new(x, y, z), on_ground, at[1]));
+            out.push((BlockPos::new(x, y, z), on_ground, at[1], entity));
         }
     }
 }
@@ -701,3 +864,7 @@ mod tests {
         });
     }
 }
+
+#[cfg(test)]
+#[path = "tests/entity_inside_tests.rs"]
+mod entity_inside_tests;

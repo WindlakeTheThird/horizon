@@ -4,15 +4,17 @@ use crate::manifest::{POST_SCALES, Stage};
 use serde::Deserialize;
 
 /// `[[resource]]` entries a pack may declare.
-pub const MAX_RESOURCES: usize = 16;
-/// `[[before_world]]` entries a pack may declare.
-pub const MAX_BEFORE_WORLD: usize = 4;
+pub const MAX_RESOURCES: usize = 32;
+/// `[[before_world]]` entries a pack may declare: as many as compute `[[post]]` entries.
+pub const MAX_BEFORE_WORLD: usize = 8;
 /// `[[post]]` entries with `compute = true` a pack may declare.
 pub const MAX_COMPUTE_POST: usize = 8;
-/// The bytes of every buffer of a pack together, per view.
-pub const MAX_BUFFER_BYTES: u64 = 32 << 20;
-/// The bytes of every fixed-size kept texture of a pack together, both versions counted: as
-/// much as its buffers, so a trail, a cache or a lookup table can be a texture, not a buffer.
+/// The bytes of every buffer of a pack together, per view: a fixed number, since the manifest
+/// is checked without a device. The game refuses a buffer past the device's largest storage
+/// binding, and a pack whose resources don't fit in video memory, when it loads the pack.
+pub const MAX_BUFFER_BYTES: u64 = 256 << 20;
+/// The bytes of every fixed-size kept texture of a pack together, both versions counted: enough
+/// that a trail, a cache or a lookup table can be a texture, not a buffer.
 pub const MAX_FIXED_TEXTURE_BYTES: u64 = 32 << 20;
 /// A workgroup's largest size along each axis, and its invocations: wgpu's default limits,
 /// which every device with compute has.
@@ -74,15 +76,18 @@ pub enum Element {
     U32,
     AtomicU32,
     F32,
+    /// Added to by many invocations at once, through the functions of `float_atomic_names`.
+    AtomicF32,
     Vec4U32,
     Vec4F32,
 }
 
 impl Element {
-    pub const ALL: [Element; 5] = [
+    pub const ALL: [Element; 6] = [
         Element::U32,
         Element::AtomicU32,
         Element::F32,
+        Element::AtomicF32,
         Element::Vec4U32,
         Element::Vec4F32,
     ];
@@ -93,6 +98,7 @@ impl Element {
             Element::U32 => "u32",
             Element::AtomicU32 => "atomic<u32>",
             Element::F32 => "f32",
+            Element::AtomicF32 => "atomic<f32>",
             Element::Vec4U32 => "vec4<u32>",
             Element::Vec4F32 => "vec4<f32>",
         }
@@ -100,7 +106,7 @@ impl Element {
 
     pub const fn bytes(self) -> u64 {
         match self {
-            Element::U32 | Element::AtomicU32 | Element::F32 => 4,
+            Element::U32 | Element::AtomicU32 | Element::F32 | Element::AtomicF32 => 4,
             Element::Vec4U32 | Element::Vec4F32 => 16,
         }
     }
@@ -176,11 +182,37 @@ pub struct Resource {
     pub name: String,
     pub shape: Shape,
     pub keep: Keep,
+    /// 0.2: the option that must not be 0 for the resource to be allocated; while it is 0
+    /// the resource keeps its binding slot with no backing GPU allocation (`switched`).
+    pub option: Option<String>,
+}
+
+/// What a pass that writes the `atomic<f32>` buffer `name` calls to add to a value, read it and
+/// set it.
+pub fn float_atomic_names(name: &str) -> [String; 3] {
+    ["add", "load", "store"].map(|f| format!("{name}_{f}"))
 }
 
 impl Resource {
     pub fn is_texture(&self) -> bool {
         !matches!(self.shape, Shape::Buffer { .. })
+    }
+
+    pub fn is_float_atomic(&self) -> bool {
+        let element = match self.shape {
+            Shape::Buffer { element, .. } => Some(element),
+            _ => None,
+        };
+        element == Some(Element::AtomicF32)
+    }
+
+    /// The WGSL names it takes: its own, its `_previous`, and `float_atomic_names`.
+    pub fn names(&self) -> Vec<String> {
+        let mut names = vec![self.name.clone(), format!("{}_previous", self.name)];
+        if self.is_float_atomic() {
+            names.extend(float_atomic_names(&self.name));
+        }
+        names
     }
 
     /// A texture's format; none for a buffer.
@@ -245,6 +277,7 @@ pub(crate) struct RawResource {
     size: Option<[u32; 2]>,
     scale: Option<f32>,
     keep: String,
+    option: Option<String>,
 }
 
 fn keep(value: &str) -> Result<Keep, String> {
@@ -259,12 +292,24 @@ fn resource(
     r: RawResource,
     ray_tracing: Option<&crate::manifest::RayTracing>,
     motion: bool,
+    surface_material: bool,
+    surface_albedo: bool,
+    hand_mask: bool,
 ) -> Result<Resource, String> {
     let name = &r.name;
     let previous = format!("{name}_previous");
     // WGSL's own functions and types too: a global by such a name hides them from the prelude.
     let builtin = |n: &str| naga::keywords::wgsl::BUILTIN_IDENTIFIERS.contains(&n);
-    let free = |n: &str| !crate::manifest::taken(n, ray_tracing, motion) && !builtin(n);
+    let free = |n: &str| {
+        !crate::manifest::taken(
+            n,
+            ray_tracing,
+            motion,
+            surface_material,
+            surface_albedo,
+            hand_mask,
+        ) && !builtin(n)
+    };
     if !crate::manifest::target_name(name) || !free(name) || !free(&previous) {
         return Err(format!(
             "resource {name:?} is not a free WGSL name ([a-z][a-z0-9_]*, at most 32, and \
@@ -288,13 +333,20 @@ fn resource(
                 .ok_or_else(|| fail("needs an `element`".into()))?;
             let Some(element) = Element::ALL.into_iter().find(|e| e.wgsl() == element) else {
                 return Err(fail(format!(
-                    "element {element:?}: u32, atomic<u32>, f32, vec4<u32> or vec4<f32>"
+                    "element {element:?}: u32, atomic<u32>, f32, atomic<f32>, vec4<u32> or \
+                     vec4<f32>"
                 )));
             };
             if bytes == 0 || bytes % element.bytes() != 0 {
                 return Err(fail(format!(
                     "buffer = {bytes}: a whole number of {element}s, at least one",
                     element = element.wgsl()
+                )));
+            }
+            let taken = |n: &&String| element == Element::AtomicF32 && !free(n);
+            if let Some(helper) = float_atomic_names(name).iter().find(taken) {
+                return Err(fail(format!(
+                    "{helper:?}, a function of an atomic<f32> buffer, is not a free WGSL name"
                 )));
             }
             Shape::Buffer { bytes, element }
@@ -335,7 +387,21 @@ fn resource(
         name: r.name,
         shape,
         keep,
+        option: r.option,
     })
+}
+
+/// Inactive resources keep their binding slot, but have no backing allocation.
+/// A zero-byte buffer is reserved for this runtime state.
+pub fn switched(r: &Resource, on: bool) -> Shape {
+    if on {
+        r.shape
+    } else {
+        Shape::Buffer {
+            element: Element::U32,
+            bytes: 0,
+        }
+    }
 }
 
 /// The invocations a compute entry of a valid shape runs, as whole workgroups (every invocation
@@ -450,6 +516,20 @@ fn access(s: &Stage, resources: &[Resource]) -> Result<(), String> {
             s.file
         ));
     }
+    for r in resources {
+        if let Some(option) = &r.option
+            && s.option.as_ref() != Some(option)
+            && (s.reads.contains(&r.name)
+                || r.is_texture() && s.reads.contains(&format!("{}_previous", r.name))
+                || s.writes.contains(&r.name)
+                || s.output.as_ref() == Some(&r.name))
+        {
+            return Err(format!(
+                "{}: resource {:?} requires the pass to use option {option:?}",
+                s.file, r.name
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -498,6 +578,9 @@ pub(crate) fn check(
     post: &[Stage],
     ray_tracing: Option<&crate::manifest::RayTracing>,
     motion: bool,
+    surface_material: bool,
+    surface_albedo: bool,
+    hand_mask: bool,
     resets: Vec<(String, String)>,
 ) -> Result<Kept, String> {
     if raw.len() > MAX_RESOURCES {
@@ -508,14 +591,19 @@ pub(crate) fn check(
     }
     let mut resources: Vec<Resource> = Vec::new();
     for r in raw {
-        let r = resource(r, ray_tracing, motion)?;
-        let clash = |o: &Resource| {
-            [&o.name, &format!("{}_previous", o.name)].contains(&&r.name)
-                || format!("{}_previous", r.name) == o.name
-        };
+        let r = resource(
+            r,
+            ray_tracing,
+            motion,
+            surface_material,
+            surface_albedo,
+            hand_mask,
+        )?;
+        let names = r.names();
+        let clash = |o: &Resource| o.names().iter().any(|n| names.contains(n));
         if resources.iter().any(clash) {
             return Err(format!(
-                "resource {:?} is declared twice, or as another's _previous",
+                "resource {:?} is declared twice, or as another's _previous or atomic<f32> function",
                 r.name
             ));
         }

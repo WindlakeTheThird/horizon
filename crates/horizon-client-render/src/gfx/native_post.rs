@@ -10,7 +10,10 @@ use glam::{Mat4, Vec3};
 use horizon_shader_api::{
     Frame as FrameInputs, Primaries, StageKind,
     check::CheckedStage,
-    stages::{GROUP, POST_OPAQUE_COLOR_BINDING, POST_OPAQUE_DEPTH_BINDING},
+    stages::{
+        GROUP, POST_ALBEDO_BINDING, POST_HAND_MASK_BINDING, POST_OPAQUE_COLOR_BINDING,
+        POST_OPAQUE_DEPTH_BINDING,
+    },
 };
 
 use super::{Frame, external::OpaqueCopy};
@@ -245,6 +248,7 @@ fn intermediate(device: &wgpu::Device, label: &str, size: [u32; 2]) -> wgpu::Tex
             format: INTERMEDIATE,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         })
         .create_view(&Default::default())
 }
@@ -264,8 +268,13 @@ struct Display {
     picture: Option<([u32; 2], wgpu::TextureView)>,
 }
 
-/// The world's colour and depth views a set of bind groups was made for.
-type WorldViews = (wgpu::TextureView, wgpu::TextureView, wgpu::TextureView);
+/// The world's colour, depth, surface and albedo views a set of bind groups was made for.
+type WorldViews = (
+    wgpu::TextureView,
+    wgpu::TextureView,
+    wgpu::TextureView,
+    wgpu::TextureView,
+);
 
 /// Where a post pass draws.
 #[derive(Clone, Copy, PartialEq)]
@@ -331,6 +340,8 @@ pub struct NativePost {
     frame: wgpu::Buffer,
     /// The depth and color before translucent terrain, for a pack with `post_opaque`.
     opaque: Option<(wgpu::TextureView, wgpu::TextureView)>,
+    /// `[entity] hand = "scene"`: the mask of pixels the first-person hand drew (`hand_mask`).
+    hand_mask: Option<wgpu::TextureView>,
     linear: wgpu::Sampler,
     nearest: wgpu::Sampler,
     /// Two targets of the world's size, written in turn (none with a single pass).
@@ -369,6 +380,16 @@ pub struct NativeFrame {
     /// The solid terrain's second target, the post stage's `scene_surface`.
     surface: wgpu::Texture,
     pub surface_view: wgpu::TextureView,
+    /// The solid terrain's albedo target, the post stage's `scene_albedo`: `[material]
+    /// surface_albedo`'s, else a 1×1 blank the binding reads.
+    albedo: wgpu::Texture,
+    pub albedo_view: wgpu::TextureView,
+    /// `[entity] hand = "scene"`: the mask of pixels the hand drew, else a 1×1 blank.
+    hand_mask: wgpu::Texture,
+    pub hand_mask_view: wgpu::TextureView,
+    /// `[entity] hand = "scene"`: dedicated reversed-Z depth buffer so `scene_depth` stays intact.
+    hand_depth: wgpu::Texture,
+    pub hand_depth_view: wgpu::TextureView,
     pub(super) buffer: wgpu::Buffer,
     /// Group 3 of the sky and material stages, and its entries (a material stage that traces
     /// joins them with the scene's).
@@ -414,12 +435,21 @@ pub struct NativeFrame {
     /// Whether the pack's material reads `reflection` (`NativePack::new`): else no mirror
     /// is drawn and `has_reflection` stays 0.
     pub reflects: bool,
+    /// Whether the water mirror draws at full world resolution (`[reflection] scale = 1`).
+    pub reflection_full: bool,
+    /// The device's `max_texture_dimension_2d`, for clamping `frame.reflection_resolution`.
+    max_texture_dimension_2d: u32,
+    /// Whether the device adds to `atomic<f32>` buffers itself: `frame.has_float_atomics`.
+    float_atomics: bool,
     /// Whether the pack's material reads `opaque_depth` or `opaque_color`
     /// (`NativePack::new`): else they stay 1×1 and unwritten, and the world pass doesn't break
     /// before translucent terrain to copy them.
     pub reads_opaque: bool,
     /// Last frame's view-projection, camera, time and jitter (`write`).
     last: Option<LastFrame>,
+    /// Recent seconds between frames under the wall clock (`eased_frame_gap`), 0 before the
+    /// second frame and after a reset.
+    frame_gap: f32,
     /// The eased eye light (block, sky) and being in water and lava (`write`); NaN until the
     /// first frame sets them.
     eye: [f32; 4],
@@ -428,6 +458,7 @@ pub struct NativeFrame {
     pub(super) ray_distance: Option<f32>,
     /// `frame.full_lightmap`, set before `write` from this frame's lightmap (`full_lightmap`).
     pub(super) full_lightmap: [f32; 3],
+    pub(super) sprite_materials: std::collections::HashMap<u32, u32>,
     /// `frame.jitter`, set before `write` from the world's jitter this frame.
     pub(super) jitter: [f32; 2],
     /// The lens the world is drawn with this frame (`FrameStart::projection`), set before
@@ -491,6 +522,7 @@ fn copy_target(
             | wgpu::TextureUsages::COPY_DST
             | wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     })
 }
 
@@ -508,19 +540,29 @@ fn frame_entry(visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
-/// The size of the water mirror for a world of `size`: half of it, its longer side at most
+/// The size of the water mirror for a world of `size`: half of it with its longer side at most
 /// `MIRROR_MAX` (a supersampled world's mirror would cost as much as the world itself, and the
-/// waves blur it anyway).
-pub fn reflection_size(size: [u32; 2]) -> [u32; 2] {
-    let half = size.map(|s| s.div_ceil(2).max(1));
-    let long = half[0].max(half[1]);
-    if long <= MIRROR_MAX {
-        return half;
+/// waves blur it anyway), or the world's full size when `full` is true (`[reflection] scale = 1`),
+/// in both cases capped at `max_side` (the device's `max_texture_dimension_2d`).
+pub fn reflection_size(size: [u32; 2], full: bool, max_side: u32) -> [u32; 2] {
+    let target = if full {
+        size.map(|s| s.max(1))
+    } else {
+        size.map(|s| s.div_ceil(2).max(1))
+    };
+    let cap = if full {
+        max_side.max(1)
+    } else {
+        MIRROR_MAX.min(max_side.max(1))
+    };
+    let long = target[0].max(target[1]);
+    if long <= cap {
+        return target;
     }
-    half.map(|s| ((u64::from(s) * u64::from(MIRROR_MAX)).div_ceil(u64::from(long)) as u32).max(1))
+    target.map(|s| ((u64::from(s) * u64::from(cap)).div_ceil(u64::from(long)) as u32).max(1))
 }
 
-/// The longest side of the water mirror, in pixels: half of a 4K world at 100%.
+/// The longest side of the half-resolution water mirror, in pixels: half of a 4K world at 100%.
 const MIRROR_MAX: u32 = 1920;
 
 #[cfg(test)]
@@ -529,18 +571,53 @@ mod reflection_size_tests {
 
     #[test]
     fn the_mirror_is_half_the_world_up_to_1920_on_its_long_side() {
-        assert_eq!(reflection_size([3840, 2160]), [1920, 1080]);
-        assert_eq!(reflection_size([1921, 1081]), [961, 541]);
+        assert_eq!(reflection_size([3840, 2160], false, 8192), [1920, 1080]);
+        assert_eq!(reflection_size([1921, 1081], false, 8192), [961, 541]);
         // a world at 200% of a 4K window: the mirror stays at half of 4K
-        assert_eq!(reflection_size([7680, 4320]), [1920, 1080]);
+        assert_eq!(reflection_size([7680, 4320], false, 8192), [1920, 1080]);
         // a tall window caps its height
-        assert_eq!(reflection_size([2000, 8000]), [480, 1920]);
-        assert_eq!(reflection_size([0, 0]), [1, 1]);
+        assert_eq!(reflection_size([2000, 8000], false, 8192), [480, 1920]);
+        assert_eq!(reflection_size([0, 0], false, 8192), [1, 1]);
+        // a device limit below MIRROR_MAX still clamps safely
+        assert_eq!(reflection_size([3840, 2160], false, 1024), [1024, 576]);
+    }
+
+    #[test]
+    fn full_scale_mirror_keeps_world_size_up_to_device_limit() {
+        assert_eq!(reflection_size([1920, 1080], true, 8192), [1920, 1080]);
+        assert_eq!(reflection_size([2560, 1440], true, 8192), [2560, 1440]);
+        assert_eq!(reflection_size([3840, 2160], true, 8192), [3840, 2160]);
+        assert_eq!(reflection_size([10000, 5000], true, 8192), [8192, 4096]);
+        assert_eq!(reflection_size([5000, 10000], true, 8192), [4096, 8192]);
+        assert_eq!(reflection_size([0, 0], true, 8192), [1, 1]);
+        assert_eq!(reflection_size([3840, 2160], true, 0), [1, 1]);
     }
 }
 
-/// Seconds between frames past which the last one is forgotten (`NativeFrame::write`).
+/// Seconds between frames past which the last one is forgotten (`NativeFrame::write`), on a
+/// renderer drawing at least 8 frames a second.
 const MAX_FRAME_GAP: f32 = 0.5;
+
+/// A slower renderer forgets the last frame only after this many of its recent frame times:
+/// on a software renderer at 1 fps every frame comes over half a second after the last.
+const PAUSE_FRAMES: f32 = 4.0;
+
+/// How far one frame moves the recent frame time toward its own gap.
+const FRAME_GAP_EASE: f32 = 0.5;
+
+/// Seconds after which a frame no longer follows the last one, for a recent frame time of
+/// `recent` seconds: at least half a second and at least four recent frame times.
+fn pause_gap(recent: f32) -> f32 {
+    MAX_FRAME_GAP.max(PAUSE_FRAMES * recent)
+}
+
+/// The recent frame time `recent` eased toward a frame's `gap`. A gap counts as at most twice
+/// the pause gap: a pause hides the next one only for a few frames, and a renderer that turned
+/// slow is followed after its first slow frame.
+fn eased_frame_gap(recent: f32, gap: f32) -> f32 {
+    let sample = gap.min(2.0 * pause_gap(recent));
+    recent + (sample - recent) * FRAME_GAP_EASE
+}
 
 /// `value` moved toward `target` over `dt` seconds by a half-life in seconds; a NaN `value`
 /// (the first frame) starts at `target`.
@@ -614,6 +691,12 @@ impl NativeFrame {
         })?;
         let surface = surface_target(device, [1, 1]);
         let surface_view = surface.create_view(&Default::default());
+        let albedo = albedo_target(device, [1, 1]);
+        let albedo_view = albedo.create_view(&Default::default());
+        let hand_mask = hand_mask_target(device, [1, 1]);
+        let hand_mask_view = hand_mask.create_view(&Default::default());
+        let hand_depth = hand_depth_target(device, [1, 1]);
+        let hand_depth_view = hand_depth.create_view(&Default::default());
         let opaque_depth = depth_copy(device, [1, 1]);
         let opaque_color = color_copy(device, [1, 1]);
         let blank = copy_target(
@@ -654,6 +737,7 @@ impl NativeFrame {
                     format: wgpu::TextureFormat::Rgba8Unorm,
                     usage: wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 });
                 [array_view(&blank), array_view(&blank)]
             }
@@ -683,6 +767,12 @@ impl NativeFrame {
             group,
             surface,
             surface_view,
+            albedo,
+            albedo_view,
+            hand_mask,
+            hand_mask_view,
+            hand_depth,
+            hand_depth_view,
             opaque_depth,
             opaque_color,
             reflection: blank.clone(),
@@ -695,15 +785,20 @@ impl NativeFrame {
             shadow_keepable: false,
             moon_period: None,
             reflects: false,
+            reflection_full: false,
+            max_texture_dimension_2d: device.limits().max_texture_dimension_2d,
+            float_atomics: kept::float_atomics(device),
             reads_opaque: false,
             linear,
             decoder: Decoder::new(device, linear),
             mirror_decoder: None,
             mirror: None,
             last: None,
+            frame_gap: 0.0,
             eye: [f32::NAN; 4],
             ray_distance: None,
             full_lightmap: [0.0; 3],
+            sprite_materials: Default::default(),
             jitter: [0.0; 2],
             lens: Mat4::IDENTITY,
             epochs: None,
@@ -958,6 +1053,44 @@ impl NativeFrame {
         }
     }
 
+    /// Sizes the albedo target to the world's size.
+    pub fn fit_albedo(&mut self, device: &wgpu::Device, size: [u32; 2]) {
+        if [self.albedo.width(), self.albedo.height()] != size
+            && let Some(albedo) =
+                super::frame_targets::made(device, super::frame_targets::Kind::Pack, || {
+                    albedo_target(device, size)
+                })
+        {
+            self.albedo_view = albedo.create_view(&Default::default());
+            self.albedo = albedo;
+        }
+    }
+
+    /// Sizes the scene hand's mask and dedicated depth buffer; returns whether `hand_mask_view` changed.
+    pub fn fit_hand_targets(&mut self, device: &wgpu::Device, size: [u32; 2]) -> bool {
+        let mut changed = false;
+        if [self.hand_mask.width(), self.hand_mask.height()] != size
+            && let Some(mask) =
+                super::frame_targets::made(device, super::frame_targets::Kind::Pack, || {
+                    hand_mask_target(device, size)
+                })
+        {
+            self.hand_mask_view = mask.create_view(&Default::default());
+            self.hand_mask = mask;
+            changed = true;
+        }
+        if [self.hand_depth.width(), self.hand_depth.height()] != size
+            && let Some(depth) =
+                super::frame_targets::made(device, super::frame_targets::Kind::Pack, || {
+                    hand_depth_target(device, size)
+                })
+        {
+            self.hand_depth_view = depth.create_view(&Default::default());
+            self.hand_depth = depth;
+        }
+        changed
+    }
+
     /// Binds `view` as this frame's `reflection` (`None`: the blank). The mirror is drawn
     /// before the stages read it.
     pub fn set_reflection(&mut self, device: &wgpu::Device, view: Option<&wgpu::TextureView>) {
@@ -1008,6 +1141,7 @@ impl NativeFrame {
                         format: wgpu::TextureFormat::Rgba8Unorm,
                         usage: wgpu::TextureUsages::TEXTURE_BINDING,
                         view_formats: &[],
+                        texture_binding_view_dimension: None,
                     },
                     wgpu::util::TextureDataOrder::LayerMajor,
                     &defaults[kind],
@@ -1097,7 +1231,14 @@ impl NativeFrame {
         inputs.wetness = self.wetness.0;
         self.shadow_view_proj = inputs.shadow_view_proj;
         inputs.full_lightmap = self.full_lightmap;
+        inputs.selected_block_material = frame
+            .pack
+            .selected_block
+            .and_then(|(_, layer)| layer)
+            .and_then(|layer| self.sprite_materials.get(&layer).copied())
+            .unwrap_or(0);
         inputs.jitter = self.jitter;
+        inputs.has_float_atomics = u32::from(self.float_atomics);
         if let Some(distance) = self.ray_distance {
             (inputs.has_ray_tracing, inputs.ray_distance) = (1, distance);
         }
@@ -1113,15 +1254,24 @@ impl NativeFrame {
         if !self.reflects {
             inputs.has_reflection = 0;
         }
+        inputs.reflection_resolution =
+            reflection_size(size, self.reflection_full, self.max_texture_dimension_2d)
+                .map(|s| s as f32);
         let view_proj = (Mat4::from_cols_array_2d(&inputs.projection)
             * Mat4::from_cols_array_2d(&inputs.view))
         .to_cols_array_2d();
         inputs.previous_view_projection = view_proj;
         let (last, mut paused) = (self.last, false);
         // `write` skips title frames, so a gap means a pause or another world: the frame
-        // before says nothing about this one, and the eased values start over.
-        // A scripted clock's frames follow each other however long one takes to draw.
-        match carried(self.last, now, timing.is_some()) {
+        // before says nothing about this one, and the eased values start over. A gap is
+        // measured against the recent frame time, so a slow renderer's frames still follow
+        // each other. A scripted clock's frames follow each other however long one takes to
+        // draw.
+        let gap_limit = pause_gap(self.frame_gap);
+        if let (Some((_, _, time, _)), None) = (last, timing) {
+            self.frame_gap = eased_frame_gap(self.frame_gap, (now - time).as_secs_f32());
+        }
+        match carried(self.last, now, timing.is_some(), gap_limit) {
             Some((previous, camera, time, jitter)) => {
                 inputs.previous_view_projection = previous;
                 inputs.previous_jitter = jitter;
@@ -1171,6 +1321,7 @@ impl NativeFrame {
             epochs.note(horizon_shader_api::kept::REASON_RESET);
         }
         self.last = None;
+        self.frame_gap = 0.0;
         self.frames = 0;
         self.wetness = (0.0, None);
         self.start = std::time::Instant::now();
@@ -1181,10 +1332,15 @@ impl NativeFrame {
 type LastFrame = ([[f32; 4]; 4], glam::DVec3, std::time::Instant, [f32; 2]);
 
 /// `last` where it carries over into a frame drawn at `now`: always under a scripted clock,
-/// else when it was drawn less than `MAX_FRAME_GAP` before. Without it the frame's
-/// `previous_view_projection` is its own and `previous_jitter` zero, as after a reset.
-fn carried(last: Option<LastFrame>, now: std::time::Instant, scripted: bool) -> Option<LastFrame> {
-    last.filter(|&(_, _, time, _)| scripted || (now - time).as_secs_f32() < MAX_FRAME_GAP)
+/// else when it was drawn less than `gap_limit` seconds before (`pause_gap`). Without it the
+/// frame's `previous_view_projection` is its own and `previous_jitter` zero, as after a reset.
+fn carried(
+    last: Option<LastFrame>,
+    now: std::time::Instant,
+    scripted: bool,
+    gap_limit: f32,
+) -> Option<LastFrame> {
+    last.filter(|&(_, _, time, _)| scripted || (now - time).as_secs_f32() < gap_limit)
 }
 
 /// The option values of `constants` that `module` declares as overrides (wgpu refuses others).
@@ -1218,6 +1374,67 @@ fn surface_target(device: &wgpu::Device, size: [u32; 2]) -> wgpu::Texture {
         dimension: wgpu::TextureDimension::D2,
         format: super::native_material::SURFACE_FORMAT,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    })
+}
+
+/// Format of `[entity] hand = "scene"`'s `hand_mask` texture (`1.0` on hand pixels, `0.0` elsewhere).
+pub const HAND_MASK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
+
+/// The scene hand's pixel mask (`[entity] hand = "scene"`).
+fn hand_mask_target(device: &wgpu::Device, size: [u32; 2]) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("Native shader pack hand mask"),
+        size: wgpu::Extent3d {
+            width: size[0],
+            height: size[1],
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: HAND_MASK_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        texture_binding_view_dimension: None,
+        view_formats: &[],
+    })
+}
+
+/// The scene hand's dedicated reversed-Z depth buffer (`[entity] hand = "scene"`).
+fn hand_depth_target(device: &wgpu::Device, size: [u32; 2]) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("Native shader pack hand depth"),
+        size: wgpu::Extent3d {
+            width: size[0],
+            height: size[1],
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth32Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        texture_binding_view_dimension: None,
+        view_formats: &[],
+    })
+}
+
+/// The solid terrain's albedo target of `size`, drawn and read (`[material] surface_albedo`).
+fn albedo_target(device: &wgpu::Device, size: [u32; 2]) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("Native shader pack albedo"),
+        size: wgpu::Extent3d {
+            width: size[0],
+            height: size[1],
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: super::native_material::ALBEDO_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        texture_binding_view_dimension: None,
         view_formats: &[],
     })
 }
@@ -1346,7 +1563,6 @@ impl NativePost {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn new_cancellable(
         device: &wgpu::Device,
         stages: Vec<CheckedStage>,
@@ -1360,7 +1576,7 @@ impl NativePost {
         use super::native_pack::BuildError;
         use std::sync::atomic::Ordering;
         let targets = manifest.post_targets();
-        let plan = plan(&kept::outputs(manifest, &targets));
+        let plan = plan(&kept::outputs(manifest, &targets, constants));
         let float = wgpu::TextureSampleType::Float { filterable: true };
         let mut entries = vec![
             frame_entry(wgpu::ShaderStages::FRAGMENT),
@@ -1375,11 +1591,20 @@ impl NativePost {
             texture_entry(10, float),
             texture_entry(11, wgpu::TextureSampleType::Uint),
         ];
+        if manifest.surface_albedo {
+            entries.push(texture_entry(
+                POST_ALBEDO_BINDING,
+                wgpu::TextureSampleType::Uint,
+            ));
+        }
         if manifest.post_opaque {
             entries.extend([
                 texture_entry(POST_OPAQUE_DEPTH_BINDING, wgpu::TextureSampleType::Depth),
                 texture_entry(POST_OPAQUE_COLOR_BINDING, float),
             ]);
+        }
+        if manifest.entity_hand == horizon_shader_api::Hand::Scene {
+            entries.push(texture_entry(POST_HAND_MASK_BINDING, float));
         }
         entries.extend(pack_texture_entries(&frame.textures));
         entries
@@ -1465,6 +1690,8 @@ impl NativePost {
             textures: frame.textures.clone(),
             frame: frame.buffer.clone(),
             opaque: manifest.post_opaque.then(|| frame.opaque_views()),
+            hand_mask: (manifest.entity_hand == horizon_shader_api::Hand::Scene)
+                .then(|| frame.hand_mask_view.clone()),
             shadow: (
                 frame.shadow_map.view.clone(),
                 frame.shadow_map.sampler.clone(),
@@ -1527,6 +1754,14 @@ impl NativePost {
         }
     }
 
+    /// The scene hand's mask was resized. Drop post groups which still bind the old view.
+    pub(super) fn refresh_hand_mask(&mut self, frame: &NativeFrame) {
+        if self.hand_mask.is_some() {
+            self.hand_mask = Some(frame.hand_mask_view.clone());
+            self.groups = None;
+        }
+    }
+
     /// Makes what the chain draws into and its groups (`make`), where they are missing or of
     /// another size. Without the video memory for them, all of it is dropped and the chain draws
     /// nothing this frame: kept, a texture that found no room would leave its groups invalid, and
@@ -1534,7 +1769,12 @@ impl NativePost {
     fn prepare(
         &mut self,
         device: &wgpu::Device,
-        world: (&wgpu::TextureView, &wgpu::TextureView, &wgpu::TextureView),
+        world: (
+            &wgpu::TextureView,
+            &wgpu::TextureView,
+            &wgpu::TextureView,
+            &wgpu::TextureView,
+        ),
         size: [u32; 2],
         display: [u32; 2],
         window: [u32; 2],
@@ -1552,7 +1792,12 @@ impl NativePost {
     fn make(
         &mut self,
         device: &wgpu::Device,
-        world: (&wgpu::TextureView, &wgpu::TextureView, &wgpu::TextureView),
+        world: (
+            &wgpu::TextureView,
+            &wgpu::TextureView,
+            &wgpu::TextureView,
+            &wgpu::TextureView,
+        ),
         size: [u32; 2],
         display: [u32; 2],
         window: [u32; 2],
@@ -1597,6 +1842,7 @@ impl NativePost {
                             usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                                 | wgpu::TextureUsages::TEXTURE_BINDING,
                             view_formats: &[],
+                            texture_binding_view_dimension: None,
                         })
                         .create_view(&Default::default())
                 })
@@ -1625,6 +1871,7 @@ impl NativePost {
                         usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                             | wgpu::TextureUsages::TEXTURE_BINDING,
                         view_formats: &[],
+                        texture_binding_view_dimension: None,
                     })
                     .create_view(&Default::default())
             };
@@ -1643,10 +1890,11 @@ impl NativePost {
         if self
             .groups
             .as_ref()
-            .is_some_and(|((color, depth, surface), _)| {
+            .is_some_and(|((color, depth, surface, albedo), _)| {
                 color == world.0
                     && depth == world.1
                     && surface == world.2
+                    && albedo == world.3
                     && self.traced == generation
             })
         {
@@ -1703,6 +1951,16 @@ impl NativePost {
                     resource: wgpu::BindingResource::TextureView(&self.shadow.3),
                 },
             ];
+            if self
+                .entries
+                .iter()
+                .any(|e| e.binding == POST_ALBEDO_BINDING)
+            {
+                entries.push(wgpu::BindGroupEntry {
+                    binding: POST_ALBEDO_BINDING,
+                    resource: wgpu::BindingResource::TextureView(world.3),
+                });
+            }
             if let Some((depth, color)) = &self.opaque {
                 entries.extend([
                     wgpu::BindGroupEntry {
@@ -1714,6 +1972,12 @@ impl NativePost {
                         resource: wgpu::BindingResource::TextureView(color),
                     },
                 ]);
+            }
+            if let Some(hand_mask) = &self.hand_mask {
+                entries.push(wgpu::BindGroupEntry {
+                    binding: POST_HAND_MASK_BINDING,
+                    resource: wgpu::BindingResource::TextureView(hand_mask),
+                });
             }
             entries.extend(pack_texture_group_entries(&self.textures));
             // The pack's targets, a blank one in place of the one this pass writes.
@@ -1764,19 +2028,31 @@ impl NativePost {
             let picture = self.display.picture.as_ref().map_or(scene, |p| &p.1);
             groups.push(group(picture, None, parity));
         }
-        self.groups = Some(((world.0.clone(), world.1.clone(), world.2.clone()), groups));
+        self.groups = Some((
+            (
+                world.0.clone(),
+                world.1.clone(),
+                world.2.clone(),
+                world.3.clone(),
+            ),
+            groups,
+        ));
         self.traced = generation;
     }
 
     /// The whole post stage in one call: `run_chain`, then `run_display` onto `screen`, of the
     /// window's size.
     #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn run(
         &mut self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
-        world: (&wgpu::TextureView, &wgpu::TextureView, &wgpu::TextureView),
+        world: (
+            &wgpu::TextureView,
+            &wgpu::TextureView,
+            &wgpu::TextureView,
+            &wgpu::TextureView,
+        ),
         screen: &wgpu::TextureView,
         size: [u32; 2],
         mut timing: Option<&mut super::pack_timing::PassTiming>,
@@ -1793,12 +2069,16 @@ impl NativePost {
     /// `scene`, the terrain's scene and the camera (`trace` said this frame's `frame` has it),
     /// the passes built against it draw. Without passes the world, or the world resolved at
     /// `display` (`WorldPost::display`), is decoded in `run_display`.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn run_chain(
         &mut self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
-        world: (&wgpu::TextureView, &wgpu::TextureView, &wgpu::TextureView),
+        world: (
+            &wgpu::TextureView,
+            &wgpu::TextureView,
+            &wgpu::TextureView,
+            &wgpu::TextureView,
+        ),
         size: [u32; 2],
         display: [u32; 2],
         window: [u32; 2],
@@ -1869,7 +2149,7 @@ impl NativePost {
         resolved: Option<&wgpu::TextureView>,
         timing: Option<&mut super::pack_timing::PassTiming>,
     ) {
-        let Some(((world, _, _), groups)) = &self.groups else {
+        let Some(((world, _, _, _), groups)) = &self.groups else {
             return;
         };
         let groups = kept::current(&self.kept, groups);
@@ -1901,6 +2181,7 @@ fn blank_target(device: &wgpu::Device) -> wgpu::Texture {
         format: INTERMEDIATE,
         usage: wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     })
 }
 
@@ -1994,7 +2275,7 @@ pub fn frame_inputs(
         in_lava: f32::from(u8::from(pack.eye_in as u32 == 2)),
         water_plane: frame.water_plane.unwrap_or(0.0),
         has_reflection: u32::from(frame.water_plane.is_some()),
-        reflection_resolution: reflection_size(size).map(|s| s as f32),
+        reflection_resolution: reflection_size(size, false, MIRROR_MAX).map(|s| s as f32),
         mods: pack.mod_params,
         light_direction: match shadow {
             Some(s) => super::pack_uniforms::moon_light(frame, s, moon),
@@ -2076,6 +2357,63 @@ pub fn frame_inputs(
         dynamic_lights_padding: [0; 3],
         boss_battle: boss_battle(pack.boss_battle),
         boss_battle_padding: [0; 3],
+        health: if pack.status.survival {
+            if pack.status.max_health > 0.0 {
+                (pack.status.health / pack.status.max_health).clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        } else {
+            -1.0
+        },
+        max_health: if pack.status.survival {
+            pack.status.max_health
+        } else {
+            -1.0
+        },
+        food: if pack.status.survival {
+            (pack.status.food / super::pack_uniforms::MAX_HUNGER).clamp(0.0, 1.0)
+        } else {
+            -1.0
+        },
+        air: if pack.status.survival {
+            (pack.status.air / super::pack_uniforms::MAX_AIR).clamp(0.0, 1.0)
+        } else {
+            -1.0
+        },
+        armor: if pack.status.survival {
+            (pack.status.armor / super::pack_uniforms::MAX_ARMOR).clamp(0.0, 1.0)
+        } else {
+            -1.0
+        },
+        mood: pack.mood,
+        is_hurt: u32::from(pack.status.hurt),
+        is_burning: u32::from(pack.status.burning),
+        is_sneaking: u32::from(pack.status.sneaking),
+        is_sprinting: u32::from(pack.status.sprinting),
+        is_swimming: u32::from(pack.status.swimming),
+        is_gliding: u32::from(pack.elytra_flying),
+        is_spectator: u32::from(pack.status.spectator),
+        // Spectators count as invisible.
+        is_invisible: u32::from(pack.status.invisible || pack.status.spectator),
+        is_riding: u32::from(pack.status.riding),
+        is_on_ground: u32::from(pack.on_ground),
+        right_handed: u32::from(pack.right_handed),
+        first_person: u32::from(frame.first_person),
+        player_padding: [0; 2],
+        held_item: pack.held_item,
+        held_item_padding: [0; 2],
+        selected_block: pack.selected_block.map_or([0.0; 4], |(position, _)| {
+            (glam::IVec3::from_array(position).as_dvec3() - frame.camera)
+                .as_vec3()
+                .extend(1.0)
+                .to_array()
+        }),
+        selected_block_material: 0,
+        selected_block_padding: [0; 3],
+        biome_key: pack.biome_key,
+        has_float_atomics: 0,
+        float_atomics_padding: [0; 2],
     }
 }
 
@@ -2152,6 +2490,7 @@ pub fn pack_textures(
                     format: wgpu::TextureFormat::Rgba8Unorm,
                     usage: wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 },
                 wgpu::util::TextureDataOrder::LayerMajor,
                 &image.rgba,
@@ -2371,6 +2710,68 @@ mod tests {
     }
 
     #[test]
+    fn selected_block_is_camera_relative_and_clears_when_the_hit_is_lost() {
+        let hud = crate::hud::HudBatch::scratch([4, 4]);
+        let mut frame = crate::gfx::pack_uniforms::initial_history_tests::frame(&hud);
+        frame.camera = glam::DVec3::new(20_000_000.25, 65.5, -10.5);
+        frame.pack.selected_block = Some(([20_000_002, 64, -13], Some(7)));
+        let inputs = super::frame_inputs(&frame, [4, 4], Mat4::IDENTITY, 0.0, 0, None, (0.0, None));
+        assert_eq!(inputs.selected_block, [1.75, -1.5, -2.5, 1.0]);
+
+        frame.pack.selected_block = None;
+        let inputs = super::frame_inputs(&frame, [4, 4], Mat4::IDENTITY, 0.0, 0, None, (0.0, None));
+        assert_eq!(inputs.selected_block, [0.0; 4]);
+        assert_eq!(inputs.selected_block_material, 0);
+    }
+
+    #[test]
+    fn selected_block_material_uses_the_built_packs_sprite_table() {
+        use crate::gfx::native_pack::{
+            NativePack,
+            tests::{terrain_layouts, terrain_shape},
+        };
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some((device, queue)) = device(true) else {
+            return;
+        };
+        let (globals, empty) = terrain_layouts(&device);
+        let mut terrain = terrain_shape(&globals, &empty);
+        terrain.sprite_materials = &[(17, 7), (42, 9)];
+        let manifest = r#"schema = 1
+id = "selection"
+name = "Selection"
+version = "1"
+api = "0.2"
+[[post]]
+file = "selection.wgsl"
+"#;
+        let post = "fn post(input: PostInput) -> vec4<f32> {
+            return vec4<f32>(f32(frame.selected_block_material) / 255.0);
+        }";
+        let files = [(MANIFEST, manifest), ("selection.wgsl", post)]
+            .map(|(name, text)| (name.to_owned(), text.as_bytes().to_vec()))
+            .into();
+        let report = check(&Pack::from_files(files).unwrap()).unwrap();
+        let (mut pack, _) =
+            NativePack::new(&device, &queue, &terrain, report, &[], Default::default()).unwrap();
+        let hud = crate::hud::HudBatch::scratch([4, 4]);
+        let mut frame = crate::gfx::pack_uniforms::initial_history_tests::frame(&hud);
+        let pos = [3, 64, 5];
+        for (hit, material) in [
+            (Some((pos, Some(17))), 7),
+            (Some((pos, Some(42))), 9),
+            (Some((pos, Some(9))), 0),
+            (Some((pos, None)), 0),
+            (Some((pos, Some(42))), 9),
+            (None, 0),
+        ] {
+            frame.pack.selected_block = hit;
+            let inputs = pack.frame.next_inputs(&frame, [4, 4], SDR);
+            assert_eq!(inputs.selected_block_material, material, "{hit:?}");
+        }
+    }
+
+    #[test]
     fn lightning_frame_input_selects_the_nearest_bolt_foot_in_world_axes() {
         let bolts = [
             crate::gfx::lightning::Bolt {
@@ -2446,6 +2847,93 @@ mod tests {
                 super::frame_inputs(&frame, [4, 4], Mat4::IDENTITY, 0.0, 0, None, (0.0, None));
             assert_eq!(inputs.boss_battle, expected, "iris bossBattle={iris}");
         }
+    }
+
+    #[test]
+    fn held_item_frame_inputs_copy_the_hands_material_ids() {
+        let hud = crate::hud::HudBatch::scratch([4, 4]);
+        let mut frame = crate::gfx::pack_uniforms::initial_history_tests::frame(&hud);
+        frame.pack.held_item = [12, 0];
+        let inputs = super::frame_inputs(&frame, [4, 4], Mat4::IDENTITY, 0.0, 0, None, (0.0, None));
+        assert_eq!(inputs.held_item, [12, 0]);
+        frame.pack.held_item = [0, 65535];
+        let inputs = super::frame_inputs(&frame, [4, 4], Mat4::IDENTITY, 0.0, 0, None, (0.0, None));
+        assert_eq!(inputs.held_item, [0, 65535]);
+        frame.pack.held_item = [0, 0];
+        let inputs = super::frame_inputs(&frame, [4, 4], Mat4::IDENTITY, 0.0, 0, None, (0.0, None));
+        assert_eq!(inputs.held_item, [0, 0]);
+    }
+
+    #[test]
+    fn player_state_frame_inputs_match_survival_and_non_survival_modes() {
+        let hud = crate::hud::HudBatch::scratch([4, 4]);
+        let mut frame = crate::gfx::pack_uniforms::initial_history_tests::frame(&hud);
+        frame.first_person = true;
+        frame.pack.right_handed = true;
+        frame.pack.on_ground = true;
+        frame.pack.elytra_flying = true;
+        frame.pack.mood = 0.42;
+        frame.pack.status = crate::gfx::pack_uniforms::PlayerStatus {
+            survival: true,
+            health: 15.0,
+            max_health: 20.0,
+            food: 10.0,
+            air: 150.0,
+            armor: 25.0,
+            spectator: false,
+            riding: true,
+            feet_in_water: true,
+            swimming: true,
+            burning: true,
+            hurt: true,
+            invisible: false,
+            sneaking: true,
+            sprinting: true,
+        };
+        let inputs = super::frame_inputs(&frame, [4, 4], Mat4::IDENTITY, 0.0, 0, None, (0.0, None));
+        assert_eq!(inputs.health, 0.75);
+        assert_eq!(inputs.max_health, 20.0);
+        assert_eq!(inputs.food, 0.5);
+        assert_eq!(inputs.air, 0.5);
+        assert_eq!(inputs.armor, 0.5);
+        assert_eq!(inputs.mood, 0.42);
+        assert_eq!(inputs.is_hurt, 1);
+        assert_eq!(inputs.is_burning, 1);
+        assert_eq!(inputs.is_sneaking, 1);
+        assert_eq!(inputs.is_sprinting, 1);
+        assert_eq!(inputs.is_swimming, 1);
+        assert_eq!(inputs.is_gliding, 1);
+        assert_eq!(inputs.is_spectator, 0);
+        assert_eq!(inputs.is_invisible, 0);
+        assert_eq!(inputs.is_riding, 1);
+        assert_eq!(inputs.is_on_ground, 1);
+        assert_eq!(inputs.right_handed, 1);
+        assert_eq!(inputs.first_person, 1);
+
+        frame.pack.status.survival = false;
+        frame.pack.status.spectator = true;
+        frame.first_person = false;
+        let inputs = super::frame_inputs(&frame, [4, 4], Mat4::IDENTITY, 0.0, 0, None, (0.0, None));
+        assert_eq!(inputs.health, -1.0);
+        assert_eq!(inputs.max_health, -1.0);
+        assert_eq!(inputs.food, -1.0);
+        assert_eq!(inputs.air, -1.0);
+        assert_eq!(inputs.armor, -1.0);
+        assert_eq!(inputs.mood, 0.42);
+        assert_eq!(inputs.is_spectator, 1);
+        assert_eq!(inputs.is_invisible, 1);
+        assert_eq!(inputs.first_person, 0);
+
+        frame.pack.status.survival = true;
+        frame.pack.status.health = 0.5;
+        frame.pack.status.max_health = 0.5;
+        let inputs = super::frame_inputs(&frame, [4, 4], Mat4::IDENTITY, 0.0, 0, None, (0.0, None));
+        assert_eq!(inputs.health, 1.0);
+        assert_eq!(inputs.max_health, 0.5);
+
+        frame.pack.status.max_health = 0.0;
+        let inputs = super::frame_inputs(&frame, [4, 4], Mat4::IDENTITY, 0.0, 0, None, (0.0, None));
+        assert_eq!(inputs.health, 0.0);
     }
 
     #[test]
@@ -2574,11 +3062,65 @@ mod tests {
                 jitter,
             ))
         };
-        let previous = |last, scripted| carried(last, now, scripted).map_or([0.0; 2], |l| l.3);
+        let previous =
+            |last, scripted| carried(last, now, scripted, MAX_FRAME_GAP).map_or([0.0; 2], |l| l.3);
         assert_eq!(previous(drawn(0.016), false), jitter);
         assert_eq!(previous(drawn(2.0), false), [0.0; 2]);
         assert_eq!(previous(drawn(2.0), true), jitter);
         assert_eq!(previous(None, false), [0.0; 2]);
+        let slow = carried(drawn(1.0), now, false, pause_gap(1.0)).map_or([0.0; 2], |l| l.3);
+        assert_eq!(slow, jitter, "a 1 fps renderer's last frame carries over");
+    }
+
+    /// #25313: a frame counts as a pause after half a second at 8 fps or faster, and after
+    /// four recent frame times on a slower renderer, which learns its pace within a frame or
+    /// two and doesn't count its own frames as pauses.
+    #[test]
+    fn a_slow_renderer_s_frames_are_not_pauses() {
+        assert_eq!(pause_gap(0.0), MAX_FRAME_GAP);
+        assert_eq!(pause_gap(1.0 / 60.0), MAX_FRAME_GAP);
+        assert_eq!(pause_gap(1.0), 4.0);
+
+        let frames = |start: f32, gaps: &[f32]| {
+            let mut recent = start;
+            gaps.iter()
+                .map(|&gap| {
+                    let paused = gap >= pause_gap(recent);
+                    recent = eased_frame_gap(recent, gap);
+                    paused
+                })
+                .collect::<Vec<_>>()
+        };
+        // A software renderer at about 1 fps: only the very first gap, before it has a pace,
+        // counts as a pause.
+        assert_eq!(
+            frames(0.0, &[1.0; 6]),
+            [true, false, false, false, false, false]
+        );
+        // Hovering around 2 fps, as in the report.
+        assert!(
+            frames(0.0, &[0.45, 0.55, 0.5, 0.6, 0.48, 0.52])
+                .iter()
+                .all(|p| !p)
+        );
+        // A renderer that drops from 60 fps to 1 fps pauses once, then keeps its frames.
+        let mut gaps: Vec<f32> = vec![1.0 / 60.0; 30];
+        gaps.extend([1.0; 5]);
+        let dropped = frames(0.0, &gaps);
+        assert_eq!(dropped.iter().filter(|&&p| p).count(), 1);
+        assert!(dropped[30], "the first slow frame");
+        // At 60 fps a 10 s stop is a pause, as is a second one shortly after.
+        let mut gaps: Vec<f32> = vec![1.0 / 60.0; 30];
+        gaps.push(10.0);
+        gaps.extend([1.0 / 60.0; 10]);
+        gaps.push(10.0);
+        let stops = frames(0.0, &gaps);
+        assert!(stops[30] && stops[41]);
+        assert_eq!(stops.iter().filter(|&&p| p).count(), 2);
+        // At 1 fps a 10 s stop is still a pause.
+        let mut gaps: Vec<f32> = vec![1.0; 10];
+        gaps.push(10.0);
+        assert!(frames(1.0, &gaps)[10]);
     }
 
     /// A scripted clock comes before STILL's ticks, eased values and wetness move by its
@@ -2733,7 +3275,7 @@ api = \"0.2\"
         });
         let red = |post: &mut NativePost| {
             let mut encoder = device.create_command_encoder(&Default::default());
-            let world = (&color, &depth, &frame.surface_view);
+            let world = (&color, &depth, &frame.surface_view, &frame.albedo_view);
             post.run(&device, &mut encoder, world, &view, [4, 4], None, None);
             encoder.copy_texture_to_buffer(
                 screen.as_image_copy(),
@@ -2773,9 +3315,10 @@ api = \"0.2\"
     fn device(needs_depth_load: bool) -> Option<(wgpu::Device, wgpu::Queue)> {
         let adapter = crate::gfx::test_gpu::adapter()?;
         if needs_depth_load && !crate::gfx::test_gpu::supports_depth_load(&adapter) {
+            crate::gfx::test_gpu::skip_or_fail("adapter lacks depth textureLoad");
             return None;
         }
-        Some(crate::gfx::test_gpu::device(&adapter))
+        crate::gfx::test_gpu::request_device(&adapter, &Default::default())
     }
 
     /// A pack's frame with nothing but an SDR display written (`headroom` 1): the tonemap
@@ -2850,6 +3393,7 @@ api = \"0.2\"
             format,
             usage,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         })
     }
 
@@ -2951,7 +3495,7 @@ api = \"0.2\"
         post.run(
             &device,
             &mut encoder,
-            (&color, &depth, &frame.surface_view),
+            (&color, &depth, &frame.surface_view, &frame.albedo_view),
             &view,
             [4, 4],
             None,
@@ -3131,7 +3675,7 @@ api = \"0.2\"
             post.run(
                 &device,
                 &mut encoder,
-                (&color, &depth, &frame.surface_view),
+                (&color, &depth, &frame.surface_view, &frame.albedo_view),
                 &view,
                 [4, 4],
                 None,
@@ -3402,7 +3946,7 @@ api = \"0.2\"
                 ..Default::default()
             }));
             let view = screen.create_view(&Default::default());
-            let world = (&color, &depth, &frame.surface_view);
+            let world = (&color, &depth, &frame.surface_view, &frame.albedo_view);
             post.run(&device, &mut encoder, world, &view, [4, 4], None, None);
             let buffer = crate::gfx::copy_frame(&device, &mut encoder, &screen, [4, 4]);
             queue.submit([encoder.finish()]);
@@ -3543,7 +4087,7 @@ fn tonemap(input: TonemapInput) -> vec3<f32> {
             post.run(
                 &device,
                 &mut encoder,
-                (&world, &depth, &native.surface_view),
+                (&world, &depth, &native.surface_view, &native.albedo_view),
                 &view,
                 [4, 4],
                 None,
@@ -3589,6 +4133,7 @@ fn tonemap(input: TonemapInput) -> vec3<f32> {
                 format,
                 usage,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         };
         let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
@@ -3623,7 +4168,7 @@ fn tonemap(input: TonemapInput) -> vec3<f32> {
                 world_post.finish_with(&mut encoder, &resolved, &group, None);
             }
             let size = [SIZE, SIZE];
-            let inputs = (&world, &depth, &frame.surface_view);
+            let inputs = (&world, &depth, &frame.surface_view, &frame.albedo_view);
             post.run_chain(&device, &mut encoder, inputs, size, size, size, None, None);
             let resolved = fxaa.then_some(&resolved);
             post.run_display(&device, &mut encoder, &screen_view, resolved, None);
@@ -3653,7 +4198,7 @@ fn tonemap(input: TonemapInput) -> vec3<f32> {
         let format = wgpu::TextureFormat::Rgba8Unorm;
         let mut world_post = crate::gfx::world_post::Post::new(&device, format);
         if !world_post.supports_taa() {
-            eprintln!("TAA under a pack GPU skipped: TAA unsupported");
+            crate::gfx::test_gpu::skip_or_fail("TAA unsupported");
             return;
         }
         world_post.taa = true;
@@ -3675,6 +4220,7 @@ fn tonemap(input: TonemapInput) -> vec3<f32> {
                 format,
                 usage,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         };
         let source = sized(wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
@@ -3700,7 +4246,7 @@ fn tonemap(input: TonemapInput) -> vec3<f32> {
             world_post.finish_with(&mut encoder, &color, &group, None);
             let resolved = world_post.resolve_taa(&device, &queue, &mut encoder, None);
             let resolved = resolved.expect("TAA resolves the pack's world");
-            let inputs = (&color, &depth, &frame.surface_view);
+            let inputs = (&color, &depth, &frame.surface_view, &frame.albedo_view);
             post.run_chain(
                 &device,
                 &mut encoder,
@@ -3771,6 +4317,7 @@ fn tonemap(input: TonemapInput) -> vec3<f32> {
             format,
             usage,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         })
     }
 
@@ -3814,7 +4361,7 @@ fn tonemap(input: TonemapInput) -> vec3<f32> {
         let resolved = world_post.resolve_taa(device, queue, &mut encoder, None);
         let resolved = resolved.expect("TAA resolves the pack's world");
         let display = world_post.resolved_size().unwrap();
-        let inputs = (&color, &depth, &frame.surface_view);
+        let inputs = (&color, &depth, &frame.surface_view, &frame.albedo_view);
         post.run_chain(
             device,
             &mut encoder,
@@ -3848,7 +4395,7 @@ fn tonemap(input: TonemapInput) -> vec3<f32> {
         };
         let format = wgpu::TextureFormat::Rgba8Unorm;
         if !crate::gfx::world_post::Post::new(&device, format).supports_taa() {
-            eprintln!("TAA upscaling under a pack GPU skipped: TAA unsupported");
+            crate::gfx::test_gpu::skip_or_fail("TAA unsupported");
             return;
         }
         // A 4×4 staircase edge from 64 below the diagonal to 192 on and above it.
@@ -3909,7 +4456,7 @@ fn tonemap(input: TonemapInput) -> vec3<f32> {
         let format = wgpu::TextureFormat::Rgba8Unorm;
         let mut world_post = crate::gfx::world_post::Post::new(&device, format);
         if !world_post.supports_taa() {
-            eprintln!("TAA upscale hold under a pack GPU skipped: TAA unsupported");
+            crate::gfx::test_gpu::skip_or_fail("TAA unsupported");
             return;
         }
         world_post.taa = true;
@@ -4069,7 +4616,7 @@ fn tonemap(input: TonemapInput) -> vec3<f32> {
                 ..Default::default()
             }));
             let view = screen.create_view(&Default::default());
-            let world = (&color, &depth, &frame.surface_view);
+            let world = (&color, &depth, &frame.surface_view, &frame.albedo_view);
             post.run(&device, &mut encoder, world, &view, [4, 4], None, None);
             // The renderer's rule, then its curve, as it runs them after the pack's chain.
             if crate::gfx::horizon_tone_curve(hdr, true, post.tonemaps()) {
@@ -4146,6 +4693,7 @@ fn tonemap(input: TonemapInput) -> vec3<f32> {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         // Texel 0: sky (alpha 0); texel 1: terrain (alpha 255).
         queue.write_texture(
@@ -4177,6 +4725,7 @@ fn tonemap(input: TonemapInput) -> vec3<f32> {
                 format: INTERMEDIATE,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             let dst_view = dst.create_view(&Default::default());
             let mut encoder = device.create_command_encoder(&Default::default());
@@ -4285,6 +4834,7 @@ fn tonemap(input: TonemapInput) -> vec3<f32> {
                 format,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             let view = target.create_view(&Default::default());
             let mut encoder = device.create_command_encoder(&Default::default());

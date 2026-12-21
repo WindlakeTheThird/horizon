@@ -24,16 +24,20 @@ pub(super) fn github_native(
     println!("Source, to read: {}", found.source_url());
     eprintln!("{}", github_mods::WARNING);
     native_permission(trust)?;
-    let mods = github_mods::fetch(found)?;
-    let chosen = github_mods::choose(&mods, only, all);
-    let done = chosen.and_then(|chosen| {
-        chosen
-            .into_iter()
-            .map(|p| github_mods::install(home, found, p))
-            .collect::<Result<Vec<_>, _>>()
-    });
-    github_mods::discard(found);
-    let done = done?;
+    let mods = github_mods::fetch(found, only)?;
+    let chosen = github_mods::choose(&mods, only, all)?;
+    let chosen: Vec<github_mods::Packed> = chosen.into_iter().cloned().collect();
+    let plan = github_mods::plan_for(home, &chosen)?;
+    for dep in &plan.install {
+        println!(
+            "Also installing {} {} from the Horizon registry (required), sha256 {}.",
+            dep.id, dep.version, dep.sha256
+        );
+    }
+    for on in &plan.enable {
+        println!("Turning on {} {} (required).", on.id, on.version);
+    }
+    let done = github_mods::install_planned(home, found, &chosen, &plan, &|_, _| {})?;
     for o in done {
         println!(
             "Installed {} {} from GitHub ({}), sha256 {}.",

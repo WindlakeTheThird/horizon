@@ -248,6 +248,9 @@ impl FlatTerrain {
             layers,
             biome,
             structure_overrides,
+            structure_candidates: generator
+                .get(horizon_world::worldgen::structure::mod_candidates::FIELD)
+                .map(crate::scoreboard::tag_to_json),
             features: flag("features"),
             lakes: flag("lakes"),
         })
@@ -397,7 +400,7 @@ impl ChunkGenerator for FlatTerrain {
         let mut chunk = Chunk::with_layout(cx, cz, self.shape.column());
         for s in &mut chunk.sections {
             std::sync::Arc::make_mut(s).biomes = horizon_core::paletted::PalettedContainer::new(
-                crate::chunk::BIOME_STRATEGY,
+                crate::chunk::BLOCK_BIOME_STRATEGY,
                 u32::from(self.biome),
             );
         }

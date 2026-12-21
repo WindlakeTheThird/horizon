@@ -5,6 +5,7 @@ use crate::{
     fast_hash::{FxHashMap, FxHashSet},
     section_mask::SectionMask,
 };
+use horizon_core::chunk_alias::LevelAlias;
 use horizon_core::random::{LegacyRandom, LevelRandom};
 use horizon_world::registry::BlockStateId;
 use std::sync::{Arc, OnceLock};
@@ -96,6 +97,8 @@ pub fn recorder_order() -> u64 {
 pub struct World {
     // Initialized only for a logical server level, then borrowed by every AI worker.
     path_type_cache: OnceLock<path_type_cache::PathTypeCache>,
+    // Neighbour scans are independent of raw path-type cache eviction.
+    static_path_type_cache: OnceLock<Box<[path_type_cache::StaticEntry]>>,
     /// The dimension type's fire-source tag, resolved at entry and data reload.
     pub infiniburn: Option<Arc<horizon_world::level::data::BlockSet>>,
     /// The `#horizon:golem_heads` block tag, resolved at entry and data reload.
@@ -178,7 +181,8 @@ pub struct World {
     /// Each chest's `ContainerOpenersCounter`: opener count and largest
     /// interaction range.
     pub chest_openers: FxHashMap<(i32, i32, i32), (i32, f64)>,
-    /// `BaseContainerBlockEntity.name`: custom names of container block entities.
+    /// `BaseContainerBlockEntity.name`: custom names of container block entities, keyed by
+    /// stored position ([`Self::block_name`] and [`Self::set_block_name`] map a position first).
     pub block_names: FxHashMap<(i32, i32, i32), horizon_core::nbt::Tag>,
     /// States (by id) whose writes are recorded in `watched_writes` (sculk
     /// blocks, which need a block entity).
@@ -200,14 +204,20 @@ pub struct World {
     /// Writes of this tick's block events and block entities, held out of
     /// the log while it is sent: they go out with the next tick's.
     pub block_log_held: Vec<(i32, i32, i32)>,
+    /// A state to send guests in the next block-change broadcast of its position
+    /// instead of the authoritative one (`ServerLevel.sendBlockUpdated(pos, old,
+    /// old, 3)` after a block entity load: the packet carries the pre-load state
+    /// while the world keeps the loaded one). The hub clears each entry once it
+    /// has broadcast that position.
+    pub block_packet_states: FxHashMap<(i32, i32, i32), BlockStateId>,
     /// The state each position had before its first write since the hub last took it, for the
     /// projections of the players whose view of the terrain differs (`lan::terrain_view`); kept
     /// only while that hub asks for it.
     pub block_previous: Option<FxHashMap<(i32, i32, i32), u32>>,
-    /// Every write since the mobs last ticked (position, old and new state),
+    /// Every write since the mobs last ticked (position, old and new state, game time),
     /// for `ServerLevel.sendBlockUpdated`'s path recomputing; kept only while
     /// the mobs of this world tick (`game/mobs/creatures/mod.rs`).
-    pub path_writes: Option<Vec<((i32, i32, i32), u32, u32)>>,
+    pub path_writes: Option<Vec<((i32, i32, i32), u32, u32, i64)>>,
     /// Every write since the anticheat's recorder last took them (position, old and new state,
     /// [`recorder_order`]), at most [`RECORDER_WRITES_KEPT`]; kept only while it runs
     /// (`lan::recorder`).
@@ -373,6 +383,19 @@ impl World {
             }
         }
     }
+    /// Drop per-column world state (`block_entities`, `block_names`, `inhabited`) for columns
+    /// that have already been unloaded and persisted.
+    pub fn unload_chunk_contents(&mut self, gone_chunks: &[(i32, i32)]) {
+        self.block_entities.unload_chunks(gone_chunks);
+        if !self.block_names.is_empty() {
+            let gone: FxHashSet<(i32, i32)> = gone_chunks.iter().copied().collect();
+            self.block_names
+                .retain(|p, _| !gone.contains(&(p.0 >> 4, p.2 >> 4)));
+        }
+        for key in gone_chunks {
+            self.inhabited.remove(key);
+        }
+    }
     /// Queue ordinary NBT; transient transfer state is never decoded from it.
     pub fn queue_entity_nbt(&mut self, key: (i32, i32), tags: Vec<horizon_core::nbt::Tag>) {
         self.loaded_entities
@@ -382,6 +405,7 @@ impl World {
     pub fn new(air: BlockStateId, seed: i64) -> Self {
         Self {
             path_type_cache: OnceLock::new(),
+            static_path_type_cache: OnceLock::new(),
             infiniburn: None,
             golem_heads: None,
             shape: LevelShape::OVERWORLD,
@@ -423,6 +447,7 @@ impl World {
             weather: Weather::default(),
             block_log: None,
             block_log_held: Vec::new(),
+            block_packet_states: FxHashMap::default(),
             block_previous: None,
             path_writes: None,
             recorder_writes: None,
@@ -765,10 +790,11 @@ impl World {
         self.layout().max_y()
     }
     /// Writes the stored state at a resident position and nothing else: no remesh, relight,
-    /// block log, path or watched write, and no block entity change. A transaction's tentative
-    /// write, which `set` makes real at the root commit or which this takes back on an abort,
-    /// so nothing outside sees it. False outside the resident chunks or the world's height.
+    /// block log, path notification or watched write, and no block entity change. The composed
+    /// path cache follows the stored blocks through tentative writes and rollbacks. False
+    /// outside the resident chunks or the world's height.
     pub fn set_stored(&mut self, x: i32, y: i32, z: i32, state: BlockStateId) -> bool {
+        let (x, z) = self.stored_column(x, z);
         let Some(previous) = self
             .chunks
             .mutate_chunk((x >> 4, z >> 4), |chunk| {
@@ -779,6 +805,9 @@ impl World {
         else {
             return false;
         };
+        if previous != state.0 {
+            self.invalidate_static_path_types(horizon_core::position::BlockPos::new(x, y, z));
+        }
         // Players move against the stored blocks, so the anticheat's recorder hears it; the
         // commit's `set` then finds the state already there and adds nothing.
         if previous != state.0
@@ -842,11 +871,114 @@ impl World {
         nearby.truncate(limit);
         nearby.into_iter().map(|(_, key)| key).collect()
     }
+    /// Give this world its level's chunk alias (`horizon_core::chunk_alias`): chunks, block
+    /// entities and the extras kept beside them are then stored once and found from any alias.
+    /// Set on a new world, before any chunk arrives.
+    pub fn set_alias(&mut self, alias: LevelAlias) {
+        self.block_entities.set_alias(alias.clone());
+        self.chunks.set_alias(alias);
+    }
+    /// The stored block column block column (`x`, `z`) names: itself, without an alias.
+    #[inline(always)]
+    pub fn stored_column(&self, x: i32, z: i32) -> (i32, i32) {
+        self.chunks.alias().block(x, z)
+    }
     /// Resident storage write; marks the touched sections (and neighbours on
     /// section borders) for remeshing and the surrounding chunks for relighting.
     /// Neighbour updates, drops and block entities belong to the gameplay layer.
     pub fn set(&mut self, x: i32, y: i32, z: i32, state: BlockStateId) -> crate::Result<()> {
         self.set_with_notification(x, y, z, state, true)
+    }
+    /// Marks every resident section that could read a changed block entity at (`x`, `y`, `z`)
+    /// for remeshing. A mesh job snapshots the model data of the 3x3 columns around its own
+    /// column at all heights, so every resident section of those columns remeshes. Nothing
+    /// outside the resident columns or the world's height is marked.
+    pub fn mark_block_dirty(&mut self, x: i32, y: i32, z: i32) {
+        let (x, z) = self.stored_column(x, z);
+        let Some(chunk) = self.chunks.get_chunk(x >> 4, z >> 4) else {
+            return;
+        };
+        if chunk.section_index(y).is_none() {
+            return;
+        }
+        let record_immediate = self.player_edit_depth > 0;
+        for dz in -1..=1 {
+            for dx in -1..=1 {
+                let (cx, cz) = ((x >> 4) + dx, (z >> 4) + dz);
+                let Some(chunk) = self.chunks.get_chunk(cx, cz) else {
+                    continue;
+                };
+                let mask = SectionMask::below(chunk.sections.len());
+                self.dirty_sections.insert_column_mask((cx, cz), mask);
+                if record_immediate {
+                    self.immediate_sections.insert_column_mask((cx, cz), mask);
+                }
+            }
+        }
+    }
+    fn mark_sections_dirty(&mut self, x: i32, y: i32, z: i32, min_y: i32, sections: i32) {
+        // The mesher reads a 3x3x3 neighbourhood for AO, so a write marks
+        // the sections it can reach: this section, the one above/below
+        // only on a section face, and a neighbour column only on a chunk
+        // border (the diagonal only where both borders meet).
+        let sy = (y - min_y) >> 4;
+        let local_y = y & 15;
+        let record_immediate = self.player_edit_depth > 0;
+        let mark = |dirty: &mut DirtySections, immediate: &mut DirtySections, bx: i32, bz: i32| {
+            let mut insert = |section: (i32, i32, i32)| {
+                dirty.insert(section);
+                if record_immediate {
+                    immediate.insert(section);
+                }
+            };
+            insert((bx >> 4, sy, bz >> 4));
+            if local_y == 0 && sy > 0 {
+                insert((bx >> 4, sy - 1, bz >> 4));
+            }
+            if local_y == 15 && sy + 1 < sections {
+                insert((bx >> 4, sy + 1, bz >> 4));
+            }
+        };
+        let (bx, bz) = (x & 15, z & 15);
+        mark(&mut self.dirty_sections, &mut self.immediate_sections, x, z);
+        if bx == 0 {
+            mark(
+                &mut self.dirty_sections,
+                &mut self.immediate_sections,
+                x - 1,
+                z,
+            );
+        } else if bx == 15 {
+            mark(
+                &mut self.dirty_sections,
+                &mut self.immediate_sections,
+                x + 1,
+                z,
+            );
+        }
+        if bz == 0 {
+            mark(
+                &mut self.dirty_sections,
+                &mut self.immediate_sections,
+                x,
+                z - 1,
+            );
+        } else if bz == 15 {
+            mark(
+                &mut self.dirty_sections,
+                &mut self.immediate_sections,
+                x,
+                z + 1,
+            );
+        }
+        if (bx == 0 || bx == 15) && (bz == 0 || bz == 15) {
+            mark(
+                &mut self.dirty_sections,
+                &mut self.immediate_sections,
+                if bx == 0 { x - 1 } else { x + 1 },
+                if bz == 0 { z - 1 } else { z + 1 },
+            );
+        }
     }
     /// Store a state while controlling whether the change enters the client block log.
     pub fn set_with_notification(
@@ -857,6 +989,8 @@ impl World {
         state: BlockStateId,
         notify: bool,
     ) -> crate::Result<()> {
+        // An aliased position's write lands, and is logged, at the stored one.
+        let (x, z) = self.stored_column(x, z);
         let Some(write) = self.chunks.mutate_chunk((x >> 4, z >> 4), |chunk| {
             let min_y = chunk.min_y();
             let sections = chunk.sections.len() as i32;
@@ -871,6 +1005,8 @@ impl World {
         };
         let (min_y, sections, lit, previous) = write?;
         if previous != state.0 {
+            // The composed walk type reads neighbours even for non-notifying writes.
+            self.invalidate_static_path_types(horizon_core::position::BlockPos::new(x, y, z));
             self.block_entities
                 .state_changed((x, y, z), previous, state.0);
             let watches = |id: u32| self.watched.get(id as usize).copied().unwrap_or(false);
@@ -885,7 +1021,7 @@ impl World {
                 log.push((x, y, z));
             }
             if let Some(writes) = &mut self.path_writes {
-                writes.push(((x, y, z), previous, state.0));
+                writes.push(((x, y, z), previous, state.0, self.game_time));
             }
             if let Some(writes) = &mut self.recorder_writes
                 && writes.len() < RECORDER_WRITES_KEPT
@@ -893,69 +1029,7 @@ impl World {
                 writes.push(((x, y, z), previous, state.0, recorder_order()));
             }
             self.mark_dirty((x >> 4, z >> 4));
-            // The mesher reads a 3x3x3 neighbourhood for AO, so a write marks
-            // the sections it can reach: this section, the one above/below
-            // only on a section face, and a neighbour column only on a chunk
-            // border (the diagonal only where both borders meet).
-            let sy = (y - min_y) >> 4;
-            let local_y = y & 15;
-            let record_immediate = self.player_edit_depth > 0;
-            let mark =
-                |dirty: &mut DirtySections, immediate: &mut DirtySections, bx: i32, bz: i32| {
-                    let mut insert = |section: (i32, i32, i32)| {
-                        dirty.insert(section);
-                        if record_immediate {
-                            immediate.insert(section);
-                        }
-                    };
-                    insert((bx >> 4, sy, bz >> 4));
-                    if local_y == 0 && sy > 0 {
-                        insert((bx >> 4, sy - 1, bz >> 4));
-                    }
-                    if local_y == 15 && sy + 1 < sections {
-                        insert((bx >> 4, sy + 1, bz >> 4));
-                    }
-                };
-            let (bx, bz) = (x & 15, z & 15);
-            mark(&mut self.dirty_sections, &mut self.immediate_sections, x, z);
-            if bx == 0 {
-                mark(
-                    &mut self.dirty_sections,
-                    &mut self.immediate_sections,
-                    x - 1,
-                    z,
-                );
-            } else if bx == 15 {
-                mark(
-                    &mut self.dirty_sections,
-                    &mut self.immediate_sections,
-                    x + 1,
-                    z,
-                );
-            }
-            if bz == 0 {
-                mark(
-                    &mut self.dirty_sections,
-                    &mut self.immediate_sections,
-                    x,
-                    z - 1,
-                );
-            } else if bz == 15 {
-                mark(
-                    &mut self.dirty_sections,
-                    &mut self.immediate_sections,
-                    x,
-                    z + 1,
-                );
-            }
-            if (bx == 0 || bx == 15) && (bz == 0 || bz == 15) {
-                mark(
-                    &mut self.dirty_sections,
-                    &mut self.immediate_sections,
-                    if bx == 0 { x - 1 } else { x + 1 },
-                    if bz == 0 { z - 1 } else { z + 1 },
-                );
-            }
+            self.mark_sections_dirty(x, y, z, min_y, sections);
             if lit {
                 self.light_edits.push(((x, y, z), previous, state.0));
             } else {
@@ -998,6 +1072,14 @@ impl World {
             Some(chunk) => chunk.block(x & 15, y, z & 15),
             None => self.air,
         }
+    }
+    /// The state a block-change broadcast sends for `pos`: the packet override
+    /// ([`World::block_packet_states`]) when one is pending, else the authoritative one.
+    pub fn packet_block(&self, pos: (i32, i32, i32)) -> BlockStateId {
+        self.block_packet_states
+            .get(&pos)
+            .copied()
+            .unwrap_or_else(|| self.block(pos.0, pos.1, pos.2))
     }
     /// The six cardinal neighbours of `(x, y, z)` in [`horizon_core::geometry::Direction::ALL`]
     /// order (`Down, Up, North, South, West, East`). Interior cells resolve with a single chunk
@@ -1076,6 +1158,33 @@ impl World {
         }
         Some(stamp)
     }
+    /// [`Self::region_stamp`] for a box of any size, without a stamp to keep: `visit` gets the identity and
+    /// write count of every block container the box `lo..=hi` reaches, in a fixed order (chunk x, chunk z, then
+    /// the sections upward), and None in the place of a section of a missing column or of a height outside the
+    /// sections. A reader keeps what it was given and compares at its next visit: the same answers in the same
+    /// order mean every read of the box answers as it did. Stops when `visit` returns false; whether it ran to
+    /// the end.
+    pub fn section_stamps(
+        &self,
+        lo: [i32; 3],
+        hi: [i32; 3],
+        mut visit: impl FnMut(Option<(u64, u32)>) -> bool,
+    ) -> bool {
+        for cx in lo[0] >> 4..=hi[0] >> 4 {
+            for cz in lo[2] >> 4..=hi[2] >> 4 {
+                let chunk = self.chunks.get_chunk(cx, cz);
+                for sy in lo[1] >> 4..=hi[1] >> 4 {
+                    let stamp = chunk.and_then(|chunk| {
+                        Some(chunk.sections[chunk.section_index(sy << 4)?].blocks.stamp())
+                    });
+                    if !visit(stamp) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
     /// Whether a block of the box `lo..=hi` may match, from the palettes of
     /// the sections it reaches (a palette of the whole registry may hold
     /// anything): `false` means [`Self::block`] matches in none of its cells,
@@ -1092,7 +1201,8 @@ impl World {
         if (lo[1] < bottom || hi[1] > top) && matches(BlockStateId(0)) {
             return true;
         }
-        let sections = (lo[1].max(bottom) - bottom) >> 4..=(hi[1].min(top) - bottom) >> 4;
+        let sections = (i64::from(lo[1].max(bottom)) - i64::from(bottom)) >> 4
+            ..=(i64::from(hi[1].min(top)) - i64::from(bottom)) >> 4;
         for cx in lo[0] >> 4..=hi[0] >> 4 {
             for cz in lo[2] >> 4..=hi[2] >> 4 {
                 let Some(chunk) = self.chunks.get_chunk(cx, cz) else {
@@ -1110,6 +1220,43 @@ impl World {
             }
         }
         false
+    }
+    /// [`Self::may_hold`] as bits: the OR of what `section` answers for the block
+    /// container of each section the box `lo..=hi` reaches, and of what `state`
+    /// answers for a state the box reads outside every section (air in a missing
+    /// column, state 0 above and below the sections). A bit the answer lacks is
+    /// in none of the box's cells, when `section` sets every bit of a state its
+    /// palette may hold. Stops early once every bit is set.
+    pub fn palette_bits(
+        &self,
+        lo: [i32; 3],
+        hi: [i32; 3],
+        mut section: impl FnMut(&horizon_core::paletted::PalettedContainer) -> u16,
+        mut state: impl FnMut(BlockStateId) -> u16,
+    ) -> u16 {
+        let layout = self.layout();
+        let (bottom, top) = (layout.min_y(), layout.max_y() - 1);
+        let mut bits = 0;
+        // Heights outside the sections read as state 0.
+        if lo[1] < bottom || hi[1] > top {
+            bits |= state(BlockStateId(0));
+        }
+        let sections = (lo[1].max(bottom) - bottom) >> 4..=(hi[1].min(top) - bottom) >> 4;
+        for cx in lo[0] >> 4..=hi[0] >> 4 {
+            for cz in lo[2] >> 4..=hi[2] >> 4 {
+                if bits == u16::MAX {
+                    return bits;
+                }
+                let Some(chunk) = self.chunks.get_chunk(cx, cz) else {
+                    bits |= state(self.air);
+                    continue;
+                };
+                for s in sections.clone() {
+                    bits |= section(&chunk.sections[s as usize].blocks);
+                }
+            }
+        }
+        bits
     }
     /// The block entities to tick this tick, in order (`BlockEntities::tickers`).
     pub fn block_entity_tickers(
@@ -1174,12 +1321,14 @@ impl World {
     }
     /// Persisted container capacity override; absence preserves vanilla capacity.
     pub fn container_stack_limit(&self, key: (i32, i32, i32)) -> Option<u32> {
+        let key = self.block_entities.stored(key);
         self.chunks
             .get_chunk(key.0 >> 4, key.2 >> 4)
             .and_then(|c| c.container_stack_limits.get(&key).copied())
     }
     /// Store with the authoritative saved block entity fields.
     pub fn set_container_stack_limit(&mut self, key: (i32, i32, i32), limit: u32) {
+        let key = self.block_entities.stored(key);
         use horizon_core::nbt::{Compound, Tag};
         self.with_chunk_extras(key, |extras| {
             if !extras.block_entity_sources.iter().any(|(p, _)| *p == key) {
@@ -1200,6 +1349,7 @@ impl World {
     /// without, as the tag it was loaded or set with carries it (Horizon's
     /// model holds no field for it).
     pub fn block_lock(&self, key: (i32, i32, i32)) -> Option<&horizon_core::nbt::Tag> {
+        let key = self.block_entities.stored(key);
         self.chunks
             .get_chunk(key.0 >> 4, key.2 >> 4)?
             .saved
@@ -1213,7 +1363,29 @@ impl World {
     /// The tag a modelled block entity was loaded or set with: the fields
     /// Horizon keeps outside its model (`components`, `lock`, a container's
     /// name) survive on it for a save or a loot roll.
+    /// The custom name of the container at `key`, whichever alias names it.
+    pub fn block_name(&self, key: (i32, i32, i32)) -> Option<&horizon_core::nbt::Tag> {
+        self.block_names.get(&self.block_entities.stored(key))
+    }
+    /// Sets or clears the custom name of the container at `key` (at its stored position).
+    /// Whether it changed.
+    pub fn set_block_name(
+        &mut self,
+        key: (i32, i32, i32),
+        name: Option<horizon_core::nbt::Tag>,
+    ) -> bool {
+        let key = self.block_entities.stored(key);
+        if self.block_names.get(&key) == name.as_ref() {
+            return false;
+        }
+        match name {
+            Some(name) => self.block_names.insert(key, name),
+            None => self.block_names.remove(&key),
+        };
+        true
+    }
     pub fn block_entity_source(&self, key: (i32, i32, i32)) -> Option<&horizon_core::nbt::Tag> {
+        let key = self.block_entities.stored(key);
         self.chunks
             .get(&(key.0 >> 4, key.2 >> 4))?
             .saved
@@ -1225,6 +1397,7 @@ impl World {
     }
     /// Updates a container's lock without changing its stored components.
     pub fn set_block_lock(&mut self, key: (i32, i32, i32), tag: &horizon_core::nbt::Tag) {
+        let key = self.block_entities.stored(key);
         self.update_block_entity_metadata(key, tag, false);
     }
 
@@ -1235,6 +1408,7 @@ impl World {
         key: (i32, i32, i32),
         tag: &horizon_core::nbt::Tag,
     ) -> bool {
+        let key = self.block_entities.stored(key);
         self.update_block_entity_metadata(key, tag, true)
     }
 
@@ -1305,6 +1479,8 @@ impl World {
     /// The fields Horizon keeps beside a block entity's model, for a journal: the tag it was
     /// loaded or set with (its `lock`) and its pending loot metadata.
     pub fn block_entity_extras(&self, key: (i32, i32, i32)) -> BlockEntityExtras {
+        // Kept at the stored position, as everything keyed by a block is on an aliased level.
+        let key = self.block_entities.stored(key);
         let saved = self
             .chunks
             .get_chunk(key.0 >> 4, key.2 >> 4)
@@ -1320,6 +1496,7 @@ impl World {
         }
     }
     pub fn block_stack_id(&self, key: (i32, i32, i32)) -> horizon_core::provenance::StackId {
+        let key = self.block_entities.stored(key);
         self.chunks
             .get_chunk(key.0 >> 4, key.2 >> 4)
             .and_then(|chunk| chunk.saved.as_ref())
@@ -1332,6 +1509,7 @@ impl World {
         key: (i32, i32, i32),
         id: horizon_core::provenance::StackId,
     ) {
+        let key = self.block_entities.stored(key);
         self.with_chunk_extras(key, |extras| {
             extras.block_stack_ids.retain(|(pos, _)| *pos != key);
             if id.is_tracked() {
@@ -1348,6 +1526,7 @@ impl World {
 
     /// Puts back what [`World::block_entity_extras`] kept.
     pub fn set_block_entity_extras(&mut self, key: (i32, i32, i32), kept: BlockEntityExtras) {
+        let key = self.block_entities.stored(key);
         self.with_chunk_extras(key, |extras| {
             extras.block_entity_sources.retain(|(p, _)| *p != key);
             extras
@@ -1369,6 +1548,7 @@ impl World {
         &mut self,
         key: (i32, i32, i32),
     ) -> horizon_core::provenance::StackId {
+        let key = self.block_entities.stored(key);
         let mut id = horizon_core::provenance::StackId::NONE;
         self.with_chunk_extras(key, |extras| {
             if let Some(index) = extras
@@ -1385,7 +1565,8 @@ impl World {
     }
     /// Run `f` on the keep-as-loaded data of the chunk holding `key`, put back
     /// for the next save (`block_entity_sources` is where Horizon restores the
-    /// block entity fields its model does not hold).
+    /// block entity fields its model does not hold). `key` is a stored position
+    /// ([`crate::block_entities::BlockEntities::stored`]): the extras are keyed by those, and `f` compares with it.
     pub fn with_chunk_extras(
         &mut self,
         key: (i32, i32, i32),
@@ -1515,6 +1696,69 @@ mod tests {
         assert_eq!(world.container_stack_limit(key), None);
     }
 
+    /// On an aliased level a chest's pending loot and stack limit are kept at its stored position
+    /// and found from any alias: read at the alias, a generated chest there opened empty.
+    #[test]
+    fn a_chests_loot_is_found_from_every_copy() {
+        use crate::chunk::{ChunkExtras, PendingContainerLoot};
+        use horizon_core::nbt::{Compound, Tag};
+        let stored = (3, 70, 4);
+        let mut extras = ChunkExtras::default();
+        let loot = PendingContainerLoot {
+            table: Tag::String("minecraft:chests/ruined_portal".into()),
+            seed: Some(Tag::Long(7)),
+        };
+        extras.pending_loot.insert(stored, loot.clone());
+        let mut tag = Compound::new();
+        tag.insert("horizon:stack_limit".into(), Tag::Int(10));
+        extras
+            .block_entity_sources
+            .push((stored, Tag::Compound(tag)));
+        let mut chunk = Chunk::empty(0, 0);
+        chunk.saved = Some(Arc::new(extras));
+        let mut world = World::new(BlockStateId(0), 0);
+        // X repeats every four chunks, 64 blocks.
+        world.set_alias(crate::chunk_map::tests::repeat_x(4));
+        world.chunks.insert((0, 0), Arc::new(chunk));
+        for x in [3, 67, -61] {
+            let at = (x, 70, 4);
+            assert_eq!(
+                world.block_entity_extras(at).pending_loot,
+                Some(loot.clone()),
+                "x {x}"
+            );
+            assert_eq!(world.container_stack_limit(at), Some(10), "x {x}");
+        }
+        // A lock set at one copy locks every copy.
+        let mut lock = Compound::new();
+        lock.insert("lock".into(), Tag::Compound(Compound::new()));
+        world.set_block_lock((67, 70, 4), &Tag::Compound(lock));
+        for x in [3, 67, -61] {
+            assert!(world.block_lock((x, 70, 4)).is_some(), "lock at x {x}");
+        }
+        // A custom name set at one copy names every copy; clearing it at another clears it.
+        assert!(world.set_block_name((-61, 70, 4), Some(Tag::String("Box".into()))));
+        for x in [3, 67, -61] {
+            assert_eq!(
+                world.block_name((x, 70, 4)),
+                Some(&Tag::String("Box".into()))
+            );
+        }
+        assert!(!world.set_block_name((3, 70, 4), Some(Tag::String("Box".into()))));
+        assert!(world.set_block_name((67, 70, 4), None));
+        assert!(world.block_name((3, 70, 4)).is_none());
+        // So does a components map set at another.
+        let mut components = Compound::new();
+        let mut map = Compound::new();
+        map.insert("minecraft:custom_name".into(), Tag::String("Box".into()));
+        components.insert("components".into(), Tag::Compound(map));
+        assert!(world.set_block_entity_metadata((-61, 70, 4), &Tag::Compound(components)));
+        for x in [3, 67, -61] {
+            let source = world.block_entity_source((x, 70, 4)).expect("source");
+            assert!(source.get("components").is_some(), "components at x {x}");
+        }
+    }
+
     /// `/weather thunder` then `/weather clear` in a frozen world: the levels sit at their
     /// targets at every partial tick, where a tick of fading would have moved them 0.01.
     #[test]
@@ -1583,6 +1827,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_block_entity_change_marks_every_resident_section_of_the_3x3_columns() {
+        let mut world = World::new(BlockStateId(0), 0);
+        for column in [(0, 0), (1, 0), (0, 1), (-1, -1)] {
+            world
+                .chunks
+                .insert(column, Arc::new(Chunk::empty(column.0, column.1)));
+        }
+        world.mark_block_dirty(8, 70, 8);
+        assert_eq!(world.dirty_sections.len(), 4 * SECTIONS);
+        assert!(world.dirty_sections.contains(&(1, 0, 0)));
+        assert!(world.dirty_sections.contains(&(0, SECTIONS as i32 - 1, 1)));
+        assert!(world.dirty_sections.column(1, 1).is_empty());
+        world.dirty_sections.clear();
+        world.mark_block_dirty(8, MIN_Y - 1, 8);
+        assert!(world.dirty_sections.is_empty());
+        world.mark_block_dirty(40, 70, 40);
+        assert!(world.dirty_sections.is_empty());
+    }
+
     /// `ChunkAccess.getNoiseBiome` clamps the cell to the level. An End chunk read back from a
     /// save holds the table's first biome in the sections its widened column adds below Y 0
     /// and above 255, which a read there must not reach.
@@ -1643,6 +1907,9 @@ mod tests {
         // Past the top, and the palette of air below it.
         assert!(!world.may_hold([0, 400, 0], [0, 401, 0], nine));
         assert!(world.may_hold([0, 400, 0], [0, 401, 0], |s| s.0 == 0));
+        // An extreme height must not overflow the section arithmetic.
+        assert!(!world.may_hold([0, i32::MAX, 0], [0, i32::MAX, 0], nine));
+        assert!(world.may_hold([0, i32::MAX, 0], [0, i32::MAX, 0], |s| s.0 == 0));
     }
 }
 

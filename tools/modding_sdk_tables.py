@@ -49,6 +49,7 @@ TARGETS = {
     "x86_64-unknown-linux-gnu": "Linux, x86-64",
     "x86_64-pc-windows-gnu": "Windows, x86-64",
     "aarch64-apple-darwin": "macOS, Apple silicon",
+    "x86_64-apple-darwin": "macOS, Intel",
 }
 
 ROUTES = {
@@ -183,7 +184,7 @@ def export_surface(root):
     """This checkout's `surface.json`, exported by its own `horizon-stage`."""
     with tempfile.TemporaryDirectory() as folder:
         out = Path(folder) / "surface.json"
-        subprocess.run(["cargo", "run", "--quiet", "-p", "horizon-mod-api-gen", "--bin", "horizon-stage", "--",
+        subprocess.run(["cargo", "run", "--quiet", "-p", "horizon-stage", "--bin", "horizon-stage", "--",
                         "surface", str(root), str(out)],
                        cwd=root, check=True, stdout=sys.stderr)
         return json.loads(out.read_text())

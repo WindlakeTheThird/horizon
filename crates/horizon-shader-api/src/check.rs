@@ -7,14 +7,15 @@
 //! entry points, no `horizon_` names; in 0.2 none of the structs Horizon hands it
 //! constructed), then translated to SPIR-V, Metal and HLSL with its options at their
 //! defaults, minimums and maximums. With `[ray_tracing]`, post passes and the other stages that
-//! trace are checked twice: with the stub where rays miss and against the scene.
+//! trace are checked twice: with the stub where rays miss and against the scene. A compute pass that
+//! writes an `atomic<f32>` buffer is also parsed and validated on the GPU's float atomics.
 use crate::inputs::{
     COMPUTE_INPUT, DISPLACEMENT_INPUT, ENTITY_LIGHT_SOURCE, Frame, LIT_TINT, RAY_HIT, SHADED_TINT,
 };
 use crate::manifest::{OptionKind, PackOption};
 use crate::package::Pack;
 use crate::stages::{
-    Composed, GROUP, KEPT_BINDING, RAY_ENTITY_RETAINED_BINDING, RAY_ENTITY_STORE_BINDING,
+    Build, Composed, GROUP, KEPT_BINDING, RAY_ENTITY_RETAINED_BINDING, RAY_ENTITY_STORE_BINDING,
     RAY_LIGHTS_BINDING, RAY_LOOKS_BINDING, RAY_SCENE_BINDING, STEP_NAMES, StageKind, TRACE_NAMES,
     compose_traced, identifiers,
 };
@@ -61,6 +62,13 @@ fn problem(file: &str, message: impl Into<String>) -> Problem {
     }
 }
 
+/// `CheckedStage::module` and `CheckedStage::scene`, on the GPU's float atomics.
+#[derive(Debug)]
+pub struct FloatAtomics {
+    pub module: naga::Module,
+    pub scene: Option<naga::Module>,
+}
+
 /// One stage that passed, ready for the renderer.
 #[derive(Debug)]
 pub struct CheckedStage {
@@ -75,6 +83,10 @@ pub struct CheckedStage {
     /// while it binds the scene, on a device with ray queries. `module` is the same stage with a
     /// `trace` that misses, which every device takes.
     pub scene: Option<naga::Module>,
+    /// A compute pass that writes an `atomic<f32>` buffer, built on the GPU's float atomics: what
+    /// the renderer runs on a device that has them. `module` and `scene` add to it by compare and
+    /// swap, which every device takes.
+    pub float_atomics: Option<FloatAtomics>,
     /// The stage's WGSL without the entry points (the prelude, the shared
     /// files, the file), for a renderer that calls the stage function from
     /// its own shader (the sky).
@@ -90,8 +102,8 @@ pub struct CheckedStage {
 }
 
 impl CheckedStage {
-    /// Whether the stage against the scene reads the entity layer too: its pack's files name
-    /// `RAY_ENTITY` (`names_ray_entity`), so the renderer binds the layer for it.
+    /// Whether the stage against the scene binds the entity layer. Terrain-only
+    /// passes can share the pack's `RayHit` type without those bindings.
     pub fn traces_entities(&self) -> bool {
         self.scene.as_ref().is_some_and(|module| {
             module.global_variables.iter().any(|(_, g)| {
@@ -500,8 +512,8 @@ fn decode_png_within(
 }
 
 /// Checks every stage of `pack`, and that each option is an `override` of
-/// its type in some stage, or one `[shadow]` sizes its map by. Returns every problem
-/// found, not just the first.
+/// its type in some stage, or is read by a manifest key that does not require a WGSL override.
+/// Returns every problem found.
 pub fn check(pack: &Pack) -> Result<Report, Vec<Problem>> {
     let m = &pack.manifest;
     let stages = m
@@ -534,17 +546,33 @@ pub fn check(pack: &Pack) -> Result<Report, Vec<Problem>> {
             Err(p) => problems.extend(p),
         }
     }
-    // The options the shadow map's size, the sun's tilt and the moon's orbit follow need no
-    // `override`: the frame has the size, the directions and the moon.
-    let sizes: Vec<&String> = m
+    // These options are consumed by the renderer, so they need no WGSL override.
+    let renderer_options: Vec<&String> = m
         .shadow
         .iter()
-        .flat_map(|s| s.resolution_option.iter().chain(&s.distance_option))
+        .flat_map(|s| {
+            (s.resolution_option.iter())
+                .chain(&s.distance_option)
+                .chain(&s.entities_option)
+        })
+        .chain(m.reflection.iter().flat_map(|r| &r.scale_option))
         .chain(m.sky.iter().flat_map(|s| &s.moon_period_option))
         .chain(m.sky.iter().flat_map(|s| &s.sun_path_rotation_option))
+        .chain(m.post.iter().filter_map(|s| s.option.as_ref()))
+        .chain(m.kept.before_world.iter().filter_map(|s| s.option.as_ref()))
+        .chain(m.kept.resources.iter().filter_map(|r| r.option.as_ref()))
         .collect();
+    let cloud_option = m
+        .sky
+        .as_ref()
+        .and_then(|s| s.clouds.as_ref())
+        .and_then(crate::SkyClouds::option_id);
     if problems.is_empty() {
-        for option in m.options.iter().filter(|o| !sizes.contains(&&o.id)) {
+        for option in m
+            .options
+            .iter()
+            .filter(|o| !renderer_options.contains(&&o.id) && cloud_option != Some(o.id.as_str()))
+        {
             let used = checked.iter().any(|c| {
                 c.module
                     .overrides
@@ -607,7 +635,7 @@ fn check_entry(
 ) -> Result<CheckedStage, Vec<Problem>> {
     // First without the entry points, so a missing or mistyped stage function
     // is reported as such rather than as a call that doesn't resolve.
-    let mut own = compose_traced(pack, kind, file, at, false);
+    let mut own = compose_traced(pack, kind, file, at, Build::default());
     let entries = own.parts.pop().expect("entries are the last part");
     own.text.truncate(entries.1.start);
     if pack.manifest.ray_tracing.is_some() {
@@ -620,19 +648,43 @@ fn check_entry(
     if kind == StageKind::Material {
         own.text += crate::stages::PBR_STUB;
     }
-    let module = parse(&own).map_err(|mut problems| {
-        // A motion guide name the pack didn't ask for: say how to ask.
-        let names = ["`scene_motion`", "`motion_at`", "`MotionData`", "`MOTION_"];
-        for p in problems
-            .iter_mut()
-            .filter(|_| pack.manifest.motion.is_none())
-        {
-            if kind == StageKind::Post && names.iter().any(|n| p.message.contains(n)) {
-                p.message += "; the motion guide's names need `[motion]` in the manifest";
+    let module = match parse(&own) {
+        Ok(m) => m,
+        Err(mut problems) => {
+            // In naga 31+, `parse_str` type-checks the prelude's `trace_step` call to `ray_step`
+            // before `step_rules` runs. If `trace_step` failed due to a mistyped `ray_step`,
+            // re-parse with that stub call blanked out so `step_rules` reports the signature.
+            const STUB_CALL: &str = "_ = ray_step(RayCandidate(-1.0, 0u), state);";
+            if stepped(&own)
+                && problems.len() == 1
+                && problems[0].line == 0
+                && problems[0].column == 0
+                && !problems[0].message.contains("defines `struct RayState`")
+                && !problems[0].message.contains("WGSL has no recursion")
+                && let Some(pos) = own.text.find(STUB_CALL)
+            {
+                let mut stripped = own.text.clone();
+                stripped.replace_range(pos..pos + STUB_CALL.len(), &" ".repeat(STUB_CALL.len()));
+                if let Ok(m) = naga::front::wgsl::parse_str(&stripped) {
+                    let step_problems = step_rules(&m, &own);
+                    if !step_problems.is_empty() {
+                        return Err(step_problems);
+                    }
+                }
             }
+            // A motion guide name the pack didn't ask for: say how to ask.
+            let names = ["`scene_motion`", "`motion_at`", "`MotionData`", "`MOTION_"];
+            for p in problems
+                .iter_mut()
+                .filter(|_| pack.manifest.motion.is_none())
+            {
+                if kind == StageKind::Post && names.iter().any(|n| p.message.contains(n)) {
+                    p.message += "; the motion guide's names need `[motion]` in the manifest";
+                }
+            }
+            return Err(undeclared(problems, &pack.manifest, kind));
         }
-        undeclared(problems, &pack.manifest, kind)
-    })?;
+    };
     own.text.truncate(entries.1.start);
     let mut problems = signature(&module, kind, file);
     if kind == StageKind::Material && pack.manifest.displacement.is_some() {
@@ -652,7 +704,7 @@ fn check_entry(
     if !problems.is_empty() {
         return Err(problems);
     }
-    let composed = compose_traced(pack, kind, file, at, false);
+    let composed = compose_traced(pack, kind, file, at, Build::default());
     let module = parse(&composed)?;
     let info = validate(&module, &composed, Capabilities::default())?;
     let mut problems = sampled_data(&module, &info, &composed, &pack.manifest);
@@ -672,8 +724,14 @@ fn check_entry(
         return Err(problems);
     }
     // A stage whose composition is unchanged is built once.
-    let traced =
-        Some(compose_traced(pack, kind, file, at, true)).filter(|s| s.text != composed.text);
+    let built = |build| {
+        let stage = compose_traced(pack, kind, file, at, build);
+        (stage.text != composed.text).then_some(stage)
+    };
+    let traced = built(Build {
+        scene: true,
+        float_atomics: false,
+    });
     let steps = traced.as_ref().is_some_and(stepped);
     let scene = match traced {
         Some(mut composed) => {
@@ -721,6 +779,34 @@ fn check_entry(
                 .truncate(composed.parts.last().expect("entries").1.start);
             Some((module, info, composed.text))
         }
+        None => None,
+    };
+    // Only Horizon's functions differ from what is translated below, so it isn't translated again.
+    let float_atomics = |scene: bool| -> Result<Option<naga::Module>, Vec<Problem>> {
+        let build = Build {
+            scene,
+            float_atomics: true,
+        };
+        let Some(composed) = built(build) else {
+            return Ok(None);
+        };
+        let module = parse(&composed)?;
+        let rays = match scene {
+            true => Capabilities::RAY_QUERY,
+            false => Capabilities::empty(),
+        };
+        let capabilities = Capabilities::default() | Capabilities::SHADER_FLOAT32_ATOMIC | rays;
+        validate(&module, &composed, capabilities)?;
+        Ok(Some(module))
+    };
+    let float_atomics = match float_atomics(false)? {
+        Some(module) => Some(FloatAtomics {
+            module,
+            scene: match scene {
+                Some(_) => float_atomics(true)?,
+                None => None,
+            },
+        }),
         None => None,
     };
     let (expressions, texture_reads) = cost(scene.as_ref().map_or(&module, |s| &s.0));
@@ -783,6 +869,7 @@ fn check_entry(
         source: own.text,
         scene_source: scene.as_ref().map(|s| s.2.clone()),
         scene: scene.map(|s| s.0),
+        float_atomics,
         expressions,
         texture_reads,
         steps,
@@ -852,17 +939,25 @@ fn ray_queries(own: &Composed) -> Vec<Problem> {
 /// A pass's prelude declares only the kept resources it lists, so naga finds no other: where the
 /// name it doesn't resolve is one, `problems` say so.
 fn undeclared(mut problems: Vec<Problem>, m: &crate::Manifest, kind: StageKind) -> Vec<Problem> {
-    let kept = |n: &str| {
-        (m.kept.resources.iter()).any(|r| r.name == n || format!("{}_previous", r.name) == n)
-    };
+    let kept = |n: &str| (m.kept.resources.iter()).find(|r| r.names().iter().any(|name| name == n));
     for p in &mut problems {
         let name = (p
             .message
             .strip_prefix("no definition in scope for identifier: `"))
         .and_then(|n| n.split('`').next())
-        .filter(|n| kept(n));
-        if let Some(name) = name {
+        .and_then(|n| Some((n, kept(n)?)));
+        if let Some((name, resource)) = name {
+            let computes = matches!(kind, StageKind::Compute | StageKind::BeforeWorld);
             p.message = match kind {
+                _ if resource.is_float_atomic() && (computes || name != resource.name) => {
+                    let [add, load, store] = crate::kept::float_atomic_names(&resource.name);
+                    format!(
+                        "`{name}`: a compute pass that lists the atomic<f32> buffer `{0}` in \
+                         `writes` has `{add}`, `{load}` and `{store}`, not `{0}`; a stage that \
+                         lists it in `reads` has `{0}`",
+                        resource.name
+                    )
+                }
                 StageKind::Post | StageKind::Compute | StageKind::BeforeWorld => {
                     format!(
                         "`{name}` is a kept resource this pass doesn't list in `reads`/`writes`"
@@ -1238,7 +1333,8 @@ fn api_rules(module: &naga::Module, kind: StageKind, own: &Composed) -> Vec<Prob
 }
 
 /// The pack's files construct none of the structs Horizon hands a stage (`Frame`, the
-/// stage inputs, the post helpers' `SurfaceData`, `RayHit`, `RayLight` and `RayCandidate`). They may gain fields, which would break a
+/// stage inputs, the post helpers' `SurfaceData`, `AlbedoData`, `RayHit`, `RayLight` and
+/// `RayCandidate`). They may gain fields, which would break a
 /// positional `PostInput(...)`; reading them and passing them along stay as they are. `Surface`,
 /// which `material` returns, is built.
 fn constructions(module: &naga::Module, own: &Composed) -> Vec<Problem> {
@@ -1250,6 +1346,7 @@ fn constructions(module: &naga::Module, own: &Composed) -> Vec<Problem> {
             DISPLACEMENT_INPUT.name,
             COMPUTE_INPUT.name,
             "SurfaceData",
+            "AlbedoData",
             RAY_HIT.name,
             "RayLight",
             CANDIDATE,
@@ -1735,6 +1832,7 @@ fn translate_entry_backends(
         },
         &naga::back::hlsl::PipelineOptions {
             entry_point: Some((stage, entry_point.to_owned())),
+            multisampled: false,
         },
     )
     .write(m, i, None)

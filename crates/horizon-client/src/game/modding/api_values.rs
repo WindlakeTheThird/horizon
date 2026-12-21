@@ -498,9 +498,13 @@ pub(crate) fn install_stack_hooks() {
 
 struct ApiSlot<'a> {
     engine: &'a mut dyn crate::menu::SlotView,
+    direction: mod_api::StackedOnOtherDirection,
     invalid: bool,
 }
 impl mod_api::item::menu::SlotView for ApiSlot<'_> {
+    fn stacking_direction(&self) -> mod_api::StackedOnOtherDirection {
+        self.direction
+    }
     fn item(&self) -> Option<ApiStack> {
         self.engine.item().and_then(|s| s.try_into_api().ok())
     }
@@ -512,6 +516,20 @@ impl mod_api::item::menu::SlotView for ApiSlot<'_> {
     }
     fn allow_modification(&self) -> bool {
         self.engine.allow_modification()
+    }
+    fn set(&mut self, stack: Option<ApiStack>) {
+        let value = match stack
+            .as_ref()
+            .map(|s| s.try_into_engine(self.engine.items()))
+            .transpose()
+        {
+            Ok(s) => s,
+            Err(_) => {
+                self.invalid = true;
+                return;
+            }
+        };
+        self.engine.set(value);
     }
     fn safe_insert(&mut self, stack: Option<ApiStack>, count: u32) -> Option<ApiStack> {
         let value = match stack
@@ -577,9 +595,32 @@ pub(crate) fn stacked_on_other(
     event: &mut crate::menu::StackedOnOther<'_>,
     canceled: &mut bool,
 ) {
-    if !mod_api::__private::listened(mod_api::HookId::ItemStackedOnOther) {
-        return;
-    }
+    let target_item: Option<std::sync::Arc<str>> = match event.direction {
+        mod_api::StackedOnOtherDirection::Event => {
+            if !mod_api::__private::listened(mod_api::HookId::ItemStackedOnOther) {
+                return;
+            }
+            None
+        }
+        mod_api::StackedOnOtherDirection::CarriedOnOther => {
+            if !mod_api::__private::has_part_hook(mod_api::HookId::ItemStackedOnOther) {
+                return;
+            }
+            let Some(item) = event.carried.0.as_ref().map(|s| s.item.clone()) else {
+                return;
+            };
+            Some(item)
+        }
+        mod_api::StackedOnOtherDirection::OtherStackedOnMe => {
+            if !mod_api::__private::has_part_hook(mod_api::HookId::ItemStackedOnOther) {
+                return;
+            }
+            let Some(item) = event.clicked.item().map(|s| s.item) else {
+                return;
+            };
+            Some(item)
+        }
+    };
     let Ok(mut carried) = event.carried.0.try_into_api() else {
         return;
     };
@@ -589,6 +630,7 @@ pub(crate) fn stacked_on_other(
     let mut run = |clicked: &mut dyn crate::menu::SlotView| {
         let mut slot = ApiSlot {
             engine: clicked,
+            direction: event.direction,
             invalid: false,
         };
         let mut api = mod_api::item::menu::StackedOnOther {
@@ -602,11 +644,21 @@ pub(crate) fn stacked_on_other(
             clicked: &mut slot,
             cancellation_result,
         };
-        mod_api::dispatch_item_stacked_on_other(
-            &horizon_client_render::api_context::LoopReader(context).context(),
-            &mut api,
-            &mut candidate_canceled,
-        );
+        let reader = horizon_client_render::api_context::LoopReader(context);
+        let loop_ctx = reader.context();
+        match target_item.as_deref() {
+            None => mod_api::dispatch_item_stacked_on_other(
+                &loop_ctx,
+                &mut api,
+                &mut candidate_canceled,
+            ),
+            Some(item) => mod_api::dispatch_item_stacked_on_other_part(
+                item,
+                &loop_ctx,
+                &mut api,
+                &mut candidate_canceled,
+            ),
+        }
         cancellation_result = api.cancellation_result;
         if slot.invalid {
             return false;
@@ -1049,9 +1101,73 @@ mod brewed_boundary_tests {
     }
 }
 
+#[cfg(test)]
+mod anvil_craft_boundary_tests {
+    use super::*;
+    struct NoHost;
+    impl mod_api::Host for NoHost {}
+    mod_api::impl_host_areas!(NoHost);
+    impl mod_api::ServerHost for NoHost {}
+    mod_api::impl_server_host_areas!(NoHost);
+    struct Watch(std::sync::Arc<std::sync::Mutex<Vec<(&'static str, i32)>>>);
+    #[mod_api::__subscriptions]
+    impl mod_api::Hooks for Watch {
+        fn anvil_craft_pre(
+            &self,
+            _: &mut dyn mod_api::ServerHost,
+            event: &mut mod_api::AnvilCraftPreEvent<'_>,
+        ) -> mod_api::Flow {
+            self.0.lock().unwrap().push(("pre", event.craft.xp_cost));
+            mod_api::Flow::Continue
+        }
+        fn anvil_craft_post(
+            &self,
+            _: &mut dyn mod_api::ServerHost,
+            event: &mut mod_api::AnvilCraftPostEvent<'_>,
+        ) {
+            self.0.lock().unwrap().push(("post", event.craft.xp_cost));
+        }
+    }
+    #[test]
+    fn anvil_craft_pre_and_post_receive_the_converted_xp_cost() {
+        prepare_stack_boundary_tests();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        mod_platform::testing::with_mods(
+            vec![mod_api::ModEntry::new(
+                "watch",
+                Box::new(Watch(seen.clone())),
+            )]
+            .into(),
+            || {
+                let craft = crate::menu::AnvilCraft {
+                    left: Some(EngineStack::new("minecraft:iron_sword", 1)),
+                    right: Some(EngineStack::new("minecraft:stick", 1)),
+                    output: EngineStack::new("minecraft:iron_sword", 1),
+                    xp_cost: 7,
+                }
+                .try_into_api()
+                .unwrap();
+                let mut cancel = false;
+                mod_api::dispatch_anvil_craft_pre(
+                    &mut NoHost,
+                    9,
+                    "Steve",
+                    [1, 64, 2],
+                    &craft,
+                    &mut cancel,
+                );
+                assert!(!cancel);
+                mod_api::dispatch_anvil_craft_post(&mut NoHost, 9, "Steve", [1, 64, 2], &craft);
+            },
+        );
+        assert_eq!(*seen.lock().unwrap(), [("pre", 7), ("post", 7)]);
+    }
+}
+
 impl super::Game<'_> {
     pub(in crate::game) fn api_block_entity_update_tag(
         pos: [i32; 3],
+        level: mod_api::LevelRef,
         entity: &crate::containers::ModBlockEntity,
         tag: &mut Option<horizon_core::nbt::Compound>,
     ) {
@@ -1059,8 +1175,30 @@ impl super::Game<'_> {
             return;
         }
         if let Ok(api) = entity.try_into_api() {
-            Self::native_block_entity_update_tag(pos, &api, tag);
+            Self::native_block_entity_update_tag(pos, level, &api, tag);
         }
+    }
+    /// `BlockEntity.collectImplicitComponents` of the mod block entity at `pos`: the components
+    /// its Part adds to the ones it collects. None for any other block entity, and for one whose
+    /// Part adds none.
+    pub(in crate::game) fn mod_entity_components(
+        &self,
+        pos: [i32; 3],
+    ) -> Option<horizon_core::nbt::Compound> {
+        if !mod_api::__private::has_part_hook(mod_api::HookId::BlockEntityCollectComponents) {
+            return None;
+        }
+        let Some(crate::containers::BlockEntity::Mod(entity)) =
+            self.world.block_entities.get(&(pos[0], pos[1], pos[2]))
+        else {
+            return None;
+        };
+        let (Some(level), Ok(api)) = (self.level(self.dim.id()), entity.try_into_api()) else {
+            return None;
+        };
+        let mut added = None;
+        Self::native_block_entity_collect_components(pos, level, &api, &mut added);
+        added.filter(|added| !added.is_empty())
     }
     pub(in crate::game) fn api_block_entity_submit(
         &self,
@@ -1118,19 +1256,51 @@ impl super::Game<'_> {
 
     pub(in crate::game) fn api_menu_button(
         &mut self,
-        context: &mod_api::item::menu::MenuButtonContext,
-        entity: &mut crate::containers::ModBlockEntity,
+        menu: &str,
+        context: &mod_api::item::menu::MenuButtonClickContext,
+        entity: Option<&mut crate::containers::ModBlockEntity>,
         carried: &mut Option<EngineStack>,
+        legacy: Option<&mod_api::item::menu::MenuButtonContext>,
+        valid: impl FnOnce(&Self) -> bool,
     ) {
-        if !mod_api::__private::has_part_hook(mod_api::HookId::MenuButton) {
+        if !mod_api::__private::has_part_hook(mod_api::HookId::MenuButtonClick)
+            && (legacy.is_none()
+                || (!mod_api::__private::has_part_hook(mod_api::HookId::MenuButton)
+                    && !mod_api::__private::has_part_hook(mod_api::HookId::MenuButtonValid)))
+        {
             return;
         }
-        let (Ok(mut api), Ok(mut cursor)) = (entity.try_into_api(), carried.try_into_api()) else {
+        let Ok(mut cursor) = carried.try_into_api() else {
             return;
         };
-        let revision = api.revision();
+        let mut api_entity = match entity {
+            Some(entity) => {
+                let Ok(api) = entity.try_into_api() else {
+                    return;
+                };
+                let revision = api.revision();
+                Some((entity, api, revision))
+            }
+            None => None,
+        };
         let original = cursor.clone();
-        self.native_menu_button(context, &mut api, &mut cursor);
+        if let (Some(context), Some((_, api, _))) = (legacy, api_entity.as_mut()) {
+            let mut cancel = false;
+            self.native_menu_button_valid(context, api, &mut cancel);
+            if cancel {
+                return;
+            }
+            self.native_menu_button(context, api, &mut cursor);
+        }
+        self.native_menu_button_click(
+            menu,
+            context,
+            api_entity.as_mut().map(|(_, api, _)| api),
+            &mut cursor,
+        );
+        if !valid(self) {
+            return;
+        }
         let cursor = if cursor == original {
             Ok(None)
         } else {
@@ -1139,15 +1309,26 @@ impl super::Game<'_> {
                 .map(Some)
                 .map_err(|_| BlockEntitySnapshotError::InvalidStack)
         };
-        if let Ok(Some(cursor)) = finish_block_entity_writeback(
-            entity,
-            &api,
-            revision,
-            self.items(),
-            "menu_button",
-            cursor,
-        ) {
-            *carried = cursor;
+        match api_entity {
+            Some((entity, api, revision)) => {
+                if let Ok(Some(cursor)) = finish_block_entity_writeback(
+                    entity,
+                    &api,
+                    revision,
+                    self.items(),
+                    "menu_button",
+                    cursor,
+                ) {
+                    *carried = cursor;
+                }
+            }
+            None => match cursor {
+                Ok(Some(cursor)) => *carried = cursor,
+                Ok(None) => {}
+                Err(error) => {
+                    log::warn!("mod menu_button cursor write refused: {error:?}");
+                }
+            },
         }
     }
     pub(in crate::game) fn api_menu_quick_move(
@@ -1951,6 +2132,29 @@ mod gui_draw_boundary_tests {
                 tex: [128, 64],
                 color: 0xAABBCCDD,
             },
+            D::PlayerFace {
+                uuid: 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210,
+                x: 71,
+                y: -72,
+                size: 16,
+                hat: true,
+                flip: true,
+                color: 0x80FF_CCAA,
+            },
+            D::Triangles(vec![[
+                horizon_client::hud_layout::GuiVertex {
+                    pos: [1.0, 2.0],
+                    argb: 0xFFFF_0000,
+                },
+                horizon_client::hud_layout::GuiVertex {
+                    pos: [3.0, 4.0],
+                    argb: 0x8000_FF00,
+                },
+                horizon_client::hud_layout::GuiVertex {
+                    pos: [5.0, 6.0],
+                    argb: 0x4000_00FF,
+                },
+            ]]),
         ];
         let api = commands.try_into_api().unwrap();
         let actual: Result<Vec<D>, mod_api::text::TextFormError> = api.try_into_engine(&());
@@ -2005,9 +2209,11 @@ mod placement_snapshot_tests {
             face: horizon_core::geometry::Direction::Up,
             hit: horizon_core::geometry::Vec3::new(4.25, 5.5, 6.75),
             inside: true,
-            yaw: -45.0,
-            pitch: 90.0,
-            sneaking: true,
+            source: horizon_world::level::PlacementSource::Player {
+                yaw: -45.0,
+                pitch: 90.0,
+                sneaking: true,
+            },
             item: "minecraft:stone".into(),
             replace_clicked: true,
         };
@@ -2020,15 +2226,31 @@ mod placement_snapshot_tests {
         assert_eq!(snapshot.face, horizon_core::geometry::Direction::Up);
         assert_eq!(snapshot.hit, [4.25, 5.5, 6.75]);
         assert!(snapshot.inside);
-        assert_eq!(snapshot.yaw, -45.0);
-        assert_eq!(snapshot.pitch, 90.0);
-        assert!(snapshot.sneaking && snapshot.replace_clicked);
+        assert_eq!(
+            snapshot.source,
+            mod_api::PlacementSource::Player {
+                yaw: -45.0,
+                pitch: 90.0,
+                sneaking: true,
+            }
+        );
+        assert!(snapshot.replace_clicked);
         assert_eq!(
             snapshot.item,
             mod_api::__private::item_key("minecraft:stone")
         );
+        engine.source = horizon_world::level::PlacementSource::Directional {
+            direction: horizon_core::geometry::Direction::South,
+        };
+        let directional = engine.try_into_api().unwrap();
+        assert_eq!(
+            directional.source,
+            mod_api::PlacementSource::Directional {
+                direction: horizon_core::geometry::Direction::South,
+            }
+        );
         engine.item.clear();
-        let mut empty = snapshot;
+        let mut empty = directional;
         empty.item = None;
         assert_eq!(engine.try_into_api(), Ok(empty));
         engine.item = "missing:item".into();
@@ -2149,3 +2371,92 @@ pub(crate) use loot_values::{dispatch_loot_condition, dispatch_loot_function};
 #[cfg(test)]
 #[path = "api_values/small_values.rs"]
 mod small_values;
+
+/// `added` over the `components` of the saved block entity `saved`, for Ctrl + pick-block, which
+/// applies them as `collectComponents` and leaves them out of the stack's block entity data
+/// (`saveCustomOnly`): the hook's values win.
+pub(in crate::game) fn merge_components(
+    saved: &mut horizon_core::nbt::Tag,
+    added: Option<horizon_core::nbt::Compound>,
+) {
+    use horizon_core::nbt::Tag;
+    let Some(added) = added.filter(|added| !added.is_empty()) else {
+        return;
+    };
+    let mut components = match saved.get("components") {
+        Some(Tag::Compound(existing)) => existing.clone(),
+        _ => Default::default(),
+    };
+    components.extend(added);
+    if let Tag::Compound(saved) = saved {
+        saved.insert("components".into(), Tag::Compound(components));
+    }
+}
+
+/// A loot roll's collected block entity components (`LootPlace::block_entity_components`,
+/// `BlockEntity.collectComponents`) with a mod block entity's `added` over them: what
+/// `copy_components` with `source` `block_entity` and a block predicate's `components` read.
+/// The saved tag that `copy_custom_data` and `copy_name` read is left as it was.
+pub(in crate::game) fn add_implicit_components(
+    collected: &mut Option<horizon_core::nbt::Tag>,
+    added: Option<horizon_core::nbt::Compound>,
+) {
+    if let (Some(horizon_core::nbt::Tag::Compound(collected)), Some(added)) =
+        (collected.as_mut(), added)
+    {
+        collected.extend(added);
+    }
+}
+
+#[cfg(test)]
+mod collect_components_tests {
+    use super::{add_implicit_components, merge_components};
+    use horizon_core::nbt::{Compound, Tag, parse_snbt};
+
+    fn saved() -> Tag {
+        parse_snbt("{id:\"test:bin\",x:1,y:2,z:3,components:{\"minecraft:custom_name\":\"Bin\",\"test:energy\":1}}")
+            .unwrap()
+            .0
+    }
+
+    #[test]
+    fn hook_components_go_over_the_stored_ones() {
+        let mut tag = saved();
+        let added = Compound::from([("test:energy".into(), Tag::Int(40))]);
+        merge_components(&mut tag, Some(added));
+        let components = tag.get("components").unwrap();
+        assert_eq!(components.get("test:energy"), Some(&Tag::Int(40)));
+        assert_eq!(
+            components.get("minecraft:custom_name"),
+            Some(&Tag::String("Bin".into()))
+        );
+    }
+
+    #[test]
+    fn a_loot_roll_collects_the_added_components_and_keeps_its_own() {
+        let mut collected = Some(Tag::Compound(Compound::from([(
+            "minecraft:custom_name".into(),
+            Tag::String("Bin".into()),
+        )])));
+        let added = Compound::from([("test:energy".into(), Tag::Int(40))]);
+        add_implicit_components(&mut collected, Some(added));
+        let collected = collected.expect("still collected");
+        assert_eq!(collected.get("test:energy"), Some(&Tag::Int(40)));
+        assert_eq!(
+            collected.get("minecraft:custom_name"),
+            Some(&Tag::String("Bin".into()))
+        );
+
+        let mut none = None;
+        add_implicit_components(&mut none, Some(Compound::new()));
+        assert_eq!(none, None, "a roll without a block entity collects nothing");
+    }
+
+    #[test]
+    fn no_answer_leaves_the_saved_tag_as_it_was() {
+        let mut tag = saved();
+        merge_components(&mut tag, None);
+        merge_components(&mut tag, Some(Compound::new()));
+        assert_eq!(tag, saved());
+    }
+}

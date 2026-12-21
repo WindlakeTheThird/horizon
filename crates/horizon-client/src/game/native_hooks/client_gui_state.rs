@@ -77,6 +77,21 @@ impl Game<'_> {
         })
     }
 
+    /// The identity of the stock screen a mod screen replaced or covers, if any.
+    pub(in crate::game) fn replaced_screen(&self) -> Option<mod_api::ScreenIdentity> {
+        if self.screen != Screen::Mod {
+            return None;
+        }
+        let replaced = self.native_replaced_screen?;
+        Some(mod_api::ScreenIdentity {
+            id: replaced.id().to_owned(),
+            menu: match replaced {
+                ReplacedScreen::Stock(screen) => self.screen_menu_name(screen).map(str::to_owned),
+                ReplacedScreen::Title(_) => None,
+            },
+        })
+    }
+
     pub(in crate::game) fn title_splash(&self) -> Option<String> {
         let title = self.title.as_ref()?;
         if !self.title_screen_render_uncovered() {

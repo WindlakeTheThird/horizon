@@ -2,6 +2,31 @@ use super::*;
 use std::sync::Mutex;
 
 #[test]
+fn clamp_compilation_uses_the_declared_input_range() {
+    let mut graph = DensityGraph::new();
+    // The binding intentionally samples outside its declared bounds.
+    let input = graph
+        .bind(
+            Arc::new(ConstantSampler(3.0)),
+            Interval::exact(0.0).unwrap(),
+            7,
+        )
+        .unwrap();
+    let root = graph
+        .insert(GraphNode::Clamp {
+            input,
+            min: -1.0,
+            max: 1.0,
+        })
+        .unwrap();
+    let sampler = DensityCompiler::new(graph).compile_raw(root).unwrap();
+    assert_eq!(
+        sampler.sample_value(&mut SamplerContext::default(), [0; 3]),
+        Ok(3.0)
+    );
+}
+
+#[test]
 fn power_literal_selection_retains_signed_zeros_and_negative_fallback_behavior() {
     let signaling_base = UnarySampler {
         input: Arc::new(ConstantSampler(0.0)),
@@ -602,4 +627,146 @@ fn positive_y_bounds_read_a_y_range_choice_with_a_nonpositive_fallback() {
     let not_y = choice(&mut graph, noise_like, 0.0, 50.0, minus_one);
     assert_eq!(graph.positive_y_bounds(not_y), Ok(None));
     assert_eq!(graph.positive_y_bounds(gradient), Ok(None));
+}
+
+#[test]
+fn rung2_export_unwraps_cache_and_mirrors_divide_fold() {
+    let mut graph = DensityGraph::new();
+    let two = graph.insert(GraphNode::Constant(2.0)).unwrap();
+    let four = graph.insert(GraphNode::Constant(4.0)).unwrap();
+    let square = graph
+        .insert(GraphNode::Unary {
+            kind: GraphUnary::Square,
+            input: two,
+        })
+        .unwrap();
+    let divide = graph
+        .insert(GraphNode::Binary {
+            kind: GraphBinary::Divide,
+            left: square,
+            right: four,
+        })
+        .unwrap();
+    let clamp = graph
+        .insert(GraphNode::Clamp {
+            input: divide,
+            min: -1.0,
+            max: 10.0,
+        })
+        .unwrap();
+    let cached = graph.insert(GraphNode::Cache(clamp)).unwrap();
+    let compiler = DensityCompiler::new(graph);
+    let program = compiler.try_export_rung2(cached).unwrap();
+    // compile_binary folds x / 4.0 to x * (1.0 / 4.0); export mirrors it.
+    let DensityProgram::Clamp { input, .. } = &program else {
+        panic!("expected clamp export, got {program:?}")
+    };
+    let DensityProgram::Binary { kind, right, .. } = &**input else {
+        panic!("expected binary export, got {input:?}")
+    };
+    assert_eq!(*kind, BinaryKind::Multiply);
+    assert_eq!(**right, DensityProgram::Constant(0.25));
+    let sampler = compiler.compile_raw(clamp).unwrap();
+    let expected = sampler
+        .sample_value(&mut SamplerContext::default(), [0; 3])
+        .unwrap();
+    assert_eq!(expected.to_bits(), 1.0f32.to_bits());
+    assert_eq!(program.evaluate(123.0).to_bits(), expected.to_bits());
+    assert!(compiler.rung2_blockers(cached).is_empty());
+}
+
+#[test]
+fn rung2_export_bounds_shared_subgraph_expansion() {
+    let mut graph = DensityGraph::new();
+    let mut root = graph.insert(GraphNode::Constant(1.0)).unwrap();
+    // Every node references the previous one twice, so n + 1 graph nodes
+    // describe 2^n program nodes. The graph is tiny and within the depth
+    // limit; only the export budget bounds the expansion.
+    let depth = MAX_PROGRAM_NODES.ilog2() as usize + 1;
+    for _ in 0..depth {
+        root = graph
+            .insert(GraphNode::Binary {
+                kind: GraphBinary::Add,
+                left: root,
+                right: root,
+            })
+            .unwrap();
+    }
+    let compiler = DensityCompiler::new(graph);
+    assert!(compiler.rung2_blockers(root).is_empty());
+    assert_eq!(
+        compiler.try_export_rung2(root).unwrap_err().reason,
+        ProgramExportReason::ProgramTooLarge
+    );
+}
+
+#[test]
+fn rung2_blockers_classify_each_reachable_blocker_once() {
+    let mut graph = DensityGraph::new();
+    let four = graph.insert(GraphNode::Constant(4.0)).unwrap();
+    let sqrt = graph
+        .insert(GraphNode::Unary {
+            kind: GraphUnary::Sqrt,
+            input: four,
+        })
+        .unwrap();
+    let slice = graph
+        .insert(GraphNode::Slice {
+            axis: crate::geometry::Axis::Y,
+            coordinate: 0,
+            input: sqrt,
+        })
+        .unwrap();
+    let bound = graph
+        .bind(
+            Arc::new(ConstantSampler(1.0)),
+            Interval::exact(1.0).unwrap(),
+            7,
+        )
+        .unwrap();
+    let root = graph
+        .insert(GraphNode::Binary {
+            kind: GraphBinary::Add,
+            left: slice,
+            right: bound,
+        })
+        .unwrap();
+    let compiler = DensityCompiler::new(graph);
+    let blockers = compiler.rung2_blockers(root);
+    let reasons: Vec<ProgramExportReason> = blockers.iter().map(|blocker| blocker.reason).collect();
+    assert_eq!(
+        reasons,
+        vec![
+            ProgramExportReason::NeedsContext,
+            ProgramExportReason::UnsupportedOperation,
+            ProgramExportReason::BoundSampler,
+        ]
+    );
+    assert_eq!(
+        compiler.try_export_rung2(root).unwrap_err().reason,
+        ProgramExportReason::NeedsContext
+    );
+}
+
+#[test]
+fn rung2_leaves_26_4_upscale_on_the_cpu() {
+    let mut graph = DensityGraph::new();
+    let input = graph.insert(GraphNode::Constant(4.0)).unwrap();
+    let root = graph
+        .insert(GraphNode::Upscale {
+            input,
+            axes: [UpscaleAxis {
+                mode: UpscaleMode::NearestNeighbor,
+                cell_size: 2,
+            }; 3],
+        })
+        .unwrap();
+    let compiler = DensityCompiler::new(graph);
+    let blocker = compiler.try_export_rung2(root).unwrap_err();
+    assert_eq!(blocker.node_kind, "Upscale");
+    assert_eq!(blocker.reason, ProgramExportReason::NeedsContext);
+    let blockers = compiler.rung2_blockers(root);
+    assert_eq!(blockers.len(), 1);
+    assert_eq!(blockers[0].node_kind, "Upscale");
+    assert_eq!(blockers[0].reason, ProgramExportReason::NeedsContext);
 }

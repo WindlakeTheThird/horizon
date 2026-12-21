@@ -63,6 +63,23 @@ impl Tracker {
     }
 }
 
+/// `Mob.doHurtTarget` with species overrides (`Creeper.doHurtTarget` returns `true` without
+/// hurting; `Warden.doHurtTarget` plays its impact animation/sound and sets sonic-boom cooldown
+/// before calling `Mob.doHurtTarget`). Returns `true` when the species override answered `true`
+/// immediately without emitting a hit event; otherwise the caller reads `combat.hit_landed` after
+/// dispatching `cx.events`.
+pub fn do_hurt_target_any(m: &mut Mob, who: Who, cx: &mut Cx) -> bool {
+    if m.species() == Species::Creeper {
+        return true;
+    }
+    if m.species() == Species::Warden {
+        super::warden::do_hurt_target(m, who, cx.w, cx.level, cx.events);
+        return false;
+    }
+    do_hurt_target(m, who, cx);
+    false
+}
+
 pub fn do_hurt_target(m: &mut Mob, who: Who, cx: &mut Cx) {
     if m.species() == Species::IronGolem {
         return super::golem::iron_hurt_target(m, who, cx);
@@ -112,6 +129,13 @@ pub fn do_hurt_target(m: &mut Mob, who: Who, cx: &mut Cx) {
                 })
             }
         }
+        // Frostbite.doHurtTarget: freezing for 3 s on a living target.
+        Species::Frostbite => cx.events.push(MobEvent::EffectPlayer {
+            effect: "minecraft:freezing",
+            ticks: 60,
+            amplifier: 0,
+            ambient: false,
+        }),
         Species::WitherSkeleton => cx.events.push(MobEvent::EffectPlayer {
             effect: "minecraft:wither",
             ticks: 200,
@@ -145,13 +169,14 @@ pub fn do_hurt_target(m: &mut Mob, who: Who, cx: &mut Cx) {
     match who {
         Who::Player => cx.events.push(cx.w.route_player_event(match effect {
             Some((effect, ticks, amplifier)) => MobEvent::AttackPlayerWithEffect {
+                attacker: m.id,
                 amount,
                 from,
                 effect,
                 ticks,
                 amplifier,
             },
-            None => MobEvent::AttackPlayer(amount, from),
+            None => MobEvent::AttackPlayer(amount, from, m.id),
         })),
         Who::Mob(id) => cx.events.push(match effect {
             Some((effect, ticks, amplifier)) => MobEvent::AttackMobWithEffect {
@@ -193,6 +218,11 @@ pub fn do_hurt_target(m: &mut Mob, who: Who, cx: &mut Cx) {
     if burn > 0 {
         cx.events
             .push(cx.w.route_player_event(MobEvent::IgniteIfHit(who, burn)));
+    }
+    // Overrides that don't call super (sting, ram, etc.) don't set this.
+    // Creeper.doHurtTarget just returns true.
+    if m.species() != Species::Creeper {
+        cx.events.push(cx.w.set_last_hurt_mob(m.id, who, true));
     }
     // Mob.doHurtTarget ends with playAttackSound once the hit landed.
     if super::creaking::is_creaking(m) {

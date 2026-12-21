@@ -113,6 +113,9 @@ impl EndIslandSampler {
     }
 }
 impl DensitySampler for EndIslandSampler {
+    fn pointwise_inputs(&self) -> Option<Vec<&Arc<dyn DensitySampler>>> {
+        Some(Vec::new())
+    }
     fn sample_value(&self, _: &mut SamplerContext, position: [i32; 3]) -> Result<f32, SampleError> {
         Ok(self.density(position[0], position[2]))
     }
@@ -133,7 +136,7 @@ impl DensitySampler for EndIslandSampler {
                     Some(islands) => Self::density_from_islands(block_x, block_z, islands),
                     None => self.density(block_x, block_z),
                 };
-                let start = (x + z * sx) * sy;
+                let start = (z + x * sz) * sy;
                 buffer[start..start + sy].fill(value);
             }
         }

@@ -24,7 +24,7 @@ fn fixture() -> Fixture {
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../.local/horizon-client/26.3")
+                .join("../../.local/horizon-client/26.4.1")
         });
     let assets = Assets::load(&root).unwrap();
     let facts = BlockFacts::load(&root, assets.registry).unwrap();
@@ -96,6 +96,7 @@ fn mesh(
         leaf_culling: mode,
         hidden_states: &[],
         part_tables: Default::default(),
+        model_data: &[],
     };
     mesher.mesh(&region, sy)
 }
@@ -338,6 +339,7 @@ fn a_hidden_state_draws_nothing_and_shows_its_neighbours_face() {
             leaf_culling: LeafCullingMode::Off,
             hidden_states: hidden,
             part_tables: Default::default(),
+            model_data: &[],
         };
         mesher.mesh(&around(&chunk), 4).solid.len() / 4
     };

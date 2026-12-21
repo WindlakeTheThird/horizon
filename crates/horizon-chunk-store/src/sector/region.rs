@@ -12,13 +12,14 @@ use super::{
 };
 use crate::{
     Key,
-    vfs::{VFile, WriteClass, read_exact_at},
+    vfs::{VFile, WriteClass},
 };
 use std::{
+    cell::RefCell,
     collections::HashMap,
     io,
     sync::{
-        Arc, Mutex, OnceLock, RwLock,
+        Arc, Mutex, RwLock,
         atomic::{
             AtomicU64,
             Ordering::{Relaxed, SeqCst},
@@ -130,7 +131,11 @@ pub struct Region {
     pub rz: i32,
     pub file: Arc<dyn VFile>,
     pub shift: u32,
-    tables: Box<[OnceLock<KindTable>]>,
+    /// Kind tables by kind, grown only to the highest kind in use: entry
+    /// `kind` is `Some` once a table exists for it. A region normally holds
+    /// only the chunk/entities/poi kinds, so this stays a few entries instead
+    /// of reserving a locked slot for all 256 kinds in every open region.
+    tables: RwLock<Vec<Option<Arc<KindTable>>>>,
     /// Set when the committed index fails its checksum: every access is an error.
     pub damaged: Option<String>,
     /// No record of this file lies past this many bytes: the file's length at open,
@@ -207,6 +212,82 @@ fn key_of(kind: u8, slot: usize, rx: i32, rz: i32) -> Key {
     )
 }
 
+/// Chunk size for the filling read below.
+const READ_CHUNK_BYTES: usize = 64 * 1024;
+
+thread_local! {
+    /// Initialized scratch a filling read copies through, reused across
+    /// reads on this thread so its one-time zero-fill is never paid per
+    /// record. Held only for the duration of one fill; a reentrant fill
+    /// on the same thread finds it taken and allocates its own.
+    static READ_SCRATCH: RefCell<Vec<u8>> = RefCell::new(vec![0u8; READ_CHUNK_BYTES]);
+}
+
+/// Storage for a positional read, filled before any of it is inspected:
+/// not a zero-filled `vec![0u8; len]` memset per read. `bytes` is an
+/// ordinary initialized `Vec<u8>` grown chunk by chunk with
+/// `extend_from_slice` from the scratch above, so no `&mut [u8]` is ever
+/// formed over uninitialized memory. A short or failed read reports how
+/// many bytes arrived; callers must only use the buffer when that is
+/// the whole `len`.
+struct ReadBuffer {
+    bytes: Vec<u8>,
+    want: usize,
+}
+
+impl ReadBuffer {
+    fn new(len: usize) -> Self {
+        Self {
+            bytes: Vec::with_capacity(len),
+            want: len,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.want
+    }
+
+    /// Fill the buffer at `at`, returning the bytes read (short only at
+    /// end of file). `read_at` returns at most the remaining length.
+    fn fill(&mut self, file: &dyn VFile, at: u64) -> io::Result<usize> {
+        let want = self.want;
+        let mut scratch = READ_SCRATCH.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot.is_empty() {
+                vec![0u8; READ_CHUNK_BYTES]
+            } else {
+                std::mem::take(&mut *slot)
+            }
+        });
+        let mut done = 0;
+        let mut result = Ok(());
+        while done < want {
+            let take = (want - done).min(scratch.len());
+            match file.read_at(&mut scratch[..take], at + done as u64) {
+                Ok(0) => break,
+                Ok(n) => {
+                    self.bytes.extend_from_slice(&scratch[..n]);
+                    done += n;
+                }
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            }
+        }
+        if READ_SCRATCH.with(|slot| slot.borrow_mut().is_empty()) {
+            READ_SCRATCH.with(|slot| *slot.borrow_mut() = scratch);
+        }
+        result.map(|()| done)
+    }
+
+    /// The filled buffer; sound for any state because `bytes` only ever
+    /// holds initialized bytes copied from completed reads.
+    fn finish(self) -> Vec<u8> {
+        self.bytes
+    }
+}
+
 /// The index a root points to; `None` when it is missing, cut short or fails its
 /// checksum (a torn or damaged write). An I/O error is an error: taking it for a torn
 /// write would let recovery repair synced records away.
@@ -221,13 +302,15 @@ fn read_index(
     if root.index_len as usize > max || root.index_unit == 0 {
         return Ok(None);
     }
-    let mut bytes = vec![0u8; root.index_len as usize];
+    let mut buffer = ReadBuffer::new(root.index_len as usize);
     let at = (root.index_unit as u64) << root.unit_shift;
-    match read_exact_at(file, &mut bytes, at) {
-        Ok(()) => {}
+    match buffer.fill(file, at) {
+        Ok(got) if got == buffer.len() => {}
+        Ok(_) => return Ok(None),
         Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
         Err(e) => return Err(e),
     }
+    let bytes = buffer.finish();
     if format::index_hash(&bytes, rx, rz) != root.index_hash {
         return Ok(None);
     }
@@ -257,7 +340,6 @@ impl Region {
         .expect("an empty region has no extents")
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn build(
         rx: i32,
         rz: i32,
@@ -292,10 +374,17 @@ impl Region {
                 used.push(extent);
             }
         }
-        let slots: Box<[OnceLock<KindTable>]> = (0..256).map(|_| OnceLock::new()).collect();
+        let mut slots: Vec<Option<Arc<KindTable>>> = Vec::new();
         for (kind, entries) in tables {
-            let table = KindTable::new();
-            for (slot, &(w0, w1)) in entries.iter().enumerate() {
+            // Fill the table's snapshots directly instead of storing entry by
+            // entry: the table is not published yet, so no lock is needed. A
+            // populated slot starts at generation 1, exactly what one `store`
+            // into a fresh table leaves behind; empty slots stay at 0.
+            let mut snapshots: Vec<EntrySnapshot> = Vec::with_capacity(entries.len());
+            for &(w0, w1) in &entries {
+                // An empty slot is `(0, 0)` however large its decoded `w1` was:
+                // only populated slots were ever stored into the fresh table.
+                snapshots.push(if w0 != 0 { ((w0, w1), 1) } else { ((0, 0), 0) });
                 if w0 != 0 {
                     let (unit, len) = unpack(w0);
                     let extent = (unit, units_for(len as usize, shift));
@@ -304,10 +393,16 @@ impl Region {
                     } else {
                         suspect = true;
                     }
-                    table.store(slot, (w0, w1));
                 }
             }
-            let _ = slots[kind as usize].set(table);
+            snapshots.truncate(SLOTS);
+            snapshots.resize(SLOTS, ((0, 0), 0));
+            let table = Arc::new(KindTable(RwLock::new(snapshots.into_boxed_slice())));
+            let at = kind as usize;
+            if slots.len() <= at {
+                slots.resize_with(at + 1, || None);
+            }
+            slots[at] = Some(table);
         }
         let limit = AtomicU64::new(file_len);
         Ok(Self {
@@ -315,7 +410,7 @@ impl Region {
             rz,
             file,
             shift,
-            tables: slots,
+            tables: RwLock::new(slots),
             damaged,
             limit,
             info: LoadInfo::default(),
@@ -604,7 +699,7 @@ impl Region {
         let file_units = self.file.len()?.div_ceil(1 << self.shift);
         let mut used: Vec<(u32, u32)> = w.durable_index.into_iter().collect();
         used.extend(w.pending_free.iter().copied());
-        for table in self.tables.iter().filter_map(|t| t.get()) {
+        for (_, table) in self.tables_present() {
             for slot in 0..SLOTS {
                 let (w0, _) = table.load(slot);
                 if w0 != 0 {
@@ -620,8 +715,40 @@ impl Region {
         Ok(())
     }
 
-    pub fn table(&self, kind: u8) -> Option<&KindTable> {
-        self.tables[kind as usize].get()
+    pub fn table(&self, kind: u8) -> Option<Arc<KindTable>> {
+        self.tables
+            .read()
+            .unwrap()
+            .get(kind as usize)
+            .cloned()
+            .flatten()
+    }
+
+    /// The table for `kind`, creating it (and growing the slot list to it) on
+    /// first use.
+    fn table_or_init(&self, kind: u8) -> Arc<KindTable> {
+        if let Some(table) = self.table(kind) {
+            return table;
+        }
+        let mut tables = self.tables.write().unwrap();
+        let at = kind as usize;
+        if tables.len() <= at {
+            tables.resize_with(at + 1, || None);
+        }
+        tables[at]
+            .get_or_insert_with(|| Arc::new(KindTable::new()))
+            .clone()
+    }
+
+    /// `(kind, table)` for every kind that has a table, in kind order.
+    fn tables_present(&self) -> Vec<(u8, Arc<KindTable>)> {
+        self.tables
+            .read()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .filter_map(|(kind, table)| table.clone().map(|table| (kind as u8, table)))
+            .collect()
     }
 
     pub fn check(&self) -> io::Result<()> {
@@ -663,10 +790,13 @@ impl Region {
                 }
                 continue;
             }
-            let mut bytes = vec![0u8; len as usize];
-            let got = self.file.read_at(&mut bytes, (unit as u64) << self.shift)?;
-            if got == bytes.len() && record_hash(key, &bytes) == entry.1 {
-                return Ok(Some(bytes));
+            let mut buffer = ReadBuffer::new(len as usize);
+            let got = buffer.fill(self.file.as_ref(), (unit as u64) << self.shift)?;
+            if got == buffer.len() {
+                let bytes = buffer.finish();
+                if record_hash(key, &bytes) == entry.1 {
+                    return Ok(Some(bytes));
+                }
             }
             // The writer may have moved the record and reused its extent meanwhile.
             snapshot = table.snapshot(slot);
@@ -788,7 +918,7 @@ impl Region {
             let old = match value {
                 Some(bytes) => {
                     let (unit, _, _) = placed.next().unwrap();
-                    let table = self.tables[key.kind as usize].get_or_init(KindTable::new);
+                    let table = self.table_or_init(key.kind);
                     let old = table.load(slot);
                     table.store(
                         slot,
@@ -846,11 +976,10 @@ impl Region {
     /// The current entries of every kind that has records.
     fn snapshot(&self) -> Tables {
         let mut tables = Vec::new();
-        for (kind, table) in self.tables.iter().enumerate() {
-            let Some(table) = table.get() else { continue };
+        for (kind, table) in self.tables_present() {
             let entries = table.entries();
             if entries.iter().any(|e| e.0 != 0) {
-                tables.push((kind as u8, entries));
+                tables.push((kind, entries));
             }
         }
         tables
@@ -995,7 +1124,7 @@ impl Region {
     /// Records and their bytes, per kind.
     pub fn count(&self) -> (u64, u64) {
         let (mut records, mut bytes) = (0, 0);
-        for table in self.tables.iter().filter_map(|t| t.get()) {
+        for (_, table) in self.tables_present() {
             for slot in 0..SLOTS {
                 let (w0, _) = table.load(slot);
                 if w0 != 0 {
@@ -1020,13 +1149,12 @@ impl Region {
     /// Records ordered by their position, highest first: `(unit, units, kind, slot)`.
     pub fn extents_from_tail(&self) -> Vec<(u32, u32, u8, usize)> {
         let mut out = Vec::new();
-        for (kind, table) in self.tables.iter().enumerate() {
-            let Some(table) = table.get() else { continue };
+        for (kind, table) in self.tables_present() {
             for slot in 0..SLOTS {
                 let (w0, _) = table.load(slot);
                 if w0 != 0 {
                     let (unit, len) = unpack(w0);
-                    out.push((unit, units_for(len as usize, self.shift), kind as u8, slot));
+                    out.push((unit, units_for(len as usize, self.shift), kind, slot));
                 }
             }
         }

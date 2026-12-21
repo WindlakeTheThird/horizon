@@ -9,6 +9,7 @@ use crate::{
     item::{Slot, Stack, Template},
 };
 use horizon_core::nbt::Tag;
+use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
@@ -30,6 +31,8 @@ pub enum Value {
     Id(i32),
     /// Several VarInts (VillagerData).
     Ids(Vec<i32>),
+    /// A named outfit override at [`HORIZON_VILLAGER_TYPE`]; `None` clears it.
+    VillagerType(Option<Arc<str>>),
     /// A particle choice: the `minecraft:particle_type` id plus its data.
     /// Rendered nowhere (the client spawns no world particles yet); decoded
     /// so the rest of an entry list survives a particle slot.
@@ -164,11 +167,19 @@ pub enum ParticleData {
     /// Horizon extension: a native mod's own particle type, by its namespaced
     /// name (`mymod:spark`). Vanilla has no id for it; see `MOD_PARTICLE_ID`.
     Mod(String),
+    /// Horizon extension: a native mod particle with four numbers of its own
+    /// (`ParticleOptions::data`), the name then four `f32`s. Sent only to a peer that
+    /// negotiated `horizon:mod_particle_data`; see `MOD_PARTICLE_DATA_ID`.
+    ModData(String, [f32; 4]),
 }
 /// Horizon extension for a native mod's particle type. Vanilla's
 /// `minecraft:particle_type` ids are registry ids and never negative, so this
 /// one cannot collide with a vanilla type.
 pub const MOD_PARTICLE_ID: i32 = -1;
+/// A native mod particle with data (`ParticleData::ModData`). It is a layout of its own, so
+/// the name-only `MOD_PARTICLE_ID` entry that an older Horizon peer reads is unchanged; a
+/// server sends this one only to a peer that negotiated `horizon:mod_particle_data`.
+pub const MOD_PARTICLE_DATA_ID: i32 = -4;
 /// Adapter markers: pre-1.20.5 spell providers take their RGB from the spawn velocity.
 pub const LEGACY_ENTITY_EFFECT_PARTICLE_ID: i32 = -2;
 pub const LEGACY_AMBIENT_ENTITY_EFFECT_PARTICLE_ID: i32 = -3;
@@ -184,7 +195,10 @@ impl Particle {
     /// Vanilla reads the id with `IdMap.byIdOrThrow`, which throws on -1 and
     /// drops the connection, so such a particle may only go to Horizon clients.
     pub fn horizon_only(&self) -> bool {
-        matches!(self.data, Some(ParticleData::Mod(_)))
+        matches!(
+            self.data,
+            Some(ParticleData::Mod(_) | ParticleData::ModData(..))
+        )
     }
     /// A pinned particle as a client through 1.21.8 knows it: `effect`, `instant_effect`, `dragon_breath` and
     /// `flash` have no options there (1.21.9 added them), so they carry none.
@@ -216,6 +230,7 @@ impl Particle {
         let id = if matches!(
             id,
             MOD_PARTICLE_ID
+                | MOD_PARTICLE_DATA_ID
                 | LEGACY_ENTITY_EFFECT_PARTICLE_ID
                 | LEGACY_AMBIENT_ENTITY_EFFECT_PARTICLE_ID
         ) {
@@ -245,14 +260,24 @@ impl Particle {
                 data: Some(ParticleData::Mod(r.string(32767)?)),
             });
         }
-        // `minecraft:particle_type` registry order as of 26.3.
+        if id == MOD_PARTICLE_DATA_ID {
+            let name = r.string(32767)?;
+            return Ok(Particle {
+                id,
+                data: Some(ParticleData::ModData(
+                    name,
+                    [r.f32()?, r.f32()?, r.f32()?, r.f32()?],
+                )),
+            });
+        }
+        // `minecraft:particle_type` registry order as of 26.4.
         let data = match id {
-            1 | 2 | 36 | 121 | 125 => Some(ParticleData::State(ids::block_state(r.varint()?))),
+            1 | 2 | 37 | 121 | 125 => Some(ParticleData::State(ids::block_state(r.varint()?))),
             // 1.21.8 and older send `flash` without its colour: white, as the pinned version defaults it.
             particle_type::FLASH if ids::quirks().simple_spell_particles => {
                 Some(ParticleData::Color(-1))
             }
-            28 | 46 | 52 => Some(ParticleData::Color(r.i32()?)),
+            28 | 47 | 53 => Some(ParticleData::Color(r.i32()?)),
             21 => {
                 let color = if ids::quirks().components_before_1_21_2 {
                     legacy_rgb(r)?
@@ -291,9 +316,12 @@ impl Particle {
             particle_type::DRAGON_BREATH if ids::quirks().simple_spell_particles => {
                 Some(ParticleData::Scalar(1.0))
             }
-            particle_type::DRAGON_BREATH | 48 => Some(ParticleData::Scalar(r.f32()?)),
+            particle_type::DRAGON_BREATH | 49 => Some(ParticleData::Scalar(r.f32()?)),
+            // 26.4 `bubble_column_up` (84) and `current_down` (83) carry a
+            // float option (`popChance` / `radius`); they were simple in 26.3.
+            83 | 84 => Some(ParticleData::Scalar(r.f32()?)),
             115 => Some(ParticleData::Delay(r.varint()?)),
-            59 => {
+            60 => {
                 let at = [r.f64()?, r.f64()?, r.f64()?];
                 let color = r.i32()?;
                 let duration = if ids::quirks().trail_without_duration {
@@ -303,8 +331,8 @@ impl Particle {
                 };
                 Some(ParticleData::Trail(at, color, duration))
             }
-            57 => Some(ParticleData::Item(Template::read(r)?)),
-            58 => {
+            58 => Some(ParticleData::Item(Template::read(r)?)),
+            59 => {
                 let kind = if ids::quirks().vibration_source_identifier {
                     match r.string(32767)?.as_str() {
                         "minecraft:block" => 0,
@@ -383,6 +411,12 @@ impl Particle {
             }
             ParticleData::Item(s) => Template::write(s, w),
             ParticleData::Mod(name) => w.string(name),
+            ParticleData::ModData(name, data) => {
+                w.string(name);
+                for v in data {
+                    w.f32(*v);
+                }
+            }
             ParticleData::Vibration { source, ticks } => {
                 // Before 1.20.3 the source kind is a resource identifier, not a VarInt
                 // (`vibration_source_identifier` quirk, the read side's mirror).
@@ -619,6 +653,7 @@ fn write_value(kind: i32, v: &Value, w: &mut Writer) {
         Value::Long(l) => w.varlong(*l),
         Value::Float(f) => w.f32(*f),
         Value::String(s) => w.string(s),
+        Value::VillagerType(name) => w.string(name.as_deref().unwrap_or_default()),
         Value::Text(t) => write_component(t, w),
         Value::OptText(t) => {
             w.bool(t.is_some());
@@ -702,6 +737,19 @@ impl Codec<Vec<(u8, i32, Value)>> for EntityData {
                 continue;
             }
             let kind = ids::entity_data_serializer(wire_kind);
+            if index == HORIZON_VILLAGER_TYPE && kind == serializer::STRING {
+                // Resource identifiers use only ASCII, so the regular STRING limit
+                // also bounds the number of bytes here.
+                let len = r.count(32767)?;
+                let name = std::str::from_utf8(r.bytes(len)?)
+                    .map_err(|_| crate::Error::new("villager type is not UTF-8"))?;
+                out.push((
+                    index,
+                    kind,
+                    Value::VillagerType((!name.is_empty()).then(|| Arc::from(name))),
+                ));
+                continue;
+            }
             match read_value(kind, r)? {
                 Some(v) => out.push((index, kind, v)),
                 None => {
@@ -762,6 +810,11 @@ fn shoulder_parrot(value: &Value) -> Tag {
     }
 }
 
+/// Horizon-only STRING entry carrying a villager or zombie villager's custom outfit
+/// name. An empty string drops the override; the normal VillagerData still carries a
+/// vanilla type. Keep it below both shoulder markers and off non-Horizon connections.
+pub const HORIZON_VILLAGER_TYPE: u8 = 0xFC;
+
 // Generated retained-allocation traversals; regenerate with protocol-retained-gen.
 impl crate::retained::OwnedHeap for Value {
     fn owned_heap_bytes(&self) -> usize {
@@ -812,6 +865,9 @@ impl crate::retained::OwnedHeap for Value {
                 0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
             }
             Self::Ids(field_0) => {
+                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
+            }
+            Self::VillagerType(field_0) => {
                 0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
             }
             Self::Particle(field_0) => {
@@ -896,7 +952,7 @@ impl crate::retained::OwnedHeap for ParticleData {
             Self::Vibration { source, ticks } => 0usize
                 .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(source))
                 .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(ticks)),
-            Self::Mod(field_0) => {
+            Self::Mod(field_0) | Self::ModData(field_0, _) => {
                 0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
             }
         }
@@ -1089,7 +1145,7 @@ mod tests {
                     let _up = ids::renumbering(version.ids().unwrap(), Way::Up);
                     Particle::read(&mut r).unwrap()
                 };
-                assert_eq!(p.id, 58);
+                assert_eq!(p.id, 59);
                 assert_eq!(p.data, Some(ParticleData::Vibration { source, ticks }));
                 assert_eq!(r.u8().unwrap(), 99);
                 let mut w = Writer::new();
@@ -1107,13 +1163,13 @@ mod tests {
         };
         let old = ServerVersion::V1_20_2.ids().unwrap();
         let particle = Particle {
-            id: 58,
+            id: 59,
             data: Some(ParticleData::Vibration {
                 source: PositionSource::Block([1, 2, 3]),
                 ticks: 20,
             }),
         };
-        // As a 1.20.2 peer holds it: vibration is particle 41 there (58 pinned).
+        // As a 1.20.2 peer holds it: vibration is particle 41 there (59 pinned).
         let mut wire_particle = particle.clone();
         wire_particle.id = 41;
         let mut w = Writer::new();
@@ -1315,10 +1371,13 @@ mod tests {
         ] {
             let ids = version.ids().unwrap();
             for (pinned, expected) in [
-                (15, ParticleData::Scalar(1.0)),
-                (23, ParticleData::ColorPower(-1, 1.0)),
-                (56, ParticleData::ColorPower(-1, 1.0)),
-                (52, ParticleData::Color(-1)),
+                (particle_type::DRAGON_BREATH, ParticleData::Scalar(1.0)),
+                (particle_type::EFFECT, ParticleData::ColorPower(-1, 1.0)),
+                (
+                    particle_type::INSTANT_EFFECT,
+                    ParticleData::ColorPower(-1, 1.0),
+                ),
+                (particle_type::FLASH, ParticleData::Color(-1)),
             ] {
                 let mut w = Writer::new();
                 w.varint(ids.particle_type.down(pinned).unwrap());
@@ -1499,7 +1558,7 @@ mod tests {
         assert_eq!(EntityData::read(&mut Reader::new(&bytes)).unwrap(), entries);
     }
 
-    /// Every particle data shape (26.3 codecs) round-trips, and a PARTICLES
+    /// Every particle data shape (26.4 codecs) round-trips, and a PARTICLES
     /// list is a VarInt count then each particle, so the entry after it
     /// still decodes.
     #[test]
@@ -1514,7 +1573,7 @@ mod tests {
             (23, Some(ParticleData::ColorPower(-1, 2.0))),
             (28, Some(ParticleData::Color(0x7f00ff00))),
             (
-                57,
+                58,
                 Some(ParticleData::Item(Stack {
                     item: 42,
                     count: 3,
@@ -1528,15 +1587,23 @@ mod tests {
                 MOD_PARTICLE_ID,
                 Some(ParticleData::Mod("mymod:spark".to_owned())),
             ),
+            // The same with its four numbers: a layout of its own, past the name-only one.
             (
-                58,
+                MOD_PARTICLE_DATA_ID,
+                Some(ParticleData::ModData(
+                    "mymod:spark".to_owned(),
+                    [0.25, -1.5, 3.0, 0.0],
+                )),
+            ),
+            (
+                59,
                 Some(ParticleData::Vibration {
                     source: PositionSource::Block([-12, 64, 300]),
                     ticks: 20,
                 }),
             ),
             (
-                58,
+                59,
                 Some(ParticleData::Vibration {
                     source: PositionSource::Entity {
                         id: 99,
@@ -1545,7 +1612,7 @@ mod tests {
                     ticks: 8,
                 }),
             ),
-            (59, Some(ParticleData::Trail([1.5, -2.0, 3.25], 9, 40))),
+            (60, Some(ParticleData::Trail([1.5, -2.0, 3.25], 9, 40))),
             (115, Some(ParticleData::Delay(6))),
             (0, None),
         ]

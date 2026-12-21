@@ -24,6 +24,9 @@ pub use horizon_client_lib::save::NATIVE_STORE as STORE_DIR;
 /// Returns false if a factory is already installed.
 pub fn install() -> bool {
     let backend = set_backend_factory(factory());
+    let _ = horizon_client_lib::save::set_spread_seed_factory(
+        crate::structure_frontier::structure_seed_selector,
+    );
     let _ = set_world_converter(convert::world_converter());
     backend
 }
@@ -79,6 +82,10 @@ impl DisabledDimension {
 }
 
 impl Backend for DisabledDimension {
+    fn write_status(&self) -> Result<()> {
+        self.stopped()
+    }
+
     fn storage_failure(&self) -> Option<&str> {
         self.0.failure.get().map(String::as_str)
     }
@@ -91,7 +98,16 @@ impl Backend for DisabledDimension {
         self.stopped()
     }
 
-    fn write(&self, _: &str, _: &[RecordAt<'_>]) -> Result<()> {
+    fn write_batch(
+        &self,
+        _: &str,
+        _: &[RecordAt<'_>],
+        _: &mut dyn FnMut(Position, &std::io::Error),
+    ) -> Result<()> {
+        self.stopped()
+    }
+
+    fn saved_chunk_positions(&self) -> Result<Vec<Position>> {
         self.stopped()
     }
 

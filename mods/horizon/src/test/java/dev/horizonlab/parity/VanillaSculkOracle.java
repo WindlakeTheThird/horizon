@@ -157,6 +157,7 @@ public final class VanillaSculkOracle {
         long levelSeed = 0;
         Difficulty difficulty = Difficulty.NORMAL;
         boolean wardens = true;
+        double[] border;
         List<String[]> blocks = new ArrayList<>();
         double[] player;
         String mode = "survival";
@@ -185,6 +186,10 @@ public final class VanillaSculkOracle {
                             case "levelseed" -> s.levelSeed = Long.parseLong(kv[1]);
                             case "difficulty" -> s.difficulty = Difficulty.byName(kv[1]);
                             case "nowardens" -> s.wardens = false;
+                            case "border" -> {
+                                String[] p = kv[1].split(",");
+                                s.border = new double[] {Double.parseDouble(p[0]), Double.parseDouble(p[1]), Double.parseDouble(p[2])};
+                            }
                             default -> throw new IllegalArgumentException(line);
                         }
                     }
@@ -354,7 +359,7 @@ public final class VanillaSculkOracle {
 
         Server(Thread thread, LevelStorageSource.LevelStorageAccess access, PackRepository packs, WorldStem stem, GameRules rules, Services services) {
             super(thread, access, packs, stem, Optional.of(rules), Proxy.NO_PROXY, DataFixers.getDataFixer(), services,
-                LoggingLevelLoadListener.forDedicatedServer(), false, new NotificationManager());
+                LoggingLevelLoadListener.forDedicatedServer(), false, new NotificationManager(), 0L);
         }
 
         @Override
@@ -370,7 +375,7 @@ public final class VanillaSculkOracle {
             return true;
         }
 
-        static void capture(Packet<?> packet) {
+        void capture(Packet<?> packet) {
             if (packet instanceof ClientboundSoundPacket p) {
                 LOG.add("sound " + p.getSound().value().location() + " " + (int) Math.floor(p.getX()) + "," + (int) Math.floor(p.getY()) + ","
                     + (int) Math.floor(p.getZ()) + " " + f(p.getVolume()) + " " + f(p.getPitch()));
@@ -381,10 +386,11 @@ public final class VanillaSculkOracle {
                 if (p.getType() == 2001) {
                     // LevelEventHandler: the block's break sound (the client plays it).
                     BlockState state = net.minecraft.world.level.block.Block.stateById(p.getData());
-                    if (!state.isAir()) {
-                        var sound = state.getSoundType();
-                        LOG.add("sound " + sound.getBreakSound().location() + " " + pos(p.getPos()) + " " + f((sound.getVolume() + 1.0F) / 2.0F)
-                            + " " + f(sound.getPitch() * 0.8F));
+                    var level = this.overworld();
+                    if (!state.isAir() && level != null) {
+                        var sounds = state.getSounds(level);
+                        sounds.breakSound().ifPresent(holder -> LOG.add("sound " + holder.value().location() + " " + pos(p.getPos())
+                            + " " + f((sounds.volume() + 1.0F) / 2.0F) + " " + f(sounds.pitch() * 0.8F)));
                     }
                 }
             }
@@ -520,6 +526,16 @@ public final class VanillaSculkOracle {
             level.setThunderLevel(0.0F);
             this.setDifficulty(s.difficulty, true);
             level.getGameRules().set(GameRules.SPAWN_WARDENS, s.wardens, this);
+            // Every scenario starts from the default border, then this
+            // scenario's if it has one, so a border case cannot leak into
+            // the next scenario.
+            var border = level.getWorldBorder();
+            border.setCenter(0.0, 0.0);
+            border.setSize(59999968.0);
+            if (s.border != null) {
+                border.setCenter(s.border[0], s.border[1]);
+                border.setSize(s.border[2]);
+            }
             names.clear();
             if (player == null) {
                 CommonListenerCookie cookie = CommonListenerCookie.createInitial(new GameProfile(new UUID(0x1234L, 0x5678L), "horizon-sculk"), false);

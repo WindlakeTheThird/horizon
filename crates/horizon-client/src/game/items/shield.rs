@@ -108,6 +108,21 @@ impl Game<'_> {
     }
     /// `LivingEntity.getItemBlockingWith` and the inputs of `applyItemBlocking`
     /// for an attack from `from` (`DamageSource.getSourcePosition`).
+    /// Whether the player is currently blocking with a `blocks_attacks` item
+    /// whose block delay has passed (`LivingEntity.isBlocking`).
+    pub(in crate::game) fn player_is_blocking(&self) -> bool {
+        let Some((slot, ticks)) = self.using else {
+            return false;
+        };
+        let Some(stack) = self.stack_in(slot) else {
+            return false;
+        };
+        let Some(component) = self.blocks_attacks(stack) else {
+            return false;
+        };
+        block_delay_passed(&component, ticks)
+    }
+
     pub(super) fn player_blocking(
         &self,
         from: Option<[f64; 3]>,
@@ -125,22 +140,16 @@ impl Game<'_> {
             None => spec == damage_type,
         };
         let p = self.player.as_ref()?;
-        let angle = match from {
-            Some(src) => {
-                // calculateViewVector(0, yHeadRot) against the flattened direction.
-                let yaw = (-self.yaw).to_radians();
-                let view = [yaw.sin() as f64, yaw.cos() as f64];
-                let (dx, dz) = (src[0] - p.position.x, src[2] - p.position.z);
-                let len = (dx * dx + dz * dz).sqrt();
-                let to = if len < 1.0e-4 {
-                    [0.0, 0.0]
-                } else {
-                    [dx / len, dz / len]
-                };
-                (to[0] * view[0] + to[1] * view[1]).acos()
-            }
-            None => f64::from(std::f32::consts::PI),
-        };
+        let angle = from.map_or(
+            horizon_world::view_direction::BLOCKING_FALLBACK_ANGLE,
+            |[x, y, z]| {
+                horizon_world::view_direction::blocking_angle(
+                    horizon_core::geometry::Vec3::new(x, y, z),
+                    p.position,
+                    self.yaw,
+                )
+            },
+        );
         let (threshold, base, factor) = component.item_damage;
         Some(Blocking {
             rules: BlockingRules {
@@ -168,6 +177,10 @@ impl Game<'_> {
                 .is_some_and(|list| list.iter().any(|spec| matches(spec))),
             pierce,
             angle,
+            // The direct entity's weapon (`DamageSource.getWeaponItem`) is
+            // not carried to this boundary; only the snowball's zero-damage
+            // hits take that branch in vanilla.
+            weapon_knocks_back_even_with_zero_damage: false,
         })
     }
     /// After a hurt with the shield raised: `hurtBlockingItem`, `onBlocked`
@@ -213,6 +226,9 @@ impl Game<'_> {
                     *self.stack_in_mut(slot) = updated;
                     if let Some(broken) = broken {
                         self.using = None;
+                        // The use ends silently with the broken shield: drop
+                        // its start snapshot so no later stop can notify it.
+                        self.use_start = Default::default();
                         // ItemStack.hurtAndBreak: onEquippedItemBroken for the hand it was used from.
                         let hand = if slot == OFFHAND_SLOT {
                             horizon_core::equipment_slot::EquipmentSlot::OffHand
@@ -331,7 +347,7 @@ impl Game<'_> {
         }
         // BlocksAttacks.disable: item cooldown and stopUsingItem.
         let ticks = disable * component.disable_scale;
-        let ticks = if ticks > 0.0 {
+        let mut ticks = if ticks > 0.0 {
             (ticks * 20.0).round() as u32
         } else {
             0
@@ -341,18 +357,31 @@ impl Game<'_> {
             {
                 self.native_player_shield_disable(player, &name, ticks);
             }
+            // player_shield_disable_v2: a listener may change the stun
+            // window's ticks or cancel the cooldown outright; with no
+            // listener both writes are the identity.
+            let mut cancel = false;
+            if let (Some(player), Some(name)) = (self.lan_acting_uuid, self.lan_acting_name.clone())
+            {
+                self.native_player_shield_disable_v2(player, &name, &mut ticks, &mut cancel);
+            }
+            // Both cooldown stores hold a signed count, and `Cooldowns::add`
+            // stores `tick_count + ticks`, so clamp to the largest duration
+            // that will not wrap past `i32::MAX`.
+            let ticks = ticks.min(self.cooldowns.max_duration() as u32);
             let used = self
                 .using
                 .and_then(|(slot, _)| self.stack_in(slot))
                 .cloned();
             let item = used.as_ref().map(|stack| stack.item.clone());
-            let mut cancel = false;
-            if let (Some(player), Some(name), Some(item)) =
-                (self.lan_acting_uuid, self.lan_acting_name.clone(), item)
+            if !cancel
+                && ticks > 0
+                && let (Some(player), Some(name), Some(item)) =
+                    (self.lan_acting_uuid, self.lan_acting_name.clone(), item)
             {
                 self.native_player_item_cooldown(player, &name, &item, ticks as i32, &mut cancel);
             }
-            if !cancel {
+            if !cancel && ticks > 0 {
                 self.shield_cooldown = ticks;
                 // ItemCooldowns.addCooldown(stack, ticks) on the shield's group: a guest is
                 // sent it (ServerItemCooldowns), which keeps the shield down on their screen,
@@ -388,8 +417,9 @@ mod durability_tests {
             game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
             let mut shield = ItemStack::new("minecraft:shield", 1);
             shield.damage = game.items().get(&shield.item).unwrap().max_damage - 1;
-            game.offhand = Some(shield);
+            game.offhand = Some(shield.clone());
             game.using = Some((OFFHAND_SLOT, 20));
+            game.use_start = super::super::using_item::UseStart::of(shield);
             game.after_block(
                 BlockOutcome {
                     blocking_item_used: true,
@@ -401,6 +431,7 @@ mod durability_tests {
                     knockback: false,
                     canceled: false,
                     dealt: 0.0,
+                    shoulders_to_remove: false,
                 },
                 (None, false),
                 HurtSource {
@@ -413,6 +444,9 @@ mod durability_tests {
             );
             assert!(game.offhand.is_none());
             assert!(game.using.is_none());
+            // The broken shield's use ended silently: its start snapshot is
+            // gone, so a later stop cannot notify the broken shield.
+            assert!(game.use_start.item.is_none());
         });
     }
 
@@ -438,6 +472,7 @@ mod durability_tests {
                         knockback: false,
                         canceled: false,
                         dealt: 0.0,
+                        shoulders_to_remove: false,
                     },
                     (None, false),
                     HurtSource {
@@ -456,6 +491,118 @@ mod durability_tests {
             assert_eq!(block(game), 0);
             assert_eq!(wear.take_asked(), [8]);
         });
+    }
+
+    /// #19578: `player_shield_disable_v2` lets a listener shorten or
+    /// cancel the shield stun window, and a window past the signed cooldown
+    /// is clamped; with no listener the vanilla ticks stand. Either way the
+    /// raised item stops being used.
+    #[test]
+    #[ignore = "daily"]
+    fn shield_disable_listener_changes_or_cancels_the_cooldown() {
+        use mod_api::{Flow, Hooks, ModEntry};
+        use std::sync::{Arc, Mutex};
+
+        struct Probe(Arc<Mutex<Vec<u32>>>, u8);
+        #[mod_api::__subscriptions]
+        impl Hooks for Probe {
+            fn player_shield_disable_v2(
+                &self,
+                _host: &mut dyn mod_api::ServerHost,
+                event: &mut mod_api::PlayerShieldDisableV2Event<'_>,
+            ) -> Flow {
+                self.0.lock().unwrap().push(event.ticks);
+                match self.1 {
+                    1 => {
+                        event.ticks = 3;
+                        Flow::Continue
+                    }
+                    3 => {
+                        event.ticks = u32::MAX;
+                        Flow::Continue
+                    }
+                    _ => Flow::Cancel,
+                }
+            }
+        }
+
+        fn blocked(game: &mut Game<'_>) -> (bool, u32) {
+            game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
+            game.lan_acting_uuid = Some(123);
+            game.lan_acting_name = Some("player".into());
+            game.offhand = Some(ItemStack::new("minecraft:shield", 1));
+            game.using = Some((OFFHAND_SLOT, 20));
+            game.combat.player_attacker = Some(([11.5, 64.0, -3.25], 5.0));
+            game.after_block(
+                BlockOutcome {
+                    blocking_item_used: true,
+                    hurt: false,
+                    blocked: 4.0,
+                    shield_damage: 0,
+                    fully_blocked: true,
+                    sound: false,
+                    knockback: false,
+                    canceled: false,
+                    dealt: 0.0,
+                    shoulders_to_remove: false,
+                },
+                (None, false),
+                HurtSource {
+                    damage_type: "minecraft:player_attack",
+                    causing: 1,
+                    direct: 1,
+                    position: None,
+                },
+                &horizon_client::health::NO_ATTACK,
+            );
+            (game.using.is_none(), game.shield_cooldown)
+        }
+
+        // No listener: the vanilla window stands, as before this hook could
+        // change it.
+        super::super::native_entity_refs::tests::with_game(|game| {
+            let (stopped, cooldown) = blocked(game);
+            assert!(stopped);
+            assert!(cooldown > 0, "vanilla ticks with no listener: {cooldown}");
+        });
+
+        for (action, advance_ticks, expected) in [
+            (1u8, false, 3u32),
+            (2u8, false, 0u32),
+            (3u8, true, (i32::MAX - 1) as u32),
+        ] {
+            let heard = Arc::new(Mutex::new(Vec::new()));
+            let mods: mod_api::Mods = vec![ModEntry::new(
+                "probe",
+                Box::new(Probe(heard.clone(), action)),
+            )]
+            .into();
+            mod_platform::testing::with_mods(mods, || {
+                super::super::native_entity_refs::tests::with_game(|game| {
+                    if advance_ticks {
+                        game.cooldowns.tick();
+                    }
+                    let (stopped, cooldown) = blocked(game);
+                    assert!(stopped, "the raised item still stops being used");
+                    assert_eq!(cooldown, expected);
+                    if advance_ticks {
+                        assert!(game.cooldowns.is_on_cooldown("minecraft:shield"));
+                        game.cooldowns.tick();
+                        assert!(
+                            game.cooldowns.is_on_cooldown("minecraft:shield"),
+                            "clamped max cooldown must not wrap and expire on the next tick"
+                        );
+                    }
+                });
+            });
+            let heard = heard.lock().unwrap();
+            assert_eq!(heard.len(), 1);
+            assert!(
+                heard[0] > 0,
+                "the vanilla ticks the listener saw: {}",
+                heard[0]
+            );
+        }
     }
 }
 
@@ -491,6 +638,7 @@ mod blocked_hit_use_tests {
             knockback: false,
             canceled: false,
             dealt: 0.0,
+            shoulders_to_remove: false,
         };
         assert_eq!(game.stats.get("used", "minecraft:shield"), 0);
         game.after_block(

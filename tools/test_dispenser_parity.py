@@ -286,7 +286,7 @@ def egg_and_pickup_cases(states, only):
             for patch, spawned, count in [(None, 'pig', 2), ('"minecraft:entity_data":{id:"minecraft:cow"}', 'cow', 2),
                                           ('"minecraft:entity_data":{id:"minecraft:sheep"}', 'sheep', 2),
                                           ('"minecraft:entity_data":{id:"cow"}', 'cow', 1),
-                                          ('"!minecraft:entity_data":{}', None, 2)]:
+                                          ('"!minecraft:entity_data":{}', '', 2)]:
                 item = plain('pig_spawn_egg', count) if patch is None else (
                     '{id:"minecraft:pig_spawn_egg",count:%d,components:{%s}}' % (count, patch))
                 cells = [[0, 0, 0, states.get('dispenser', facing=facing, triggered='false')]]
@@ -294,7 +294,8 @@ def egg_and_pickup_cases(states, only):
                     cells.append([dx, dy - 1, dz, states.get('stone')])
                 yield dict(seed=1, time=0, mode='dispense', pos=[0, 0, 0], cells=cells,
                            items=[[0, 0, 0, 0, item]],
-                           expected_spawn=['minecraft:' + spawned] if spawned else ['minecraft:item'])
+                           # 26.4: spawn_mob fails on a null type; nothing spawns or drops.
+                           expected_spawn=['minecraft:' + spawned] if spawned else [])
     if not only or only in 'minecraft:villager_spawn_egg minecraft:zombie_villager_spawn_egg':
         # Villager.applyImplicitComponent(VILLAGER_VARIANT): the egg's type
         # replaces the plains biome's, printed as `type=` on the `N` line.
@@ -319,6 +320,21 @@ def egg_and_pickup_cases(states, only):
                            expected_pickups=0 if baby else (5 if kind == 'mooshroom' else -1),
                            expected_pickup_delay=0 if kind == 'mooshroom' else 10,
                            entities=[entity])
+
+
+def sulfur_swallow_cases(states, only):
+    """Every sulfur-cube swallow posts one `minecraft:unequip` game event
+    (recorded as a `G` line on both sides and compared): an empty-bodied
+    cube's first swallow and a swallow replacing a body it already held."""
+    if only and only not in 'minecraft:stone minecraft:slime_block sulfur_cube':
+        return
+    for body in (None, plain('slime_block')):
+        entity = {'type': 'minecraft:sulfur_cube', 'pos': [0.5, 0.0, -0.5], 'yaw': 0.0}
+        if body is not None:
+            entity['equip'] = {'body': body}
+        yield dict(seed=1, time=0, mode='dispense', pos=[0, 0, 0],
+                   cells=[[0, 0, 0, states.get('dispenser', facing='north', triggered='false')]],
+                   items=[[0, 0, 0, 0, plain('stone')]], entities=[entity])
 
 
 def cases(facts, count, seed, only):
@@ -372,6 +388,7 @@ def cases(facts, count, seed, only):
             yield case
     yield from vehicle_cases(states, seed, only)
     yield from egg_and_pickup_cases(states, only)
+    yield from sulfur_swallow_cases(states, only)
     kinds = list(ITEMS)
     if not only:
         yield {'seed': 42, 'mode': 'dispense', 'pos': [0, 0, 0],

@@ -66,14 +66,8 @@ fn hdr_stays_off_for_each_missing_requirement_of_its_frame() {
         (true, coverage(2, blend, usages, Fl::empty())),
     ];
     let no_pack = FrameRequest::default();
-    let shaders_pack = FrameRequest {
-        shaders_pack: true,
-        ..no_pack
-    };
-    let pack_0_2 = FrameRequest {
-        linear_pack: true,
-        ..no_pack
-    };
+    let shaders_pack = no_pack.with_shaders_pack(true);
+    let pack_0_2 = no_pack.with_linear_pack(true);
     for (float_frame, hud_layer) in devices {
         for mode in [HdrMode::On, HdrMode::Auto] {
             let settings = Graphics {
@@ -164,6 +158,22 @@ fn taa_runs_without_a_pack_and_under_a_pack_the_renderer_resolves() {
     assert!(!taa_allowed(false, true, None));
     assert!(!taa_allowed(true, false, None));
     assert!(!taa_allowed(true, false, Some(resolved)));
+}
+
+#[test]
+fn a_scene_hand_stays_out_of_engine_history_but_reaches_the_packs_post_chain() {
+    use super::{external::Capabilities, scene_hand_allowed, taa_allowed};
+    let engine = Capabilities {
+        engine_resolve: true,
+        ..Capabilities::default()
+    };
+    let resolves = taa_allowed(false, false, Some(engine));
+    assert!(scene_hand_allowed(resolves, false, false));
+    assert!(!scene_hand_allowed(resolves, true, false));
+    // A pack's post chain owns the resolve even when the player's TAA setting is on.
+    let chain = taa_allowed(false, false, Some(Capabilities::default()));
+    assert!(scene_hand_allowed(chain, true, false));
+    assert!(!scene_hand_allowed(chain, true, true));
 }
 
 /// TAA's history is dropped when the light it holds changes meaning (rule 6 of

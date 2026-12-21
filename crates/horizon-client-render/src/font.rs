@@ -35,6 +35,7 @@ struct PageFonts {
     missing: Option<pages::PageSet>,
     native_missing: Option<Rect>,
     gui_metrics: bool,
+    world_text: bool,
 }
 
 /// `FontDescription.DEFAULT`.
@@ -971,26 +972,15 @@ fn load_bitmap(
                         let chunk_end_col = (chunk_start_col + chunk_cols).min(row.len());
                         let chunk_x = chunk_start_col as u32 * cell_w;
                         let chunk_stride = (chunk_end_col - chunk_start_col) as u32 * cell_w;
-                        let raw = if chunk_start_col == 0 && chunk_stride == *stride {
-                            let start = (y as usize) * (*stride as usize) * 4;
-                            let end = ((y + cell_h) as usize) * (*stride as usize) * 4;
-                            Cow::Borrowed(rgba.get(start..end).unwrap_or_default())
-                        } else {
-                            let row_bytes = chunk_stride as usize * 4;
-                            let mut buf = Vec::with_capacity(row_bytes * cell_h as usize);
-                            for dy in 0..cell_h {
-                                let src = (((y + dy) as usize) * (*stride as usize)
-                                    + chunk_x as usize)
-                                    * 4;
-                                if let Some(line) = src
-                                    .checked_add(row_bytes)
-                                    .and_then(|end| rgba.get(src..end))
-                                {
-                                    buf.extend_from_slice(line);
-                                }
-                            }
-                            Cow::Owned(buf)
-                        };
+                        let raw = strip_pixels(
+                            rgba,
+                            *stride,
+                            chunk_x,
+                            y,
+                            chunk_stride,
+                            cell_h,
+                            chunk_start_col == 0 && chunk_stride == *stride,
+                        );
                         let active_cells = row[chunk_start_col..chunk_end_col]
                             .iter()
                             .filter(|&&cell_ch| cell_ch != '\0')
@@ -1017,6 +1007,64 @@ fn load_bitmap(
         }
     }
     out
+}
+/// Extract a horizontal strip of bitmap-font cells without overflowing offsets or sizing a buffer
+/// larger than `rgba` can back.
+fn strip_pixels(
+    rgba: &[u8],
+    stride: u32,
+    chunk_x: u32,
+    y: u32,
+    chunk_stride: u32,
+    cell_h: u32,
+    full_row: bool,
+) -> Cow<'_, [u8]> {
+    if full_row {
+        let start = (y as usize)
+            .checked_mul(stride as usize)
+            .and_then(|n| n.checked_mul(4));
+        let end = y
+            .checked_add(cell_h)
+            .and_then(|row_end| (row_end as usize).checked_mul(stride as usize))
+            .and_then(|n| n.checked_mul(4));
+        let slice = match (start, end) {
+            (Some(start), Some(end)) => rgba.get(start..end).unwrap_or_default(),
+            _ => &[],
+        };
+        return Cow::Borrowed(slice);
+    }
+    let Some(row_stride) = (stride as usize).checked_mul(4).filter(|&n| n > 0) else {
+        return Cow::Owned(Vec::new());
+    };
+    let Some(row_bytes) = (chunk_stride as usize).checked_mul(4) else {
+        return Cow::Owned(Vec::new());
+    };
+    let total_rows = rgba.len() / row_stride;
+    if chunk_x
+        .checked_add(chunk_stride)
+        .is_none_or(|end| end > stride)
+        || y.checked_add(cell_h)
+            .is_none_or(|end| (end as usize) > total_rows)
+    {
+        return Cow::Owned(Vec::new());
+    }
+    let capacity = row_bytes
+        .checked_mul(cell_h as usize)
+        .map_or(0, |bytes| bytes.min(rgba.len()));
+    let mut buf = Vec::with_capacity(capacity);
+    for dy in 0..cell_h {
+        if let Some(src) = (y as usize)
+            .checked_add(dy as usize)
+            .and_then(|row| row.checked_mul(row_stride))
+            .and_then(|off| off.checked_add((chunk_x as usize).checked_mul(4)?))
+            && let Some(line) = src
+                .checked_add(row_bytes)
+                .and_then(|end| rgba.get(src..end))
+        {
+            buf.extend_from_slice(line);
+        }
+    }
+    Cow::Owned(buf)
 }
 /// `TrueTypeGlyphProviderDefinition.load`: a TrueType file (not CFF) under
 /// `font/`, its Unicode characters but the `skip` ones.
@@ -1408,7 +1456,6 @@ impl Font {
     }
     /// Resolve provider files against the game's resources when an overlay lacks them.
     /// Definitions remain the overlay's so pack filters still hide lower definitions.
-    #[allow(clippy::too_many_arguments)]
     pub fn load_over(
         source: &ResourceSource,
         defaults: &ResourceSource,
@@ -1456,7 +1503,6 @@ impl Font {
         };
         Self::load_with(source, &HashMap::new(), &[], (1, 1), (0, 0), white, true)
     }
-    #[allow(clippy::too_many_arguments)]
     fn load_with(
         source: &ResourceSource,
         sprites: &HashMap<String, Rect>,
@@ -1631,7 +1677,11 @@ impl Font {
         }
     }
 
-    pub(crate) fn enable_pages(&self, gui_metrics: bool) -> FontPages {
+    pub(crate) fn world_text_pages(&self) -> bool {
+        self.pages.borrow().as_ref().is_some_and(|p| p.world_text)
+    }
+
+    pub(crate) fn enable_pages(&self, gui_metrics: bool, world_text: bool) -> FontPages {
         let textures = FontPages::default();
         *self.pages.borrow_mut() = Some(Box::new(PageFonts {
             textures: textures.clone(),
@@ -1639,6 +1689,7 @@ impl Font {
             missing: None,
             native_missing: None,
             gui_metrics,
+            world_text,
         }));
         textures
     }
@@ -2099,6 +2150,7 @@ impl Font {
         let max_width = max_width.max(1.0);
         let chars: Vec<(char, &Style)> = t.chars().collect();
         let n = chars.len();
+        let (bounds, bytes) = span_bounds(t);
         let (mut start, mut wrapped, mut force_new_line) = (0, false, false);
         loop {
             // LineBreakFinder over what is left.
@@ -2125,12 +2177,12 @@ impl Font {
             let new_line = chars[at].0 == '\n';
             let skip = usize::from(new_line || chars[at].0 == ' ');
             force_new_line = new_line;
-            emit(t.slice(start, at), wrapped);
+            emit(slice_range(&bounds, &bytes, n, start, at), wrapped);
             wrapped = !new_line;
             start = at + skip;
         }
         if start < n {
-            emit(t.slice(start, n), wrapped);
+            emit(slice_range(&bounds, &bytes, n, start, n), wrapped);
         } else if force_new_line {
             emit(Text::empty(), false);
         }
@@ -2151,7 +2203,11 @@ impl Font {
         let mut out = Vec::new();
         let mut force_new_line = false;
         // One LineBreakFinder per line, over the parts left.
-        while let Some((at, split_style)) = self.line_break(&parts, max_width) {
+        while let Some((at, split_style)) = Self::line_break(
+            parts.iter().map(|(cs, s)| (&s.style, cs.iter().copied())),
+            max_width,
+            |c, style| self.advance(c, style),
+        ) {
             let tail = flat[at];
             let new_line = tail == '\n';
             let skip = usize::from(new_line || tail == ' ');
@@ -2173,39 +2229,40 @@ impl Font {
     }
     /// `StringSplitter.LineBreakFinder` fed by `StringDecomposer.iterateFormatted`:
     /// where the parts break (a character index) and the style there.
-    fn line_break(&self, parts: &[(Vec<char>, Span)], max_width: f32) -> Option<(usize, Style)> {
+    pub(crate) fn line_break<'a>(
+        parts: impl Iterator<Item = (&'a Style, impl Iterator<Item = char>)>,
+        max_width: f32,
+        advance: impl Fn(char, &Style) -> f32,
+    ) -> Option<(usize, Style)> {
         let (mut width, mut had_visible, mut last_space) = (0.0f32, false, None);
         let mut offset = 0;
-        for (contents, part_style) in parts {
-            let mut style = part_style.style.clone();
-            let mut i = 0;
-            while i < contents.len() {
-                let c = contents[i];
+        for (part_style, mut contents) in parts {
+            let mut style = part_style.clone();
+            while let Some(c) = contents.next() {
+                let at = offset;
+                offset += 1;
                 if c == '§' {
                     // A `§` that ends its part ends only that part.
-                    let Some(&code) = contents.get(i + 1) else {
+                    let Some(code) = contents.next() else {
                         break;
                     };
+                    offset += 1;
                     style = legacy_format(&style, code, &Style::default());
-                    i += 2;
                     continue;
                 }
-                let at = offset + i;
                 if c == '\n' {
                     return Some((at, style));
                 }
                 if c == ' ' {
                     last_space = Some((at, style.clone()));
                 }
-                let advance = self.advance(c, &style);
-                width += advance;
+                let step = advance(c, &style);
+                width += step;
                 if had_visible && width > max_width {
                     return Some(last_space.unwrap_or((at, style)));
                 }
-                had_visible |= advance != 0.0;
-                i += 1;
+                had_visible |= step != 0.0;
             }
-            offset += contents.len();
         }
         None
     }
@@ -2243,6 +2300,7 @@ impl Font {
     /// mid-word when none does); `\n` always breaks. Styles are kept.
     pub fn split(&self, t: &Text, max_width: f32) -> Vec<Text> {
         let chars: Vec<(char, Style)> = t.chars().map(|(c, s)| (c, s.clone())).collect();
+        let (bounds, bytes) = span_bounds(t);
         let mut lines = Vec::new();
         let mut start = 0;
         while start < chars.len() {
@@ -2274,7 +2332,7 @@ impl Font {
                     break;
                 }
             }
-            lines.push(t.slice(start, end));
+            lines.push(slice_range(&bounds, &bytes, chars.len(), start, end));
             start = next;
             if start == chars.len() && chars.last().is_some_and(|c| c.0 == '\n') {
                 lines.push(Text::empty());
@@ -2339,6 +2397,55 @@ fn hex_pixels(h: &HexGlyph, width: u32) -> Vec<u8> {
         }
     }
     rgba
+}
+
+/// Span table for `slice_range`: each span's first character index, and the
+/// byte offset of every character within its span.
+fn span_bounds(t: &Text) -> (Vec<(usize, &Span)>, Vec<usize>) {
+    let mut bounds = Vec::with_capacity(t.spans.len());
+    let mut bytes = Vec::new();
+    for span in &t.spans {
+        bounds.push((bytes.len(), span));
+        bytes.extend(span.text.char_indices().map(|(b, _)| b));
+    }
+    (bounds, bytes)
+}
+
+/// `Text::slice(from, to)` over a `span_bounds` table: only the spans the
+/// range overlaps are touched. `Text::slice` rescans every character of the
+/// text per call, which line splitting (one slice per line) turns quadratic.
+fn slice_range(
+    bounds: &[(usize, &Span)],
+    bytes: &[usize],
+    total: usize,
+    from: usize,
+    to: usize,
+) -> Text {
+    if from >= to {
+        return Text::from_spans(Vec::new());
+    }
+    let mut spans = Vec::new();
+    let first = bounds
+        .partition_point(|&(start, _)| start <= from)
+        .saturating_sub(1);
+    for (i, &(start, span)) in bounds.iter().enumerate().skip(first) {
+        if start >= to {
+            break;
+        }
+        let end = bounds.get(i + 1).map_or(total, |&(next, _)| next);
+        let (lo_c, hi_c) = (from.max(start), to.min(end));
+        if lo_c >= hi_c {
+            continue;
+        }
+        let lo = bytes[lo_c];
+        let hi = if hi_c == end {
+            span.text.len()
+        } else {
+            bytes[hi_c]
+        };
+        spans.push(span.with_text(span.text[lo..hi].to_string()));
+    }
+    Text::from_spans(spans)
 }
 
 /// `StringSplitter.FlatComponents.splitAt`: the parts before `at` as a line,

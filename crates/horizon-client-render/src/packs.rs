@@ -19,7 +19,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// SharedConstants resource pack format of 26.3 (major, minor).
+/// SharedConstants resource pack format of 26.4 (major, minor).
 pub const RESOURCE_FORMAT: (i64, i64) = horizon_core::version::RESOURCE_PACK_FORMAT;
 
 #[derive(Clone, Debug)]
@@ -757,10 +757,16 @@ fn pack(id: String, title: Text, source: Source) -> Option<Pack> {
 pub fn pack_for(id: String, title: Text, source: Source, format: (i64, i64)) -> Option<Pack> {
     let meta = read_meta(&source)?;
     // `Pack.readPackMetadata`: even its fallback codec requires a pack
-    // section and description, so a pack without one is not a pack at all —
-    // neither listed here nor, through `folder`, offered or installed by
-    // the data-pack screen, matching the world-load gate in `datapack`.
-    if !crate::datapack::metadata_present(&meta) {
+    // section and description, so a pack without one is not a pack at all.
+    // Data packs additionally require the description to decode with the
+    // Component codec, matching the world-load gate in `datapack`; resource
+    // packs keep the presence gate.
+    let admissible = if format == horizon_core::version::DATA_PACK_FORMAT {
+        crate::datapack::metadata_admissible(&meta)
+    } else {
+        crate::datapack::metadata_present(&meta)
+    };
+    if !admissible {
         return None;
     }
     let polytone_configs = polytone_configs(&source);
@@ -1078,23 +1084,48 @@ struct ResolvedPacks {
     hidden: BTreeSet<String>,
 }
 
+fn open_layers(packs: &[Pack]) -> io::Result<Vec<crate::resource_source::ResourceSource>> {
+    packs.iter().map(|pack| pack.source.open()).collect()
+}
+
 fn resolve(packs: &[Pack]) -> io::Result<ResolvedPacks> {
-    let sources: Vec<_> = packs
-        .iter()
-        .map(|pack| pack.source.open())
-        .collect::<io::Result<_>>()?;
+    let sources = open_layers(packs)?;
+    Ok(resolve_opened(packs, &sources, false)?.0)
+}
+
+/// [`resolve`] over pack layers already opened. With `leaf_overrides`, the
+/// same listing also answers whether a pack overrides leaves
+/// ([`packs_override_leaves`]), so a caller asking both opens and lists each
+/// pack once instead of twice.
+fn resolve_opened(
+    packs: &[Pack],
+    sources: &[crate::resource_source::ResourceSource],
+    leaf_overrides: bool,
+) -> io::Result<(ResolvedPacks, bool)> {
     // Final owner of every overridden file.
     let mut files: BTreeMap<String, (usize, Provided)> = BTreeMap::new();
     // Lower-pack copies shadowed by a later pack in `packs`, lowest first.
     let mut shadowed: BTreeMap<String, Vec<crate::resource_source::Resource>> = BTreeMap::new();
     // Every pack's copy of the files vanilla reads as a resource stack.
     let mut stacks: BTreeMap<String, Vec<(usize, Provided)>> = BTreeMap::new();
-    for (i, (p, source)) in packs.iter().zip(&sources).enumerate() {
+    let mut overrides_leaves = false;
+    for (i, (p, source)) in packs.iter().zip(sources).enumerate() {
         // A pack's filter hides what the packs below it provide.
         files.retain(|name, _| !p.filter.iter().any(|f| f.blocks(name)));
         shadowed.retain(|name, _| !p.filter.iter().any(|f| f.blocks(name)));
         stacks.retain(|name, _| !p.filter.iter().any(|f| f.blocks(name)));
-        for (name, provided) in pack_files(p, source)? {
+        if leaf_overrides && !overrides_leaves {
+            overrides_leaves = leaf_overrides::pack_header_overrides_leaves(p);
+        }
+        let listed = pack_files(p, source)?;
+        if leaf_overrides && !overrides_leaves {
+            overrides_leaves = leaf_overrides::listed_files_override_leaves(
+                listed
+                    .iter()
+                    .map(|(name, (_, source, inner))| (name.as_str(), source, inner.as_str())),
+            );
+        }
+        for (name, provided) in listed {
             if merge_kind(&name).is_some() {
                 stacks
                     .entry(name.clone())
@@ -1150,12 +1181,15 @@ fn resolve(packs: &[Pack]) -> io::Result<ResolvedPacks> {
         files.remove(name);
         shadowed.remove(name);
     }
-    Ok(ResolvedPacks {
-        files,
-        shadowed,
-        stacks,
-        hidden,
-    })
+    Ok((
+        ResolvedPacks {
+            files,
+            shadowed,
+            stacks,
+            hidden,
+        },
+        overrides_leaves,
+    ))
 }
 
 /// Resolve a pack selection without creating an overlay directory. Files keep
@@ -1165,16 +1199,46 @@ pub fn resources(
     base: crate::resource_source::ResourceSource,
     packs: &[Pack],
 ) -> io::Result<crate::resource_source::ResourceSource> {
-    use crate::resource_source::{Resource, ResourceSource};
     if packs.is_empty() {
         return Ok(base);
     }
+    let sources = open_layers(packs)?;
+    Ok(resolved_source(
+        base,
+        packs,
+        resolve_opened(packs, &sources, false)?.0,
+    ))
+}
+
+/// [`resources`] and whether any active pack overrides or filters leaf assets
+/// ([`packs_override_leaves`]): both from one open and listing of each pack
+/// layer, where a caller asking for the two separately did it twice.
+pub fn resources_with_leaf_overrides(
+    base: crate::resource_source::ResourceSource,
+    packs: &[Pack],
+) -> io::Result<(crate::resource_source::ResourceSource, bool)> {
+    if packs.is_empty() {
+        return Ok((base, false));
+    }
+    let sources = open_layers(packs)?;
+    let (resolved, overrides_leaves) = resolve_opened(packs, &sources, true)?;
+    let source = resolved_source(base, packs, resolved);
+    Ok((source, overrides_leaves))
+}
+
+/// The layered source of an already resolved selection.
+fn resolved_source(
+    base: crate::resource_source::ResourceSource,
+    packs: &[Pack],
+    resolved: ResolvedPacks,
+) -> crate::resource_source::ResourceSource {
+    use crate::resource_source::{Resource, ResourceSource};
     let ResolvedPacks {
         mut files,
         shadowed,
         stacks,
         mut hidden,
-    } = resolve(packs)?;
+    } = resolved;
     let filters: Vec<_> = packs.iter().flat_map(|pack| &pack.filter).collect();
     let merged = merged_resources(&base, packs, &stacks);
     add_sprite_renames(&base, &merged, &filters, &mut files, &mut hidden);
@@ -1188,16 +1252,85 @@ pub fn resources(
         })
         .map(|name| (name.clone(), Resource::file(base.clone(), name)))
         .collect();
+    let mut unmerged = BTreeMap::new();
     for (name, (_, (_, source, inner))) in files {
-        index.insert(name, Resource::file(source, inner));
+        let resource = Resource::file(source, inner);
+        if merged.contains_key(&name) {
+            unmerged.insert(name, resource);
+        } else {
+            index.insert(name, resource);
+        }
     }
     for (name, bytes) in merged {
         index.insert(name, Resource::bytes(bytes));
     }
+    // A pack's root `pack.mcmeta` is not an `assets/` file, so nothing above
+    // indexes it — but language discovery reads its declarations from the
+    // merged source's `pack.mcmeta`. Union them in (see `merged_pack_mcmeta`).
+    if let Some(bytes) = merged_pack_mcmeta(&base, packs) {
+        index.insert("pack.mcmeta".into(), Resource::bytes(bytes));
+    }
+    let blocks_underlay: BTreeSet<String> = index
+        .keys()
+        .filter(|name| filters.iter().any(|filter| filter.blocks(name)))
+        .cloned()
+        .collect();
     // The overlay remembers the layer it resolved over: what a file a pack
     // replaces shadows (the atlas falls back to it when a pack texture cannot
     // be decoded, #15523).
-    Ok(ResourceSource::layered_stack(index, shadowed, base))
+    ResourceSource::layered_with_raw_top(index, shadowed, unmerged, blocks_underlay, base)
+}
+
+/// The merged source's `pack.mcmeta`: the topmost readable pack document
+/// (the game's own base first, then the packs in load order, overlays after
+/// their pack's root) with every pack's `language` declarations unioned in,
+/// first declaration winning per code (matching vanilla's
+/// `LanguageManager.extractLanguages`, which uses `putIfAbsent` over
+/// `listPacks()`). Vanilla's LanguageManager collects the languages per pack;
+/// discovery here reads one document, and `pack_files` never indexes a pack's
+/// root `pack.mcmeta`, so without this a pack-only language is loadable but
+/// never offered. `None` when nothing declares a language (the base document
+/// already in the index then stands).
+fn merged_pack_mcmeta(
+    base: &crate::resource_source::ResourceSource,
+    packs: &[Pack],
+) -> Option<Vec<u8>> {
+    let mut languages = serde_json::Map::new();
+    let mut topmost: Option<serde_json::Map<String, serde_json::Value>> = None;
+    let mut visit = |bytes: &[u8]| {
+        let Some(serde_json::Value::Object(obj)) = parse_meta(bytes) else {
+            return;
+        };
+        if let Some(map) = obj.get("language").and_then(|l| l.as_object()) {
+            for (code, info) in map {
+                languages
+                    .entry(code.clone())
+                    .or_insert_with(|| info.clone());
+            }
+        }
+        topmost = Some(obj);
+    };
+    if let Ok(bytes) = base.read("pack.mcmeta") {
+        visit(&bytes);
+    }
+    for pack in packs {
+        let Ok(source) = pack.source.open() else {
+            continue;
+        };
+        for root in
+            std::iter::once(String::new()).chain(pack.overlays.iter().map(|o| format!("{o}/")))
+        {
+            if let Ok(bytes) = source.read(&format!("{root}pack.mcmeta")) {
+                visit(&bytes);
+            }
+        }
+    }
+    if languages.is_empty() {
+        return None;
+    }
+    let mut top = topmost?;
+    top.insert("language".into(), serde_json::Value::Object(languages));
+    serde_json::to_vec(&serde_json::Value::Object(top)).ok()
 }
 
 fn merged_resources(
@@ -1281,7 +1414,6 @@ fn build_overlay_uncached(
         .collect();
     /// A zip entry to write: its pack, its name in the zip and where it goes.
     type Extract<'a> = (&'a crate::resource_source::ResourceSource, &'a str, PathBuf);
-    #[allow(clippy::too_many_arguments)]
     fn mirror<'a>(
         rel: &str,
         vanilla: &Path,
@@ -2128,6 +2260,68 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    /// The merged source's `pack.mcmeta` unions every pack's language
+    /// declarations (later packs win per code), so discovery offers pack-only
+    /// languages; the rest of the document is the topmost pack's.
+    #[test]
+    fn merged_pack_mcmeta_unions_the_packs_languages() {
+        use crate::resource_source::ResourceSource;
+        let root =
+            std::env::temp_dir().join(format!("horizon-packs-languages-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let write = |base: &Path, name: &str, bytes: &[u8]| {
+            let path = base.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        };
+        let vanilla = root.join("vanilla");
+        write(
+            &vanilla,
+            "pack.mcmeta",
+            br#"{"pack":{"pack_format":15},"language":{"en_us":{"name":"English","region":"US"}}}"#,
+        );
+        write(&vanilla, "assets/minecraft/lang/en_us.json", b"{}");
+        let low = root.join("low");
+        write(
+            &low,
+            "pack.mcmeta",
+            b"\xEF\xBB\xBF{\"pack\":{\"pack_format\":99},\"language\":{\"xx_yy\":{\"name\":\"Xh\",\"region\":\"Yland\"}}} // signed",
+        );
+        write(&low, "assets/minecraft/lang/xx_yy.json", b"{}");
+        let high = root.join("high");
+        write(
+            &high,
+            "pack.mcmeta",
+            br#"{"pack":{"pack_format":100},"language":{"zz_zz":{"name":"Zed","region":"Zland"},"xx_yy":{"name":"Xh2","region":"Yland"}}}"#,
+        );
+        write(&high, "bad_overlay/pack.mcmeta", b"[]");
+        write(&high, "assets/minecraft/lang/zz_zz.json", b"{}");
+        write(&high, "assets/minecraft/lang/xx_yy.json", b"{}");
+        let mut high_pack = Pack::mod_layer("high".into(), Source::Dir(high));
+        high_pack.overlays.push("bad_overlay".into());
+        let packs = [Pack::mod_layer("low".into(), Source::Dir(low)), high_pack];
+        let loaded = resources(ResourceSource::directory(vanilla), &packs).unwrap();
+        let meta: serde_json::Value =
+            serde_json::from_slice(&loaded.read("pack.mcmeta").unwrap()).unwrap();
+        assert_eq!(
+            meta["pack"]["pack_format"], 100,
+            "the topmost object pack document"
+        );
+        let languages = meta["language"].as_object().unwrap();
+        assert_eq!(
+            languages["xx_yy"]["name"], "Xh",
+            "the first declaration wins per code (vanilla putIfAbsent)"
+        );
+        assert!(languages.contains_key("zz_zz") && languages.contains_key("en_us"));
+        let codes: Vec<String> = crate::lang::available(&[&loaded])
+            .into_iter()
+            .map(|info| info.code)
+            .collect();
+        assert!(codes.iter().any(|c| c == "xx_yy"), "{codes:?}");
+        assert!(codes.iter().any(|c| c == "zz_zz"), "{codes:?}");
+        let _ = fs::remove_dir_all(root);
+    }
+
     /// `FolderRepositorySource.discoverPacks` + `PackDetector.detectPackResources`:
     /// an entry that is a link, or holds one, is not a pack the game lists.
     #[cfg(unix)]
@@ -2136,7 +2330,7 @@ mod tests {
         use std::os::unix::fs::symlink;
         let base = std::env::temp_dir().join(format!("horizon-pack-links-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
-        let meta = br#"{"pack":{"description":"d","pack_format":97}}"#;
+        let meta = br#"{"pack":{"description":"d","pack_format":104}}"#;
         let pack = |dir: &Path| {
             fs::create_dir_all(dir.join("assets/deep")).unwrap();
             fs::write(dir.join("pack.mcmeta"), meta).unwrap();
@@ -2276,7 +2470,7 @@ mod tests {
 
     #[test]
     fn a_comment_after_the_metadata_does_not_hide_a_pack() {
-        let meta = br#"{"pack":{"description":"d","pack_format":97}}
+        let meta = br#"{"pack":{"description":"d","pack_format":104}}
 // Signed by the pack's author"#;
         assert!(parse_meta(meta).is_some());
         assert!(parse_meta(b"not json").is_none());
@@ -2287,7 +2481,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("horizon-bom-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let mut meta = b"\xEF\xBB\xBF".to_vec();
-        meta.extend_from_slice(br#"{"pack":{"description":"d","pack_format":97}}"#);
+        meta.extend_from_slice(br#"{"pack":{"description":"d","pack_format":104}}"#);
         fs::write(dir.join("pack.mcmeta"), &meta).unwrap();
         assert!(read_meta(&Source::Dir(dir.clone())).is_some());
         // Without a BOM the same JSON still reads; other leading bytes still fail.
@@ -2309,54 +2503,54 @@ mod tests {
         let check = |s: &str| validate_pack_range(&v(s), 64);
         // validate: both min_format and max_format, or neither.
         assert!(
-            check(r#"{"min_format":97}"#)
+            check(r#"{"min_format":104}"#)
                 .unwrap_err()
                 .contains("both min_format and max_format")
         );
-        assert!(check(r#"{"max_format":97}"#).is_err());
+        assert!(check(r#"{"max_format":104}"#).is_err());
         assert!(check("{}").unwrap_err().contains("missing format version"));
         // A pack_format alone: fine up to 64, not above.
         assert_eq!(check(r#"{"pack_format":34}"#), Ok(((34, 0), (34, 0))));
         assert!(
-            check(r#"{"pack_format":97}"#)
+            check(r#"{"pack_format":104}"#)
                 .unwrap_err()
                 .contains("newer than 64")
         );
         // validateNewFormat: min above max, the deprecated key above 64.
         assert!(
-            check(r#"{"min_format":98,"max_format":97}"#)
+            check(r#"{"min_format":105,"max_format":104}"#)
                 .unwrap_err()
                 .contains("greater than max_format")
         );
-        assert!(check(r#"{"min_format":[97,2],"max_format":[97,1]}"#).is_err());
+        assert!(check(r#"{"min_format":[104,2],"max_format":[104,1]}"#).is_err());
         assert!(
-            check(r#"{"min_format":97,"max_format":98,"supported_formats":[97,98]}"#)
+            check(r#"{"min_format":104,"max_format":105,"supported_formats":[104,105]}"#)
                 .unwrap_err()
                 .contains("deprecated")
         );
-        // A decimal reads as its whole part, in a list or alone: `[97.1]` is format 97 (a pack
-        // that meant `[97, 1]` still loads and counts as compatible).
+        // A decimal reads as its whole part, in a list or alone: `[104.1]` is format 104 (a pack
+        // that meant `[104, 1]` still loads and counts as compatible).
         assert_eq!(
-            check(r#"{"min_format":[97.1],"max_format":[97.1]}"#),
-            Ok(((97, 0), (97, i64::from(i32::MAX))))
+            check(r#"{"min_format":[104.1],"max_format":[104.1]}"#),
+            Ok(((104, 0), (104, i64::from(i32::MAX))))
         );
         assert_eq!(
-            check(r#"{"min_format":97.9,"max_format":98.5}"#),
-            Ok(((97, 0), (98, i64::from(i32::MAX))))
+            check(r#"{"min_format":104.9,"max_format":105.5}"#),
+            Ok(((104, 0), (105, i64::from(i32::MAX))))
         );
         assert_eq!(
-            check(r#"{"min_format":97,"max_format":98}"#),
-            Ok(((97, 0), (98, i64::from(i32::MAX))))
+            check(r#"{"min_format":104,"max_format":105}"#),
+            Ok(((104, 0), (105, i64::from(i32::MAX))))
         );
         assert_eq!(
-            check(r#"{"min_format":[97,0],"max_format":[97,1]}"#),
-            Ok(((97, 0), (97, 1)))
+            check(r#"{"min_format":[104,0],"max_format":[104,1]}"#),
+            Ok(((104, 0), (104, 1)))
         );
 
         // The same decimal leniency for the main format and for `supported_formats` (#20494).
         assert_eq!(
-            check(r#"{"min_format":[97.1],"max_format":[97.1],"pack_format":97.1}"#),
-            Ok(((97, 0), (97, i64::from(i32::MAX))))
+            check(r#"{"min_format":[104.1],"max_format":[104.1],"pack_format":104.1}"#),
+            Ok(((104, 0), (104, i64::from(i32::MAX))))
         );
         assert_eq!(
             check(r#"{"supported_formats":[34.9,60.9],"pack_format":40.9}"#),
@@ -2364,11 +2558,11 @@ mod tests {
         );
         // validatePackFormatForRange: a pack_format outside the range.
         assert!(
-            check(r#"{"min_format":97,"max_format":98,"pack_format":99}"#)
+            check(r#"{"min_format":104,"max_format":105,"pack_format":106}"#)
                 .unwrap_err()
-                .contains("declared main format is 99")
+                .contains("declared main format is 106")
         );
-        assert!(check(r#"{"min_format":97,"max_format":98,"pack_format":98}"#).is_ok());
+        assert!(check(r#"{"min_format":104,"max_format":105,"pack_format":105}"#).is_ok());
         // Below 65 the old fields are required and must agree.
         assert!(
             check(r#"{"min_format":34,"max_format":70}"#)
@@ -2439,21 +2633,21 @@ mod tests {
         // A refused pack is of unknown format.
         use crate::pack_screen::Compat;
         assert_eq!(
-            compatibility(&v(r#"{"pack":{"pack_format":97}}"#)),
+            compatibility(&v(r#"{"pack":{"pack_format":104}}"#)),
             Compat::Unknown
         );
 
         // The pack.mcmeta of #20494: a decimal in every format field is compatible with
-        // 97.1, as it loads in the game, instead of parsing as an unknown format.
+        // 104.0, as it loads in the game, instead of parsing as an unknown format.
         assert_eq!(
             compatibility(&v(
-                r#"{"pack":{"pack_format":97.1,"min_format":[97.1],"max_format":[97.1]}}"#
+                r#"{"pack":{"pack_format":104.1,"min_format":[104.1],"max_format":[104.1]}}"#
             )),
             Compat::Compatible
         );
         assert_eq!(
             compatibility(&v(
-                r#"{"pack":{"min_format":97,"max_format":98,"pack_format":99}}"#
+                r#"{"pack":{"min_format":104,"max_format":105,"pack_format":106}}"#
             )),
             Compat::Unknown
         );
@@ -2462,13 +2656,13 @@ mod tests {
     fn compatibility_ranges() {
         let v = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
         assert!(compatible(&v(
-            r#"{"pack":{"min_format":97,"max_format":98}}"#
+            r#"{"pack":{"min_format":104,"max_format":105}}"#
         )));
         assert!(compatible(&v(
-            r#"{"pack":{"min_format":[97,0],"max_format":[97,1]}}"#
+            r#"{"pack":{"min_format":[104,0],"max_format":[104,1]}}"#
         )));
         assert!(!compatible(&v(
-            r#"{"pack":{"min_format":[97,2],"max_format":99}}"#
+            r#"{"pack":{"min_format":[104,2],"max_format":106}}"#
         )));
         assert!(!compatible(&v(r#"{"pack":{"pack_format":34}}"#)));
         assert_eq!(
@@ -2494,7 +2688,7 @@ mod tests {
         fs::write(configs.join("quiet.json"), r#"{"default_value": "OFF"}"#).unwrap();
         fs::write(
             dir.join("pack.mcmeta"),
-            r#"{"pack":{"description":"p","pack_format":97}}"#,
+            r#"{"pack":{"description":"p","pack_format":104}}"#,
         )
         .unwrap();
         fs::write(
@@ -2777,7 +2971,7 @@ mod tests {
             fs::create_dir_all(dir.join(relative)).unwrap();
             fs::write(
                 dir.join("pack.mcmeta"),
-                br#"{"pack":{"description":"fixture","pack_format":97}}"#,
+                br#"{"pack":{"description":"fixture","pack_format":104}}"#,
             )
             .unwrap();
             for name in files {
@@ -2847,7 +3041,7 @@ mod tests {
         fs::create_dir_all(pack_dir.join("assets/minecraft/textures/block")).unwrap();
         fs::write(
             pack_dir.join("pack.mcmeta"),
-            br#"{"pack":{"description":"mine","pack_format":97}}"#,
+            br#"{"pack":{"description":"mine","pack_format":104}}"#,
         )
         .unwrap();
         fs::write(
@@ -2909,7 +3103,7 @@ mod tests {
         write(textures.join("block/sea_lantern.png.mcmeta"), animation);
         write(textures.join("item/stick.png"), b"vanilla stick");
         write(textures.join("item/stick.png.mcmeta"), animation);
-        let meta = br#"{"pack":{"description":"d","pack_format":97}}"#;
+        let meta = br#"{"pack":{"description":"d","pack_format":104}}"#;
         let pack = base.join("packs/IA");
         write(pack.join("pack.mcmeta"), meta);
         write(pack.join("assets/iageneric/textures/item/box.png"), b"box");
@@ -2933,7 +3127,7 @@ mod tests {
         let higher = base.join("packs/Top");
         write(
             higher.join("pack.mcmeta"),
-            br#"{"pack":{"description":"d","pack_format":97},
+            br#"{"pack":{"description":"d","pack_format":104},
                 "filter":{"block":[{"path":"textures/item/stick\\.png\\.mcmeta"}]}}"#,
         );
         write(
@@ -3003,7 +3197,7 @@ mod tests {
             fs::write(&path, format!("vanilla {name}")).unwrap();
             expected.insert(name.clone(), format!("vanilla {name}").into_bytes());
         }
-        let meta = br#"{"pack":{"description":"d","pack_format":97}}"#;
+        let meta = br#"{"pack":{"description":"d","pack_format":104}}"#;
         // Packs a and b are zips, c a folder; each provides a different part of the names.
         fs::create_dir_all(base.join("packs/c")).unwrap();
         fs::write(base.join("packs/c/pack.mcmeta"), meta).unwrap();
@@ -3067,7 +3261,7 @@ mod tests {
             let deflated = zip::write::SimpleFileOptions::default()
                 .compression_method(zip::CompressionMethod::Deflated);
             zip.start_file("pack.mcmeta", deflated).unwrap();
-            zip.write_all(br#"{"pack":{"description":"d","pack_format":97}}"#)
+            zip.write_all(br#"{"pack":{"description":"d","pack_format":104}}"#)
                 .unwrap();
             let zeros = vec![0u8; 1 << 20];
             for (file, mib) in files {
@@ -3129,7 +3323,7 @@ mod tests {
         for (name, data) in [
             (
                 "pack.mcmeta",
-                &br#"{"pack":{"description":"d","pack_format":97}}"#[..],
+                &br#"{"pack":{"description":"d","pack_format":104}}"#[..],
             ),
             ("assets/minecraft/textures/block/stone.png", b"pack"),
             ("assets/../../escaped.txt", b"out"),
@@ -3167,7 +3361,7 @@ mod tests {
         use std::io::Write as _;
         let base = std::env::temp_dir().join(format!("horizon-pack-icons-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
-        let meta = br#"{"pack":{"description":"d","pack_format":97}}"#;
+        let meta = br#"{"pack":{"description":"d","pack_format":104}}"#;
         let built_in = base.join("vanilla/assets/minecraft/resourcepacks");
         fs::create_dir_all(&built_in).unwrap();
         let mut zip =
@@ -3216,7 +3410,7 @@ mod tests {
         .unwrap();
         fs::write(
             dir.join("pack.mcmeta"),
-            r#"{"pack":{"description":"p","pack_format":97},"overlays":{"entries":[
+            r#"{"pack":{"description":"p","pack_format":104},"overlays":{"entries":[
                 {"directory":"opt_fog","formats":[0,0],"polytone_condition":"config('mypack:fog') == 'ON'"},
                 {"directory":"opt_birds","formats":[0,0],"polytone_condition":"config('mypack:birds') > 0"},
                 {"directory":"opt_plain","formats":[0,0]}]}}"#,
@@ -3256,19 +3450,19 @@ mod tests {
     fn overlays_and_filters() {
         let v = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
         let meta = v(r#"{"overlays":{"entries":[
-            {"formats":[90,96],"directory":"old"},
-            {"formats":{"min_inclusive":97,"max_inclusive":97},"directory":"new"},
-            {"min_format":97,"max_format":[97,5],"directory":"also"},
+            {"formats":[90,103],"directory":"old"},
+            {"formats":{"min_inclusive":104,"max_inclusive":104},"directory":"new"},
+            {"min_format":104,"max_format":[104,5],"directory":"also"},
             {"formats":50,"directory":"no"}]}}"#);
         assert_eq!(overlays_of(&meta, &Default::default()), ["new", "also"]);
         // Only one plain folder of the pack, as vanilla's DIR_VALIDATOR has it.
         let meta = v(r#"{"overlays":{"entries":[
-            {"formats":97,"directory":".."},
-            {"formats":97,"directory":"../outside"},
-            {"formats":97,"directory":"/etc"},
-            {"formats":97,"directory":"a/b"},
-            {"formats":97,"directory":"C:"},
-            {"formats":97,"directory":"ok_1.21-x"}]}}"#);
+            {"formats":104,"directory":".."},
+            {"formats":104,"directory":"../outside"},
+            {"formats":104,"directory":"/etc"},
+            {"formats":104,"directory":"a/b"},
+            {"formats":104,"directory":"C:"},
+            {"formats":104,"directory":"ok_1.21-x"}]}}"#);
         assert_eq!(overlays_of(&meta, &Default::default()), ["ok_1.21-x"]);
         let base = std::env::temp_dir().join(format!("horizon-packs-ov-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
@@ -3289,8 +3483,8 @@ mod tests {
         fs::create_dir_all(dir.join("old/assets/minecraft/textures/block")).unwrap();
         fs::write(
             dir.join("pack.mcmeta"),
-            br#"{"pack":{"description":"p","pack_format":97},
-            "overlays":{"entries":[{"formats":97,"directory":"new"},{"formats":1,"directory":"old"}]},
+            br#"{"pack":{"description":"p","pack_format":104},
+            "overlays":{"entries":[{"formats":104,"directory":"new"},{"formats":1,"directory":"old"}]},
             "filter":{"block":[{"path":"textures/block/dirt\\.png"}]}}"#,
         )
         .unwrap();

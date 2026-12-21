@@ -40,14 +40,16 @@ pub trait ModFeature: Send + Sync {
 
 /// The world a mod feature places in. Once a read or write fails, reads (`seed`, `min_y` and
 /// `max_y` too) answer `None` and writes `false`; the failure is the feature's result. A query
-/// the world can't answer at all (`block_in_tag`, `seed`, `min_y`, `max_y`) answers `None`
-/// without failing the feature.
+/// the world can't answer at all (`block_in_tag`, `seed`, `dimension`, `min_y`, `max_y`)
+/// answers `None` without failing the feature.
 pub trait ModFeatureWorld {
     /// The block registry the world's state ids belong to; `None` where the world has none.
     fn registry(&self) -> Option<&BlockRegistry>;
     fn block(&mut self, position: [i32; 3]) -> Option<BlockStateId>;
     /// Whether the block at `position` is in the block tag `tag` (`minecraft:logs`).
     fn block_in_tag(&mut self, position: [i32; 3], tag: &str) -> Option<bool>;
+    /// Canonical biome id (`minecraft:plains`) at `position`, or `None` when unavailable.
+    fn biome(&mut self, position: [i32; 3]) -> Option<&str>;
     /// Compare an absolute quart cell in the generation palette with a biome id.
     fn noise_biome_is(&mut self, _quart: [i32; 3], _id: &str) -> Option<bool> {
         None
@@ -61,8 +63,43 @@ pub trait ModFeatureWorld {
     fn set_block(&mut self, position: [i32; 3], state: BlockStateId, flags: i32) -> bool;
     fn height(&mut self, kind: HeightmapType, x: i32, z: i32) -> Option<i32>;
     fn seed(&mut self) -> Option<i64>;
+    fn dimension(&mut self) -> Option<&str>;
     fn min_y(&mut self) -> Option<i32>;
     fn max_y(&mut self) -> Option<i32>;
+    /// `BlockState.isFaceSturdy(level, pos, direction, support)` of the block at `position`;
+    /// `None` where the world cannot answer (as `block_in_tag`), without ending the feature.
+    fn face_sturdy(
+        &mut self,
+        _position: [i32; 3],
+        _direction: horizon_core::geometry::Direction,
+        _support: FaceSupport,
+    ) -> Option<bool> {
+        None
+    }
+    /// `BlockState.canOcclude()` of the block at `position`; `None` where the world cannot answer.
+    /// A position outside the region the feature may read ends the feature, as `block` does.
+    fn can_occlude(&mut self, _position: [i32; 3]) -> Option<bool> {
+        None
+    }
+    /// `MultifaceBlock.canAttachTo` for a block at `position` with a side on `direction`
+    /// (the neighbour in that direction is read); `None` where the world cannot answer.
+    fn can_attach_to(
+        &mut self,
+        _position: [i32; 3],
+        _direction: horizon_core::geometry::Direction,
+    ) -> Option<bool> {
+        None
+    }
+}
+
+/// The support a [`ModFeatureWorld::face_sturdy`] asks for (`SupportType`; the rigid kind is
+/// not backed while a feature places).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FaceSupport {
+    /// The whole face (`SupportType.FULL`).
+    Full,
+    /// The centre post (`SupportType.CENTER`).
+    Center,
 }
 
 /// The placed feature's random, in vanilla's draws.
@@ -229,6 +266,17 @@ impl<W: FeatureWorld + PlacementContext> ModFeatureWorld for Access<'_, W> {
     fn sea_level(&mut self) -> Option<i32> {
         self.read_optional(PlacementContext::sea_level)
     }
+    fn biome(&mut self, position: [i32; 3]) -> Option<&str> {
+        if self.failed.is_some() {
+            return None;
+        }
+        let id = match self.world.biome_identity(position) {
+            // A world with no biomes to ask answers nothing, without ending the feature.
+            Err(PlacementQueryError::Unavailable) => return None,
+            result => self.query(result)?,
+        };
+        self.world.biome_name(id)
+    }
     fn ensure_can_write(&mut self, position: [i32; 3]) -> bool {
         if self.failed.is_some() {
             return false;
@@ -257,6 +305,9 @@ impl<W: FeatureWorld + PlacementContext> ModFeatureWorld for Access<'_, W> {
         let result = self.world.world_seed();
         self.optional(result)
     }
+    fn dimension(&mut self) -> Option<&str> {
+        self.world.dimension().ok()
+    }
     fn min_y(&mut self) -> Option<i32> {
         if self.failed.is_some() {
             return None;
@@ -269,6 +320,40 @@ impl<W: FeatureWorld + PlacementContext> ModFeatureWorld for Access<'_, W> {
             return None;
         }
         let result = PlacementContext::max_y(self.world);
+        self.optional(result)
+    }
+    fn face_sturdy(
+        &mut self,
+        position: [i32; 3],
+        direction: horizon_core::geometry::Direction,
+        support: FaceSupport,
+    ) -> Option<bool> {
+        if self.failed.is_some() {
+            return None;
+        }
+        let result = match support {
+            FaceSupport::Full => self.world.face_sturdy(position, direction),
+            FaceSupport::Center => self.world.center_sturdy(position, direction),
+        };
+        self.optional(result)
+    }
+    fn can_occlude(&mut self, position: [i32; 3]) -> Option<bool> {
+        if self.failed.is_some() {
+            return None;
+        }
+        let state = self.block(position)?;
+        let result = self.world.can_occlude(state);
+        self.optional(result)
+    }
+    fn can_attach_to(
+        &mut self,
+        position: [i32; 3],
+        direction: horizon_core::geometry::Direction,
+    ) -> Option<bool> {
+        if self.failed.is_some() {
+            return None;
+        }
+        let result = self.world.attachment_at(position, direction);
         self.optional(result)
     }
 }
@@ -552,6 +637,215 @@ mod tests {
         assert!(world.writes.is_empty());
     }
 
+    #[test]
+    fn biome_queries_resolve_names_and_handle_unavailable_or_failed_reads() {
+        use super::super::biome::BiomeId;
+
+        struct BiomeProbe(std::sync::Mutex<Option<Option<String>>>);
+        impl ModFeature for BiomeProbe {
+            fn place(
+                &self,
+                world: &mut dyn ModFeatureWorld,
+                _: &mut dyn ModFeatureRandom,
+                origin: [i32; 3],
+            ) -> Result<bool, String> {
+                let biome = world.biome(origin).map(str::to_owned);
+                *self.0.lock().unwrap() = Some(biome.clone());
+                Ok(biome.is_some())
+            }
+        }
+
+        enum Mode {
+            Known,
+            Unavailable,
+            Failed,
+        }
+        struct BiomeWorld(Mode);
+        impl FeatureWorld for BiomeWorld {
+            type Error = String;
+            fn block(&mut self, _: [i32; 3]) -> Result<BlockStateId, String> {
+                Ok(BlockStateId(0))
+            }
+            fn set_block(&mut self, _: [i32; 3], _: BlockStateId, _: i32) -> Result<bool, String> {
+                Ok(true)
+            }
+        }
+        impl PlacementContext for BiomeWorld {
+            fn generation(&self) -> WorldGenerationContext {
+                WorldGenerationContext::new(-64, 384, 63)
+            }
+            fn min_y(&mut self) -> Result<i32, PlacementQueryError> {
+                Ok(-64)
+            }
+            fn height(
+                &mut self,
+                _: HeightmapType,
+                _: i32,
+                _: i32,
+            ) -> Result<i32, PlacementQueryError> {
+                Ok(64)
+            }
+            fn biome_identity(&mut self, _: [i32; 3]) -> Result<BiomeId, PlacementQueryError> {
+                match self.0 {
+                    Mode::Known => Ok(BiomeId(1)),
+                    Mode::Unavailable => Err(PlacementQueryError::Unavailable),
+                    Mode::Failed => Err(PlacementQueryError::Failed("outside region".into())),
+                }
+            }
+            fn biome_name(&self, biome: BiomeId) -> Option<&str> {
+                (biome == BiomeId(1)).then_some("minecraft:plains")
+            }
+        }
+
+        let probe = Arc::new(BiomeProbe(std::sync::Mutex::new(None)));
+        let feature = ModFeatureDefinition {
+            id: "testmod:biome_probe".into(),
+            feature: probe.clone(),
+        };
+
+        let mut world = BiomeWorld(Mode::Known);
+        assert!(
+            feature
+                .place(&mut world, &mut LegacyRandom::new(1), [1, 64, 2])
+                .unwrap()
+        );
+        assert_eq!(
+            *probe.0.lock().unwrap(),
+            Some(Some("minecraft:plains".to_owned()))
+        );
+
+        let mut world = BiomeWorld(Mode::Unavailable);
+        assert!(
+            !feature
+                .place(&mut world, &mut LegacyRandom::new(1), [1, 64, 2])
+                .unwrap()
+        );
+        assert_eq!(*probe.0.lock().unwrap(), Some(None));
+
+        let mut world = BiomeWorld(Mode::Failed);
+        let result = feature.place(&mut world, &mut LegacyRandom::new(1), [1, 64, 2]);
+        assert!(
+            matches!(
+                result,
+                Err(FeatureExecutionError::Query(PlacementQueryError::Failed(ref e)))
+                    if e == "outside region"
+            ),
+            "{result:?}"
+        );
+    }
+
+    /// `TerrainRegion` carries both `world_seed` and `dimension` into `ModFeatureWorld`, returning
+    /// `None` when unset without failing placement.
+    #[test]
+    fn terrain_region_forwards_dimension_and_seed_to_mod_features() {
+        use super::super::{
+            feature_region::{TerrainFeatureAccess, TerrainRegion},
+            terrain::{TerrainBlockStates, TerrainChunk},
+        };
+        use crate::heightmap::HeightmapState;
+        use horizon_core::position::ChunkPos;
+        use std::sync::Mutex;
+
+        #[derive(Clone, Copy)]
+        struct SimpleState(bool);
+        impl HeightmapState for SimpleState {
+            fn is_air(self) -> bool {
+                !self.0
+            }
+            fn is_air_block(self) -> bool {
+                !self.0
+            }
+            fn has_fluid(self) -> bool {
+                false
+            }
+            fn blocks_motion_in_heightmap(self) -> bool {
+                self.0
+            }
+            fn blocks_motion_in_heightmap_no_leaves(self) -> bool {
+                self.0
+            }
+        }
+        struct SimpleStates;
+        impl TerrainBlockStates for SimpleStates {
+            type State = SimpleState;
+            fn heightmap_state(&self, id: BlockStateId) -> Self::State {
+                SimpleState(id.0 != 0)
+            }
+        }
+
+        struct Recorder(Arc<Mutex<Vec<(Option<String>, Option<i64>)>>>);
+        impl ModFeature for Recorder {
+            fn place(
+                &self,
+                world: &mut dyn ModFeatureWorld,
+                _: &mut dyn ModFeatureRandom,
+                _: [i32; 3],
+            ) -> Result<bool, String> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((world.dimension().map(str::to_owned), world.seed()));
+                Ok(true)
+            }
+        }
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let feature = ModFeatureDefinition {
+            id: "testmod:record".into(),
+            feature: Arc::new(Recorder(seen.clone())),
+        };
+        let registry = registry();
+        let make_region = || {
+            let chunk =
+                TerrainChunk::new(ChunkPos::new(0, 0), -64, 384, registry, SimpleStates).unwrap();
+            TerrainRegion::new(vec![chunk], WorldGenerationContext::new(-64, 384, 63)).unwrap()
+        };
+
+        fn no_write(
+            _: &mut TerrainRegion<'_, SimpleStates>,
+            _: [i32; 3],
+            _: BlockStateId,
+            _: i32,
+        ) -> Result<bool, super::super::feature_region::RegionError> {
+            Ok(false)
+        }
+
+        let mut unset = make_region();
+        let mut access = TerrainFeatureAccess::new(&mut unset, no_write);
+        assert!(
+            feature
+                .place(&mut access, &mut LegacyRandom::new(1), [0, 64, 0])
+                .unwrap()
+        );
+        let mut overworld = make_region()
+            .with_world_seed(1234)
+            .with_dimension("minecraft:overworld");
+        let mut access = TerrainFeatureAccess::new(&mut overworld, no_write);
+        assert!(
+            feature
+                .place(&mut access, &mut LegacyRandom::new(1), [0, 64, 0])
+                .unwrap()
+        );
+        let mut nether = make_region()
+            .with_world_seed(5678)
+            .with_dimension("minecraft:the_nether");
+        let mut access = TerrainFeatureAccess::new(&mut nether, no_write);
+        assert!(
+            feature
+                .place(&mut access, &mut LegacyRandom::new(1), [0, 64, 0])
+                .unwrap()
+        );
+
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                (None, None),
+                (Some("minecraft:overworld".to_owned()), Some(1234)),
+                (Some("minecraft:the_nether".to_owned()), Some(5678)),
+            ]
+        );
+    }
+
     /// `seed`, `min_y`, `max_y` as a feature sees them, before and after a read fails.
     type Answers = (Option<i64>, Option<i32>, Option<i32>);
 
@@ -599,5 +893,187 @@ mod tests {
             *reads.0.lock().unwrap(),
             [(Some(42), Some(-64), Some(319)), (None, None, None)]
         );
+    }
+
+    /// A feature that asks the world what the neighbours support and writes a stone at a column
+    /// per answer: x + 0 for yes, x + 1 for no, x + 2 for no answer.
+    struct Asks;
+    impl ModFeature for Asks {
+        fn place(
+            &self,
+            world: &mut dyn ModFeatureWorld,
+            _: &mut dyn ModFeatureRandom,
+            [x, y, z]: [i32; 3],
+        ) -> Result<bool, String> {
+            use horizon_core::geometry::Direction::{East, North, Up, West};
+            let stone = world
+                .registry()
+                .and_then(|r| r.default_state("minecraft:stone"));
+            let stone = stone.ok_or("no stone")?;
+            let answers = [
+                world.face_sturdy([x, y, z], North, FaceSupport::Full),
+                world.face_sturdy([x, y, z], North, FaceSupport::Center),
+                world.face_sturdy([x, y, z], Up, FaceSupport::Center),
+                world.can_attach_to([x, y, z], West),
+                world.can_attach_to([x, y, z], East),
+            ];
+            for (i, answer) in answers.into_iter().enumerate() {
+                let dx = match answer {
+                    Some(true) => 0,
+                    Some(false) => 1,
+                    None => 2,
+                };
+                world.set_block([x + dx, y + i as i32, z], stone, 3);
+            }
+            Ok(true)
+        }
+    }
+
+    /// A world whose neighbour at the origin has a full north face, no centre post on its north
+    /// face but one on top, and attaches a vine on its west side only.
+    struct Supporting(World);
+    impl FeatureWorld for Supporting {
+        type Error = String;
+        fn block(&mut self, position: [i32; 3]) -> Result<BlockStateId, String> {
+            self.0.block(position)
+        }
+        fn set_block(&mut self, p: [i32; 3], s: BlockStateId, f: i32) -> Result<bool, String> {
+            self.0.set_block(p, s, f)
+        }
+    }
+    impl PlacementContext for Supporting {
+        fn generation(&self) -> WorldGenerationContext {
+            self.0.generation()
+        }
+        fn block_registry(&self) -> Option<&BlockRegistry> {
+            self.0.block_registry()
+        }
+        fn min_y(&mut self) -> Result<i32, PlacementQueryError> {
+            Ok(-64)
+        }
+        fn max_y(&mut self) -> Result<i32, PlacementQueryError> {
+            Ok(319)
+        }
+        fn world_seed(&mut self) -> Result<i64, PlacementQueryError> {
+            Ok(42)
+        }
+        fn height(&mut self, _: HeightmapType, _: i32, _: i32) -> Result<i32, PlacementQueryError> {
+            Ok(64)
+        }
+        fn face_sturdy(
+            &mut self,
+            _: [i32; 3],
+            direction: horizon_core::geometry::Direction,
+        ) -> Result<bool, PlacementQueryError> {
+            Ok(direction == horizon_core::geometry::Direction::North)
+        }
+        fn center_sturdy(
+            &mut self,
+            _: [i32; 3],
+            direction: horizon_core::geometry::Direction,
+        ) -> Result<bool, PlacementQueryError> {
+            Ok(direction == horizon_core::geometry::Direction::Up)
+        }
+        fn attachment_at(
+            &mut self,
+            _: [i32; 3],
+            direction: horizon_core::geometry::Direction,
+        ) -> Result<bool, PlacementQueryError> {
+            Ok(direction == horizon_core::geometry::Direction::West)
+        }
+        fn can_occlude(&mut self, state: BlockStateId) -> Result<bool, PlacementQueryError> {
+            Ok(state == BlockStateId(0))
+        }
+    }
+
+    /// Writes a stone at x + 0 when the block at the origin occludes, x + 1 when not, x + 2
+    /// when the world cannot say.
+    struct AsksOcclude;
+    impl ModFeature for AsksOcclude {
+        fn place(
+            &self,
+            world: &mut dyn ModFeatureWorld,
+            _: &mut dyn ModFeatureRandom,
+            [x, y, z]: [i32; 3],
+        ) -> Result<bool, String> {
+            let stone = world
+                .registry()
+                .and_then(|r| r.default_state("minecraft:stone"));
+            let stone = stone.ok_or("no stone")?;
+            let dx = match world.can_occlude([x, y, z]) {
+                Some(true) => 0,
+                Some(false) => 1,
+                None => 2,
+            };
+            world.set_block([x + dx, y, z], stone, 3);
+            Ok(true)
+        }
+    }
+
+    /// A mod feature reads `BlockState.canOcclude()` of a block through the placement context;
+    /// a world that cannot answer gives no answer and the feature goes on.
+    #[test]
+    fn a_mod_feature_asks_whether_a_block_occludes() {
+        let feature = ModFeatureDefinition {
+            id: "testmod:occ".into(),
+            feature: Arc::new(AsksOcclude),
+        };
+        let fresh = || World {
+            registry: registry(),
+            writes: Vec::new(),
+            fails_at_y: i32::MAX,
+        };
+        let mut world = Supporting(fresh());
+        assert!(
+            feature
+                .place(&mut world, &mut LegacyRandom::new(5), [10, 70, 0])
+                .unwrap()
+        );
+        assert_eq!(world.0.writes[0].0, [10, 70, 0]); // air is the fake world's occluding block
+        let mut world = fresh();
+        assert!(
+            feature
+                .place(&mut world, &mut LegacyRandom::new(5), [10, 70, 0])
+                .unwrap()
+        );
+        assert_eq!(world.writes[0].0, [12, 70, 0]);
+    }
+
+    /// A mod feature reads whether a neighbour's face is sturdy (full or centre support) and
+    /// whether a vine can attach to it, through the same placement queries vanilla's own
+    /// features use; a world that cannot answer gives no answer, and the feature goes on.
+    #[test]
+    fn a_mod_feature_asks_face_support_and_vine_attachment_of_the_world() {
+        let feature = ModFeatureDefinition {
+            id: "testmod:asks".into(),
+            feature: Arc::new(Asks),
+        };
+        let stone = BlockStateId(3);
+        let fresh = || World {
+            registry: registry(),
+            writes: Vec::new(),
+            fails_at_y: i32::MAX,
+        };
+        let mut world = Supporting(fresh());
+        let placed = feature.place(&mut world, &mut LegacyRandom::new(5), [10, 70, 0]);
+        assert!(placed.unwrap());
+        assert_eq!(
+            world.0.writes,
+            [
+                ([10, 70, 0], stone, 3), // full north: yes
+                ([11, 71, 0], stone, 3), // centre north: no
+                ([10, 72, 0], stone, 3), // centre up: yes
+                ([10, 73, 0], stone, 3), // attach west: yes
+                ([11, 74, 0], stone, 3), // attach east: no
+            ]
+        );
+
+        // The plain test world answers none of these (`Unavailable`): no answer, and the
+        // feature is not ended, so every write still happens.
+        let mut world = fresh();
+        let placed = feature.place(&mut world, &mut LegacyRandom::new(5), [10, 70, 0]);
+        assert!(placed.unwrap());
+        let xs: Vec<i32> = world.writes.iter().map(|w| w.0[0]).collect();
+        assert_eq!(xs, [12; 5]);
     }
 }

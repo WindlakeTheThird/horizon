@@ -3,7 +3,7 @@
 //! `test_redstone_parity.py`): replays `VanillaBlockUpdateOracle` cases against
 //! `Behaviours` over a map-backed level and prints the same result text.
 use horizon_core::{
-    geometry::{Aabb, Direction},
+    geometry::{Aabb, Direction, Vec3},
     position::{BlockPos, ChunkPos},
     random::{LegacyRandom, RandomSource},
 };
@@ -42,6 +42,8 @@ struct Cells {
     lecterns_with_books: std::rc::Rc<std::collections::HashSet<BlockStateId>>,
     /// `preRemoveSideEffects` of each state's block entity.
     removals: std::rc::Rc<Vec<PreRemove>>,
+    /// Entity boxes a case opts into with `entity_box`, for `count_entities`.
+    entity_boxes: Vec<Aabb>,
 }
 impl horizon_world::level::BlockEntityNeighbors for Cells {}
 impl LevelAccess for Cells {
@@ -125,8 +127,11 @@ impl LevelAccess for Cells {
     fn game_rules(&self) -> GameRules {
         GameRules::default()
     }
-    fn count_entities(&self, _area: Aabb, _query: EntityQuery) -> usize {
-        0
+    fn count_entities(&self, area: Aabb, _query: EntityQuery) -> usize {
+        self.entity_boxes
+            .iter()
+            .filter(|b| area.intersects(**b))
+            .count()
     }
     fn emit(&mut self, event: LevelEvent) {
         self.events.push(event);
@@ -299,6 +304,7 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
             opening_shulker: None,
             lecterns_with_books: lecterns_with_books.clone(),
             removals: removals.clone(),
+            entity_boxes: Vec::new(),
         };
         let mut ticks = Ticks::new(0);
         for x in -3..=3 {
@@ -308,6 +314,13 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let mut result = format!("case {index}\n");
         let origin = pos_of(&case["pos"]);
+        if let Some(box_) = case.get("entity_box") {
+            let v = |i: usize| box_[i].as_f64().unwrap();
+            level.entity_boxes.push(Aabb::new(
+                Vec3::new(v(0), v(1), v(2)),
+                Vec3::new(v(3), v(4), v(5)),
+            ));
+        }
         match case["mode"].as_str().unwrap() {
             "shulker_conductor" => {
                 let progress = case["lid_progress"].as_f64().unwrap() as f32;
@@ -404,8 +417,8 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 if let Some(c) = ticks.fluids.chunk(chunk) {
                     for t in c.queued() {
-                        let name = ["empty", "flowing_water", "water", "flowing_lava", "lava"]
-                            [t.kind.0 as usize];
+                        // 26.4's fluid registry: flowing levels tick as their fluid.
+                        let name = ["empty", "water", "water", "lava", "lava"][t.kind.0 as usize];
                         rows.push(format!(
                             "ft {} minecraft:{} {} {}",
                             p(t.pos),
@@ -431,13 +444,18 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let _ = writeln!(result, "S {} {}", p(*pos), sound);
                 }
                 LevelEvent::DropResources { state, .. } => {
-                    let name = behaviours.table.name(*state);
-                    let short = name.strip_prefix("minecraft:").unwrap_or(name);
-                    // `Blocks.wallVariant` reuses the standing block's loot table.
-                    let short = short.replacen("_wall_", "_", 1);
-                    let short = short.strip_prefix("wall_").unwrap_or(&short);
-                    let short = short.replacen("wall_", "", 1);
-                    let _ = writeln!(result, "D minecraft:blocks/{short}");
+                    // `BlockBehaviour.getDrops` returns an empty list before
+                    // asking the loot-table registry when `drops` is empty
+                    // (`noLootTable()`): no `D` line matches vanilla.
+                    if !behaviours.data(*state).no_loot {
+                        let name = behaviours.table.name(*state);
+                        let short = name.strip_prefix("minecraft:").unwrap_or(name);
+                        // `Blocks.wallVariant` reuses the standing block's loot table.
+                        let short = short.replacen("_wall_", "_", 1);
+                        let short = short.strip_prefix("wall_").unwrap_or(&short);
+                        let short = short.replacen("wall_", "", 1);
+                        let _ = writeln!(result, "D minecraft:blocks/{short}");
+                    }
                 }
                 // Block updates place no templates.
                 LevelEvent::ContainerLootTable { .. } => {}
@@ -457,7 +475,8 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 // Dispensing from the fixture's empty block entities, as the
                 // client does: the fail event, plus `block_activate` for a
-                // dispenser; a crafter without a recipe only fails.
+                // dispenser or dropper (26.4 emits it for both on an empty
+                // dispense); a crafter without a recipe only fails.
                 LevelEvent::BlockEvent {
                     kind: "dispense",
                     pos,
@@ -466,7 +485,7 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "minecraft:crafter" => {
                         let _ = writeln!(result, "L 1050 {} 0", p(*pos));
                     }
-                    "minecraft:dispenser" => {
+                    "minecraft:dispenser" | "minecraft:dropper" => {
                         let _ = writeln!(result, "L 1001 {} 0", p(*pos));
                         let _ = writeln!(result, "G {} minecraft:block_activate", p(*pos));
                     }

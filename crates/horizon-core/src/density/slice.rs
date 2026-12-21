@@ -9,7 +9,7 @@ pub enum SliceAxes {
     Xz { x: i32, z: i32 },
 }
 impl SliceAxes {
-    fn coordinates(self) -> [Option<i32>; 3] {
+    pub(super) fn coordinates(self) -> [Option<i32>; 3] {
         match self {
             Self::X(x) => [Some(x), None, None],
             Self::Y(y) => [None, Some(y), None],
@@ -32,6 +32,17 @@ impl DensitySampler for SliceSampler {
     fn pointwise_inputs(&self) -> Option<Vec<&Arc<dyn DensitySampler>>> {
         Some(vec![&self.input])
     }
+    fn sparse_batch_inputs<'a>(
+        &'a self,
+        _context: &'a SamplerContext,
+        single_y: bool,
+    ) -> Option<(bool, Vec<&'a Arc<dyn DensitySampler>>)> {
+        let child_single_y = single_y || matches!(self.axes, SliceAxes::Y(_));
+        Some((child_single_y, vec![&self.input]))
+    }
+    fn scalar_matches_volume_inputs(&self) -> Option<Vec<&Arc<dyn DensitySampler>>> {
+        Some(vec![&self.input])
+    }
     fn sample_value(
         &self,
         context: &mut SamplerContext,
@@ -42,7 +53,13 @@ impl DensitySampler for SliceSampler {
                 position[axis] = coordinate;
             }
         }
-        self.input.sample_value(context, position)
+        if context.sample_grid().is_some() {
+            context.with_sliced_grid(self.axes, |context| {
+                self.input.sample_value(context, position)
+            })
+        } else {
+            self.input.sample_value(context, position)
+        }
     }
 
     fn sample_volume(
@@ -67,6 +84,40 @@ impl DensitySampler for SliceSampler {
         let reduced = DensityVolume::new(sizes, minimum, volume.steps())?;
         if reduced == volume {
             return self.input.sample_volume(context, buffer, volume);
+        }
+        // Vanilla's X and XZ slices sample the reduced volume into the first
+        // cells of the output buffer itself, then copy that prefix along the
+        // fixed axis; a failure midway therefore leaves the prefix writes in
+        // place. In vanilla's X-major order the prefix is the volume's first
+        // X slab, so sample into scratch pre-filled from that slab (cells the
+        // input never writes keep the output's previous values) and scatter
+        // it back on failure. Y and Z slices sample into scratch instead and
+        // leave the output untouched on failure.
+        if matches!(self.axes, SliceAxes::X(_) | SliceAxes::Xz { .. }) {
+            let [_, sy, _] = volume.sizes();
+            let [_, ry, rz] = reduced.sizes();
+            return context.with_buffer(reduced.size(), |context, samples| {
+                for z in 0..rz {
+                    let source = z * sy;
+                    let target = z * ry;
+                    samples[target..target + ry].copy_from_slice(&buffer[source..source + sy]);
+                }
+                match self.input.sample_volume(context, samples, reduced) {
+                    Ok(()) => {
+                        spread(fixed, volume, reduced, samples, buffer);
+                        Ok(())
+                    }
+                    Err(error) => {
+                        for z in 0..rz {
+                            let source = z * ry;
+                            let target = z * sy;
+                            buffer[target..target + sy]
+                                .copy_from_slice(&samples[source..source + ry]);
+                        }
+                        Err(error)
+                    }
+                }
+            });
         }
         let plane = (fixed[1].is_some() && context.planes.is_some()).then(|| {
             let [rx, _, rz] = reduced.sizes();
@@ -106,13 +157,13 @@ fn spread(
     buffer: &mut [f32],
 ) {
     let [sx, sy, sz] = volume.sizes();
-    let [rx, ry, _] = reduced.sizes();
+    let [_, ry, rz] = reduced.sizes();
     for z in 0..sz {
         let source_z = if fixed[2].is_some() { 0 } else { z };
         for x in 0..sx {
             let source_x = if fixed[0].is_some() { 0 } else { x };
-            let source = (source_x + source_z * rx) * ry;
-            let target = (x + z * sx) * sy;
+            let source = (source_z + source_x * rz) * ry;
+            let target = (z + x * sz) * sy;
             let column = &mut buffer[target..target + sy];
             if fixed[1].is_some() {
                 column.fill(samples[source]);

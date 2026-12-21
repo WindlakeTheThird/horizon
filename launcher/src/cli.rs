@@ -869,6 +869,10 @@ enum Cmd {
         /// build stops and names the worlds, leaving the instance as it is
         #[arg(long, conflicts_with = "server_output")]
         back_up_worlds: bool,
+        #[arg(long, conflicts_with_all = ["sync_internals", "catalog"], help = tr("Write Cargo's HTML build timing report and print its retained path (registry builds)"))]
+        timings: bool,
+        #[arg(short = 'v', long, conflicts_with_all = ["sync_internals", "catalog"], help = tr("Stream filtered compiler and Cargo diagnostics live to stderr"))]
+        verbose: bool,
     },
     /// Show a release's patch notes (default: the newest)
     Notes { tag: Option<String> },
@@ -941,6 +945,13 @@ enum Cmd {
     /// $XDG_DATA_HOME), or take it out with --remove
     DesktopEntry {
         /// Remove the entry and the icon, and stop adding them back
+        #[arg(long)]
+        remove: bool,
+    },
+    /// macOS: put the launcher's command line tool on your PATH (a link in ~/.local/bin and
+    /// one line in your shell's startup file), or take it off with --remove
+    CliPath {
+        /// Remove the link and the PATH line, and stop adding them back
         #[arg(long)]
         remove: bool,
     },
@@ -1174,6 +1185,27 @@ fn set_setting(s: &mut backend::Settings, key: &str, value: &str) -> Result<(), 
     Ok(())
 }
 
+fn reject_native_build_json_diagnostics(
+    as_json: bool,
+    timings: bool,
+    verbose: bool,
+) -> Result<(), String> {
+    if as_json && (timings || verbose) {
+        return Err(tr("--timings and --verbose cannot be used with --json.").into());
+    }
+    Ok(())
+}
+
+fn validate_cli(cli: &Cli) -> Result<(), String> {
+    if let Some(Cmd::NativeBuild {
+        timings, verbose, ..
+    }) = &cli.command
+    {
+        reject_native_build_json_diagnostics(cli.json, *timings, *verbose)?;
+    }
+    Ok(())
+}
+
 /// Runs a subcommand and returns the exit code, or None when the window should open.
 pub fn run() -> Option<i32> {
     use clap::FromArgMatches;
@@ -1185,8 +1217,21 @@ pub fn run() -> Option<i32> {
             definition = definition.mut_subcommand(name, |c| c.hide(true));
         }
     }
-    let cli = Cli::from_arg_matches(&definition.get_matches()).unwrap_or_else(|e| e.exit());
+    let cli = definition
+        .try_get_matches()
+        .and_then(|matches| Cli::from_arg_matches(&matches))
+        .unwrap_or_else(|e| {
+            crate::startup::cleanup_updates();
+            e.exit()
+        });
+    if let Err(e) = validate_cli(&cli) {
+        crate::startup::cleanup_updates();
+        eprintln!("error: {e}");
+        return Some(1);
+    }
     let command = cli.command?;
+    // A command may return or exec before background work finishes; only the GUI defers this.
+    crate::startup::cleanup_updates();
     // Never log arguments (paths, credentials, etc.) or account activity.
     let step = match command {
         Cmd::Install { .. } => Some("CLI install"),
@@ -1235,13 +1280,35 @@ fn json(value: serde_json::Value) {
 
 /// Runs a game process in this terminal and reports how it ended.
 fn attached(cmd: Command) -> Result<i32, String> {
+    attached_with_recheck(cmd, None)
+}
+
+/// [`attached`], rechecking `recheck`'s ownership on a thread once the game spawned (the
+/// thread runs beside the wait): a game that played on its kept answer is asked about again
+/// while it runs, and a start that never spawned asks nothing.
+fn attached_with_recheck(cmd: Command, recheck: Option<String>) -> Result<i32, String> {
     let (mut cmd, mut runtime) = backend::prepare_command(cmd)?;
     if let Some(warning) = runtime.warning.take() {
         eprintln!("warning: {warning}");
     }
-    let status = backend::spawn_attached(&mut cmd)
-        .and_then(|mut child| child.wait())
+    let mut child = backend::spawn_attached(&mut cmd)
         .map_err(|e| format!("Could not start {:?}: {e}", cmd.get_program()))?;
+    let recheck_thread = recheck.map(|uuid| {
+        std::thread::spawn(move || {
+            let _ = account::session::recheck_with_progress(&uuid, &|_| {});
+        })
+    });
+    let status = child
+        .wait()
+        .map_err(|e| format!("Could not start {:?}: {e}", cmd.get_program()));
+    // Joined before returning: a game that exits at once must not let this
+    // process end before the recheck has saved its answer (a fresh "no"
+    // blocks the next Play); a long game leaves the thread long done, so
+    // the join is immediate then.
+    if let Some(thread) = recheck_thread {
+        let _ = thread.join();
+    }
+    let status = status?;
     #[cfg(unix)]
     {
         horizon_launcher::process::supervisor::exit_code(status).map_err(|error| error.to_string())
@@ -1368,7 +1435,10 @@ fn execute(command: Cmd, as_json: bool) -> Result<i32, String> {
             profile,
             mixins_from_source,
             back_up_worlds,
+            timings,
+            verbose,
         } => {
+            reject_native_build_json_diagnostics(as_json, timings, verbose)?;
             native_permission(trust_native_code)?;
             native_mods::mixins_from_source(mixins_from_source);
             // One refreshed snapshot of the lists for the whole command, as the app's builds.
@@ -1389,6 +1459,7 @@ fn execute(command: Cmd, as_json: bool) -> Result<i32, String> {
                 );
                 return Ok(0);
             }
+            let diagnostics = native_mods::Diagnostics { timings, verbose };
             let progress = native_progress(std::io::stderr().is_terminal());
             let steps = |step| {
                 if let Some(label) = progress(step) {
@@ -1411,7 +1482,10 @@ fn execute(command: Cmd, as_json: bool) -> Result<i32, String> {
                     &folder,
                     &output,
                     profile,
-                    allow_jar_downloads,
+                    native_mods::ServerExport {
+                        allow_jar_downloads,
+                        diagnostics,
+                    },
                     steps,
                     registry_consent,
                 )?;
@@ -1453,6 +1527,7 @@ fn execute(command: Cmd, as_json: bool) -> Result<i32, String> {
             let asked = native_mods::Asked {
                 caller: native_mods::Caller::CommandLine,
                 back_up: back_up_worlds,
+                diagnostics,
             };
             // The installed mods are staged once this build has its turn: never before a wait.
             let built = match folder {
@@ -1525,28 +1600,27 @@ fn execute(command: Cmd, as_json: bool) -> Result<i32, String> {
             } else {
                 backend::MinecraftFrom::Install
             };
-            let tag = backend::prepared_in(&tag);
-            let (preparer, minecraft) =
-                backend::preparer(&tag, &minecraft, from, &|line| eprintln!("{line}"))?;
-            backend::sounds(&tag, &minecraft, &|line| println!("{line}"));
-            match preparer {
-                backend::Preparer::Process(cmd) => {
-                    let code = attached(cmd)?;
-                    if code != 0 {
-                        return Ok(code);
-                    }
-                }
-                backend::Preparer::InProcess(options) => {
-                    backend::prepare_in_process(&options, &|line| println!("{line}"))?
-                }
+            let (tag, native) = backend::prepare_target(&tag);
+            let code = backend::prepare_job::attached(&tag, &minecraft, from)?;
+            if code != 0 {
+                return Ok(code);
             }
             if !backend::check_prepared(&tag) {
                 return Err(trf(
                     "The preparation of {version} ended, but its files are still not ready, so the game can't start.",
-                    &[("version", &tag)],
+                    &[("version", native.as_deref().unwrap_or(tag.as_str()))],
                 ));
             }
-            println!("{tag} is prepared.");
+            match &native {
+                Some(build) => println!(
+                    "{}",
+                    trf(
+                        "{build} is prepared: it reads the prepared files of {tag}.",
+                        &[("build", build.as_str()), ("tag", tag.as_str())],
+                    )
+                ),
+                None => println!("{tag} is prepared."),
+            }
         }
         Cmd::Play {
             allow_jar_downloads,
@@ -1607,7 +1681,7 @@ fn execute(command: Cmd, as_json: bool) -> Result<i32, String> {
                 ),
                 None => None,
             };
-            let mut cmd = backend::client_as(
+            let (mut cmd, recheck) = backend::client_as_with_recheck(
                 &instance.resolve_version(version.as_deref())?,
                 who.as_deref(),
             )?;
@@ -1636,7 +1710,8 @@ fn execute(command: Cmd, as_json: bool) -> Result<i32, String> {
                 horizon_launcher::jars::Permission::headless(allow_jar_downloads),
             )
             .map_err(|error| error.to_string())?;
-            let played = horizon_launcher::launch::wrap(cmd, &instance.launch).and_then(attached);
+            let played = horizon_launcher::launch::wrap(cmd, &instance.launch)
+                .and_then(|cmd| attached_with_recheck(cmd, recheck));
             if let Err(e) = instances::record_play(&instance.id, started.elapsed()) {
                 eprintln!("Play time not saved: {e}");
             }
@@ -1882,6 +1957,27 @@ fn execute(command: Cmd, as_json: bool) -> Result<i32, String> {
             } else {
                 horizon_launcher::desktop::install(backend::exe_path())?;
                 println!("Horizon is in the applications menu.");
+            }
+        }
+        Cmd::CliPath { remove } => {
+            let mut settings = backend::Settings::load();
+            settings.cli_path = Some(!remove);
+            settings.save()?;
+            if remove {
+                horizon_launcher::cli_path::remove()?;
+                println!("{}", tr("Removed Horizon's command line tool."));
+            } else {
+                let installed = horizon_launcher::cli_path::install(backend::exe_path())?;
+                println!(
+                    "{}",
+                    trf(
+                        "Linked {path}.",
+                        &[("path", &installed.link.display().to_string())]
+                    )
+                );
+                if installed.startup.is_some() {
+                    println!("{}", tr("Open a new Terminal to use it."));
+                }
             }
         }
         Cmd::Worlds { action } => worlds(
@@ -2774,10 +2870,11 @@ fn mods(action: ModsCmd, as_json: bool) -> Result<(), String> {
                     continue;
                 }
                 println!(
-                    "{}: {} is available (now {}).",
-                    o.id,
-                    latest.label(),
-                    o.label()
+                    "{}",
+                    trf(
+                        "Found {source}. Availability for {id} is unverified (installed {installed}).",
+                        &[("source", &latest.label()), ("id", &o.id), ("installed", &o.label())],
+                    )
                 );
                 if !check {
                     github_native(&home, false, &latest, Some(&o.id), false, trust_native_code)?;
@@ -2917,47 +3014,9 @@ fn parse_window(text: &str) -> Result<Option<(u32, u32)>, String> {
 
 fn instance(action: InstanceCmd, as_json: bool) -> Result<(), String> {
     use instances::Icon;
-    let value = |i: &instances::Instance, selected: bool| {
-        serde_json::json!({
-            "id": i.id, "name": i.name, "kind": format!("{:?}", i.kind).to_lowercase(),
-            "home": i.home, "icon": i.icon, "group": i.group, "selected": selected,
-            "version": i.version, "version_label": i.version.as_deref().and_then(horizon_launcher::developer_install::label), "java": i.java, "played_secs": i.played.as_secs(),
-            "last_played_ms": i.last_played.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64),
-        })
-    };
+    let value = instance_json;
     let line = |i: &instances::Instance, selected: bool| {
-        let mark = if selected { "*" } else { " " };
-        let group = i
-            .group
-            .as_ref()
-            .map(|g| format!("  [{g}]"))
-            .unwrap_or_default();
-        let pinned = match (&i.java, &i.version) {
-            (Some(java), _) => match &java.loader {
-                Some(l) => format!(
-                    "  Minecraft {} (Java Edition) with {} {}",
-                    java.minecraft,
-                    l.kind.name(),
-                    l.version
-                ),
-                None => format!("  Minecraft {} (Java Edition)", java.minecraft),
-            },
-            (None, Some(v)) => format!(
-                "  {}",
-                horizon_launcher::developer_install::label(v).unwrap_or_else(|| v.clone())
-            ),
-            (None, None) => String::new(),
-        };
-        let played = match i.last_played {
-            Some(_) => format!("  {} played", instances::play_time(i.played)),
-            None => String::new(),
-        };
-        println!(
-            "{mark} {} ({}){pinned}{group}{played}\n    {}",
-            i.name,
-            i.id,
-            i.home.display()
-        );
+        println!("{}", instance_line(i, selected));
     };
     let changed = |i: instances::Instance| {
         let selected = i.id == instances::selected().id;
@@ -3302,6 +3361,7 @@ fn instance(action: InstanceCmd, as_json: bool) -> Result<(), String> {
                             i.home.display(),
                             i.name
                         );
+                        println!("{}", instance_line(&i, false));
                     }
                 }
                 Dropped::Modpack => {
@@ -3776,7 +3836,7 @@ fn modpack(action: ModpackCmd, as_json: bool) -> Result<i32, String> {
                 Err(e) => return Err(format!("{}: {e}", registry.display())),
             };
             let tag = instances::pack_for_launch(&work)?.resolve_version(version.as_deref())?;
-            let mut cmd = backend::client(&tag)?;
+            let (mut cmd, recheck) = backend::client_with_recheck(&tag)?;
             modpacks::apply_profile(&mut cmd, &work)?;
             horizon_launcher::jars::prepare_launch(
                 &mut cmd,
@@ -3784,7 +3844,7 @@ fn modpack(action: ModpackCmd, as_json: bool) -> Result<i32, String> {
                 horizon_launcher::jars::Permission::headless(allow_jar_downloads),
             )
             .map_err(|error| error.to_string())?;
-            return attached(cmd);
+            return attached_with_recheck(cmd, recheck);
         }
         ModpackCmd::Remove { pack } => modpacks::remove(&work(&pack)?)?,
     }
@@ -4418,6 +4478,103 @@ mod tests {
         }
         assert_eq!(native_mods::base_for(None, &[], false), None);
     }
+
+    #[test]
+    fn native_build_timings_and_verbose_parse_and_refuse_json_modes() {
+        let parse = |args: &[&str]| -> Result<Cli, String> {
+            let cli = Cli::try_parse_from(args).map_err(|e| e.to_string())?;
+            validate_cli(&cli)?;
+            Ok(cli)
+        };
+        assert!(matches!(
+            parse(&["horizon-launcher", "native-build", "--timings", "--verbose"])
+                .unwrap()
+                .command,
+            Some(Cmd::NativeBuild {
+                timings: true,
+                verbose: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse(&[
+                "horizon-launcher",
+                "native-build",
+                "mods",
+                "--server-output",
+                "engine-out",
+                "--timings",
+                "-v",
+            ])
+            .unwrap()
+            .command,
+            Some(Cmd::NativeBuild {
+                timings: true,
+                verbose: true,
+                server_output: Some(_),
+                ..
+            })
+        ));
+        for conflicting in [
+            &["horizon-launcher", "--json", "native-build", "--timings"][..],
+            &["horizon-launcher", "native-build", "--json", "--timings"][..],
+            &["horizon-launcher", "--json", "native-build", "--verbose"][..],
+            &["horizon-launcher", "native-build", "--json", "-v"][..],
+            &[
+                "horizon-launcher",
+                "native-build",
+                "--sync-internals",
+                "mod",
+                "--timings",
+            ][..],
+            &[
+                "horizon-launcher",
+                "native-build",
+                "--sync-internals",
+                "mod",
+                "--verbose",
+            ][..],
+            &[
+                "horizon-launcher",
+                "native-build",
+                "--sync-internals",
+                "mod",
+                "-v",
+            ][..],
+            &[
+                "horizon-launcher",
+                "native-build",
+                "--catalog",
+                "--catalog-output",
+                "out",
+                "mod",
+                "--timings",
+            ][..],
+            &[
+                "horizon-launcher",
+                "native-build",
+                "--catalog",
+                "--catalog-output",
+                "out",
+                "mod",
+                "--verbose",
+            ][..],
+            &[
+                "horizon-launcher",
+                "native-build",
+                "--catalog",
+                "--catalog-output",
+                "out",
+                "mod",
+                "-v",
+            ][..],
+        ] {
+            assert!(
+                parse(conflicting).is_err(),
+                "expected conflict for {conflicting:?}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4429,6 +4586,9 @@ mod native_permission_impl;
 use native_permission_impl::{github_native, native_permission, registry_consent};
 
 mod developer_builds;
+
+mod instance_output;
+use instance_output::{instance_json, instance_line};
 
 mod settings_output;
 use settings_output::settings_json;

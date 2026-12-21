@@ -245,6 +245,11 @@ impl Game<'_> {
             .unwrap_or(MAX_CARRIERS);
         #[cfg(not(test))]
         let capacity = MAX_CARRIERS;
+        // An autosave's `level.dat` may still be in flight: the store reads its in-use flag
+        // from the file, and `first_use` replaces it, so it must be the last write of it.
+        if let Err(error) = self.world_writes.flush() {
+            log::warn!("Horizon: an autosave's level.dat did not reach the disk: {error}");
+        }
         let mut store = match Store::open_with_capacity(&self.world_root, capacity) {
             Ok(crate::carrier_store::Opened::Live(store)) => store,
             Ok(crate::carrier_store::Opened::NeverUsed) => {
@@ -982,13 +987,25 @@ impl Game<'_> {
         if store.journal().in_progress.is_none() {
             return Ok(());
         }
-        // SaveDir::root is the dimension folder; the regions live in its
-        // region/ child.
-        let region = self.save.root.join("region");
         let states = crate::carrier_store::RegistryStates::new(self.pack.assets.registry);
-        crate::carrier_store::recover(&mut store, &region, &states, self.dim.id())
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+        if let Some(mut chunks) = crate::carrier_store::BackendRecovery::from_save(
+            &self.save,
+            &self.pack.assets,
+            world_biomes!(self),
+        ) {
+            crate::carrier_store::recover_with(&mut store, &mut chunks, &states, self.dim.id())
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        } else if crate::save::is_native_world(&self.world_root) {
+            Err("carrier recovery on a native world requires the native chunk backend".into())
+        } else {
+            // SaveDir::root is the dimension folder; the regions live in its
+            // region/ child.
+            let region = self.save.root.join("region");
+            crate::carrier_store::recover(&mut store, &region, &states, self.dim.id())
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        }
     }
 
     /// Saves every affected chunk and waits for the writer's barrier, so
@@ -1009,10 +1026,15 @@ impl Game<'_> {
         if chunks.is_empty() {
             return Ok(());
         }
-        self.install_poi_claim_snapshot();
-        self.save
-            .save_later(&chunks, self.pack.assets.registry, world_biomes!(self))?;
-        self.save.flush()
+        let poi_claims = self.poi_claim_snapshot();
+        self.save.save_later_with_poi_claims(
+            &chunks,
+            self.pack.assets.registry,
+            world_biomes!(self),
+            self.regions.abandoned.as_deref(),
+            Some(poi_claims),
+        )?;
+        self.save.flush_durable()
     }
 }
 
@@ -2475,7 +2497,7 @@ mod tests {
         let mut data = horizon_core::nbt::Compound::new();
         data.insert(
             "DataVersion".into(),
-            horizon_core::nbt::Tag::Int(horizon_world::DATA_VERSION),
+            horizon_core::nbt::Tag::Int(horizon_world::WORLD_DATA_VERSION),
         );
         crate::save::write_dat(
             &root.join("level.dat"),

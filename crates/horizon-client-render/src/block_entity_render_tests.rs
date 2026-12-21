@@ -59,8 +59,8 @@ fn renderer_with_shapes(
     BlockEntityRenderer {
         vanilla: vanilla.clone(),
         shapes: std::sync::RwLock::new(vanilla),
-        kinds,
-        pot_patterns,
+        kinds: kinds.into(),
+        pot_patterns: pot_patterns.into(),
         ..Default::default()
     }
 }
@@ -652,7 +652,8 @@ fn sign_text_cache_can_be_disabled_and_reenabled_without_changing_output() {
             hanging: false,
             wall: false,
             angle: 0.0,
-        }],
+        }]
+        .into(),
         ..Default::default()
     };
     let world = World::new(BlockStateId(0), 1);
@@ -1299,6 +1300,20 @@ fn decorated_pot_cache_tracks_sherds_and_bypasses_wobble_animation() {
     }
     assert_eq!(renderer.static_geometry.lock().unwrap().len, 1);
 
+    // Same sherd and atlas, different holder contents after configuration.
+    let replacement = serde_json::json!({"asset_id":"minecraft:left_pattern"});
+    renderer.bind_pot_patterns(
+        &std::collections::BTreeMap::from([(
+            "back_pattern".into(),
+            serde_json::json!({"minecraft:provides_pottery_pattern":"test:back"}),
+        )]),
+        [("test:back", &replacement)].into_iter(),
+    );
+    let replaced = render_cached();
+    assert_same_vertices(&replaced, &render_direct(&renderer, &scene, &blocks));
+    assert_eq!(replaced[4].uv, patterned[8].uv);
+    assert_ne!(replaced[4].uv, patterned[4].uv);
+
     animation.borrow_mut().wobble = Some((true, 0.5));
     let wobbling = render_cached();
     assert_same_vertices(&wobbling, &render_direct(&renderer, &scene, &blocks));
@@ -1615,7 +1630,8 @@ fn a_scoping_first_person_camera_outlines_glowing_sign_text_from_afar() {
             hanging: false,
             wall: false,
             angle: 180.0,
-        }],
+        }]
+        .into(),
         ..Default::default()
     };
     let world = World::new(BlockStateId(0), 1);
@@ -2372,7 +2388,8 @@ fn sign_text_revision_skips_recomparison_and_invalidates_on_edit_and_pack_reload
             hanging: false,
             wall: false,
             angle: 180.0,
-        }],
+        }]
+        .into(),
         ..Default::default()
     };
     let mut world = World::new(BlockStateId(0), 1);

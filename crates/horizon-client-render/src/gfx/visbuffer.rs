@@ -459,6 +459,7 @@ impl Visbuffer {
             format: IDS,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         (texture.create_view(&Default::default()), size)
     }
@@ -552,7 +553,6 @@ impl Visbuffer {
 
     /// Pass 2: shades the solid terrain the IDs show into `target`, the world's colour,
     /// over the sky drawn before. `terrain`: terrain.wgsl's group 0.
-    #[allow(clippy::too_many_arguments)]
     pub fn resolve(
         &mut self,
         device: &wgpu::Device,
@@ -847,13 +847,14 @@ mod tests {
         use crate::mesher::{OPAQUE_LAYER, TerrainVertex, UV_STEPS};
 
         let _gpu = crate::gfx::test_gpu::lock();
-        let instance = crate::gfx::test_gpu::instance();
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+        let Some(adapter) = crate::gfx::test_gpu::adapter() else {
             eprintln!("no GPU adapter: skipped");
             return;
         };
         if adapter.limits().max_storage_buffers_per_shader_stage < STORAGE_BUFFERS {
-            eprintln!("adapter lacks {STORAGE_BUFFERS} storage buffers: skipped");
+            crate::gfx::test_gpu::skip_or_fail(format_args!(
+                "adapter lacks {STORAGE_BUFFERS} storage buffers"
+            ));
             return;
         }
         let desc = wgpu::DeviceDescriptor {
@@ -861,8 +862,7 @@ mod tests {
             required_limits: adapter.limits(),
             ..Default::default()
         };
-        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&desc)) else {
-            eprintln!("no GPU device: skipped");
+        let Some((device, queue)) = crate::gfx::test_gpu::request_device(&adapter, &desc) else {
             return;
         };
 
@@ -963,6 +963,7 @@ mod tests {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             for layer in 0..layers {
                 queue.write_texture(
@@ -1080,6 +1081,7 @@ mod tests {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Visbuffer test depth"),
@@ -1094,6 +1096,7 @@ mod tests {
             format: wgpu::TextureFormat::Depth32Float,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let color_view = color_tex.create_view(&Default::default());
         let depth_view = depth_tex.create_view(&Default::default());

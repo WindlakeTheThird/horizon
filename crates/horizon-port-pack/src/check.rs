@@ -161,13 +161,21 @@ pub fn check(jar_path: &Path, out: &Path) -> Result<Check, String> {
     let recipes = report
         .recipes_upgraded
         .saturating_sub(report.recipes_unregistered.len());
-    let loot = c.loot_tables + report.loot_tables_added;
-    let content =
-        report.blocks.len() + report.items + recipes + loot + report.worldgen + c.structures;
+    let loot = (c.loot_tables + report.loot_tables_added)
+        .saturating_sub(report.loot_tables_unregistered.len());
+    let machines = report.machine_recipes;
+    let content = report.blocks.len()
+        + report.items
+        + recipes
+        + machines
+        + loot
+        + report.worldgen
+        + c.structures;
     for (n, one, many) in [
         (report.blocks.len(), "block", "blocks"),
         (report.items, "item", "items"),
         (recipes, "recipe", "recipes"),
+        (machines, "machine recipe", "machine recipes"),
         (loot, "loot table", "loot tables"),
         (report.worldgen, "worldgen file", "worldgen files"),
         (c.textures, "texture", "textures"),
@@ -194,6 +202,13 @@ pub fn check(jar_path: &Path, out: &Path) -> Result<Check, String> {
             report.recipes_unregistered.len(),
             "recipe for a left-out block",
             "recipes for left-out blocks",
+        ));
+    }
+    if !report.loot_tables_unregistered.is_empty() {
+        skipped.push(plural(
+            report.loot_tables_unregistered.len(),
+            "loot table naming a left-out item",
+            "loot tables naming left-out items",
         ));
     }
     if !report.recipes_kept.is_empty() {

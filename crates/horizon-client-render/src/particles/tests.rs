@@ -191,6 +191,34 @@ fn guardian_lifetime_starts_only_after_particle_admission() {
     });
 }
 
+/// `ElderGuardianParticle$Provider.createParticle`: the particle type itself
+/// (a packet's or `/particle`'s `minecraft:elder_guardian`) queues the same
+/// 30-tick apparition as the curse game event, and its `overrideLimiter`
+/// (`ParticleTypes.register(name, true)`) spawns it from any distance.
+#[test]
+fn an_elder_guardian_particle_spawns_the_apparition_from_any_distance() {
+    with_empty_particle_level(|level| {
+        let mut engine = ParticleEngine::new(
+            &ResourceSource::indexed(Default::default()),
+            &HashMap::new(),
+            &HashSet::new(),
+        );
+        let options = ParticleOptions::simple(ParticleType::ElderGuardian);
+        engine.add(&options, [1000.0; 3], [0.0; 3]);
+        assert_eq!(
+            engine.made().get("elder_guardian"),
+            Some(&1),
+            "the apparition counts as made"
+        );
+        assert_eq!(engine.group_count(), 0, "queued, not yet admitted");
+        engine.tick(level);
+        assert_eq!(engine.elder_guardians(), [30]);
+        assert_eq!(engine.len(), 0, "no sprite quad is made for it");
+        engine.tick(level);
+        assert_eq!(engine.elder_guardians(), [29]);
+    });
+}
+
 #[test]
 fn legacy_spell_providers_use_velocity_rgb_and_their_original_alpha_rules() {
     let mut engine = ParticleEngine::new(
@@ -1007,6 +1035,7 @@ fn mod_animation_advances_in_the_tick_with_and_without_curves() {
     let collision = BlockCollisionRegistry::new(std::sync::Arc::new(cached)).unwrap();
     let facts = BlockFacts {
         states: vec![],
+        contacts: Default::default(),
         air: BlockStateId(0),
         woods: HashMap::new(),
         sign_texts: HashMap::new(),
@@ -1107,6 +1136,7 @@ fn mod_particle_ticks_motion_curves_and_removal() {
     let collision = BlockCollisionRegistry::new(std::sync::Arc::new(cached)).unwrap();
     let facts = BlockFacts {
         states: vec![],
+        contacts: Default::default(),
         air: BlockStateId(0),
         woods: HashMap::new(),
         sign_texts: HashMap::new(),
@@ -1949,7 +1979,8 @@ fn a_registered_provider_moves_its_particle_from_the_packed_atlas() {
     struct Drift;
     impl mod_api::ParticleProvider for Drift {
         fn tick(&self, particle: &mut mod_api::ModParticle) {
-            particle.position[0] += 0.1;
+            // The spawn's `ParticleOptions::data` is the particle's state.
+            particle.position[0] += particle.state[0];
             particle.frame = 1;
         }
     }
@@ -2006,7 +2037,14 @@ fn a_registered_provider_moves_its_particle_from_the_packed_atlas() {
     let source = ResourceSource::directory(dir.clone());
     let atlas = crate::hud::HudAtlas::build(&source).unwrap();
     let mut engine = ParticleEngine::new(&source, &atlas.sprites, &atlas.translucent);
-    engine.add(&ParticleOptions::named("testmod:spark"), [0.0; 3], [0.0; 3]);
+    engine.add(
+        &ParticleOptions {
+            data: [0.1, 0.0, 0.0, 0.0],
+            ..ParticleOptions::named("testmod:spark")
+        },
+        [0.0; 3],
+        [0.0; 3],
+    );
     with_empty_particle_level(|level| {
         engine.tick(level);
         engine.tick(level);

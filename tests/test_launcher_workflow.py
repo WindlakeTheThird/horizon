@@ -5,12 +5,16 @@ computed for a few events and refs, the way GitHub would, and what a run off mai
 """
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+if __package__:
+    from .environment import workflow_bash
+else:
+    from environment import workflow_bash
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools/ci/vendor/pyyaml-6.0.3.zip"))
@@ -29,8 +33,7 @@ SIGNING_SECRETS = {"RELEASE_SIGNING_KEY", "RELEASE_SIGNING_KEY_NEXT", "SIGNPATH_
 TOKEN = re.compile(r"\s*('(?:[^']|'')*'|-?\d+(?:\.\d+)?|==|!=|&&|\|\||!|\(|\)|,|[A-Za-z_][A-Za-z0-9_-]*"
                    r"(?:\.[A-Za-z_][A-Za-z0-9_-]*)*)")
 TEMPLATE = re.compile(r"\$\{\{(.*?)\}\}", re.S)
-# On Windows the bash on PATH is Git's; a bare "bash" there would be WSL's (tests/test_pr_ready.py).
-BASH = shutil.which("bash")
+BASH = workflow_bash()
 PUBLISH = re.compile(r"\bgh release (create|upload|edit)\b")
 
 
@@ -492,6 +495,24 @@ class BranchBuilds(unittest.TestCase):
         self.assertEqual(released({**real, "hosted_macos": False, "macos_on_intel": True}), "")
         self.assertEqual(released({**real, "macos_on_intel": True}), "c0ffee")
         self.assertEqual(released({}, event="schedule"), "")
+
+    def test_the_homebrew_tap_follows_main_releases_only(self):
+        _, main = run("push", "refs/heads/main")
+        homebrew = next(job for job in main if job["job"] == "homebrew")
+        self.assertEqual(homebrew["writes"], set())
+        self.assertEqual(homebrew["environment"], "release")
+        self.assertEqual(homebrew["secrets"], {"HOMEBREW_TAP_TOKEN"})
+        steps = {step["name"]: step for step in homebrew["steps"]}
+        update = steps["Update the Homebrew tap"]
+        self.assertEqual(update["env"]["TAP_REPOSITORY"], "horizon-rust/homebrew-tap")
+        self.assertIn("packaging/macos/homebrew-cask.sh update", update["run"])
+        for event, ref, inputs in [
+            ("workflow_dispatch", "refs/heads/main", {"dry_run": True, "force": False}),
+            ("push", "refs/heads/some-branch", None),
+        ]:
+            with self.subTest(event=event, ref=ref):
+                _, jobs = run(event, ref, inputs)
+                self.assertFalse(any(job["job"] == "homebrew" for job in jobs))
 
     def test_the_workflow_has_no_other_way_in(self):
         workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))

@@ -40,7 +40,7 @@ pub fn register(d: &mut Dispatcher, root: usize) {
     // spreadplayers <center> <spreadDistance> <maxRange> [under <maxHeight>] <respectTeams> <targets>
     let spread = d.literal(root, "spreadplayers");
     d.requires(spread, GAMEMASTERS);
-    let center = d.argument(spread, "center", ArgType::Vec2);
+    let center = d.argument(spread, "center", ArgType::Vec2 { center: true });
     let dist = d.argument(center, "spreadDistance", float(0.0));
     let range = d.argument(dist, "maxRange", float(1.0));
     let respect = d.argument(range, "respectTeams", ArgType::Bool);
@@ -68,7 +68,8 @@ pub fn register(d: &mut Dispatcher, root: usize) {
     let pool = d.argument(
         jigsaw,
         "pool",
-        ArgType::ResKey("minecraft:worldgen/template_pool"),
+        // 26.4 `ResourceArgument.parse` resolves the holder at parse time.
+        ArgType::Res("minecraft:worldgen/template_pool"),
     );
     let target = d.argument(pool, "target", ArgType::Id("none"));
     let depth = d.argument(target, "max_depth", ArgType::Integer { min: 1, max: 20 });
@@ -79,7 +80,7 @@ pub fn register(d: &mut Dispatcher, root: usize) {
     let st = d.argument(
         structure,
         "structure",
-        ArgType::ResKey("minecraft:worldgen/structure"),
+        ArgType::Res("minecraft:worldgen/structure"),
     );
     d.executes(st, "place.structure");
     let pos = d.argument(st, "pos", ArgType::BlockPos);
@@ -126,7 +127,7 @@ fn recipe(d: &mut Dispatcher, root: usize) {
     for (word, id) in [("give", "recipe.give"), ("take", "recipe.take")] {
         let w = d.literal(recipe, word);
         let t = d.argument(w, "targets", PLAYERS);
-        let r = d.argument(t, "recipe", ArgType::ResKey("minecraft:recipe"));
+        let r = d.argument(t, "recipe", ArgType::Res("minecraft:recipe"));
         d.executes(r, id);
         let all = d.literal(t, "*");
         d.executes(all, id);
@@ -184,7 +185,14 @@ fn rotate_swing(d: &mut Dispatcher, root: usize) {
             ),
         );
         d.executes(animation, "swing");
-        let duration = d.argument(animation, "duration", ArgType::Time { min: 1 });
+        let duration = d.argument(
+            animation,
+            "duration",
+            ArgType::Time {
+                min: 1,
+                max: i32::MAX,
+            },
+        );
         d.executes(duration, "swing");
     }
 }
@@ -331,11 +339,18 @@ fn worldborder(d: &mut Dispatcher, root: usize) {
             "worldborder.set"
         };
         d.executes(distance, id);
-        let time = d.argument(distance, "time", ArgType::Time { min: 0 });
+        let time = d.argument(
+            distance,
+            "time",
+            ArgType::Time {
+                min: 0,
+                max: i32::MAX,
+            },
+        );
         d.executes(time, id);
     }
     let center = d.literal(w, "center");
-    let pos = d.argument(center, "pos", ArgType::Vec2);
+    let pos = d.argument(center, "pos", ArgType::Vec2 { center: true });
     d.executes(pos, "worldborder.center");
     let damage = d.literal(w, "damage");
     let amount = d.literal(damage, "amount");
@@ -351,7 +366,14 @@ fn worldborder(d: &mut Dispatcher, root: usize) {
     let v = d.argument(wd, "distance", integer(0));
     d.executes(v, "worldborder.warning.distance");
     let wt = d.literal(warning, "time");
-    let v = d.argument(wt, "time", ArgType::Time { min: 0 });
+    let v = d.argument(
+        wt,
+        "time",
+        ArgType::Time {
+            min: 0,
+            max: i32::MAX,
+        },
+    );
     d.executes(v, "worldborder.warning.time");
 }
 

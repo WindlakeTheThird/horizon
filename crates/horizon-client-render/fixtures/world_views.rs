@@ -143,6 +143,8 @@ fn install_mod() {
         render_needs: |_| {},
         world_drawn_hooked: || false,
         hand_drawn_hooked: || false,
+        world_clouds: |_| {},
+        world_clouds_hooked: || false,
     });
 }
 
@@ -926,6 +928,7 @@ fn fixture_frame(hud: &HudBatch) -> Frame<'_> {
         bob: glam::Mat4::IDENTITY,
         spin: glam::Mat4::IDENTITY,
         sky: client::environment::Sky::default(),
+        celestial_visibility: Default::default(),
         shadow_scene_revision: (0, 0),
         shadow_cache: false,
         distance: 128.0,
@@ -949,7 +952,7 @@ fn fixture_frame(hud: &HudBatch) -> Frame<'_> {
         outline: Vec::new(),
         outline_after_terrain: false,
         outline_high_contrast: false,
-        pvp: Default::default(),
+        look: Default::default(),
         debug_lines: &[],
         debug_lines_on_top: &[],
         debug_crosshair: &[],

@@ -50,15 +50,81 @@ struct Cell {
     strength: [u8; 2],
     /// Each field's strongest source on this chunk itself.
     source: [u8; 2],
-    /// How many viewed `Loaded` areas cover it.
+    /// How many viewed `Loaded` areas or compact-loader border rings cover it.
     loaded: u16,
+    /// How many compact loaders cover it as `ENTITY_TICKING` without
+    /// propagating a `BLOCK_TICKING` ring beyond their square.
+    entity_ticking: u16,
     /// Changed in this update: its levels before are in `Propagated::touched`.
     touched: bool,
 }
 
 impl Cell {
     fn live(&self) -> bool {
-        self.strength != [0; 2] || self.source != [0; 2] || self.loaded != 0
+        self.strength != [0; 2]
+            || self.source != [0; 2]
+            || self.loaded != 0
+            || self.entity_ticking != 0
+    }
+}
+
+/// One chunk's ticket strengths in one field, packed into a word: up to eight
+/// non-zero strengths (every strength a ticket source spreads is in `1..=63`),
+/// one byte each, least significant first, zero padded. A chunk a ticket sits
+/// on ordinarily carries one strength (a player, a forced chunk, a portal or
+/// the arena) or a few (overlapping viewed areas), so the list fits the word
+/// and the map needs no allocation per source chunk, where a `Vec<u8>` per
+/// entry allocated once per source. Chunks with more sources than fit spill to
+/// `Propagated::overflow`, marked with every byte set: a word no packed list
+/// can hold, because no strength reaches 255.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct SourceList(u64);
+
+const SPILLED: u64 = u64::MAX;
+const INLINE_SOURCES: usize = 8;
+
+impl SourceList {
+    fn one(strength: u8) -> Self {
+        debug_assert!(strength > 0, "a zero strength packs as an empty slot");
+        Self(u64::from(strength))
+    }
+    fn count(&self) -> usize {
+        self.0.to_le_bytes().iter().take_while(|&&b| b != 0).count()
+    }
+    fn at(&self, i: usize) -> u8 {
+        (self.0 >> (8 * i)) as u8
+    }
+    fn max(&self) -> u8 {
+        self.0.to_le_bytes().iter().copied().max().unwrap_or(0)
+    }
+    /// Adds a strength if one more fits inline.
+    fn push(&mut self, strength: u8) -> bool {
+        debug_assert!(strength > 0, "a zero strength packs as an empty slot");
+        let n = self.count();
+        if n >= INLINE_SOURCES {
+            return false;
+        }
+        self.0 |= u64::from(strength) << (8 * n);
+        true
+    }
+    /// Removes one instance, swapping the last into its place.
+    fn remove(&mut self, strength: u8) -> bool {
+        let n = self.count();
+        let Some(i) = (0..n).find(|&i| self.at(i) == strength) else {
+            return false;
+        };
+        let last = self.at(n - 1);
+        self.0 &= !(0xffu64 << (8 * (n - 1)));
+        if i != n - 1 {
+            // Clear the removed strength's byte first: OR-ing `last` into it
+            // would merge the two strengths instead of replacing one.
+            self.0 &= !(0xffu64 << (8 * i));
+            self.0 |= u64::from(last) << (8 * i);
+        }
+        true
+    }
+    fn is_empty(&self) -> bool {
+        self.0 == 0
     }
 }
 
@@ -103,6 +169,10 @@ impl Params {
             let level = i32::from(UNLOADED) - i32::from(c.strength[OTHER]);
             loading = loading.min(level);
             sim = sim.min(level);
+        }
+        if c.entity_ticking > 0 {
+            loading = loading.min(i32::from(ENTITY_TICKING));
+            sim = sim.min(i32::from(ENTITY_TICKING));
         }
         if c.loaded > 0 {
             loading = loading.min(i32::from(FULL));
@@ -230,8 +300,11 @@ fn diff<T: Ord + Copy>(old: &[T], new: &[T], mut visit: impl FnMut(T, bool)) {
 pub(super) struct Propagated {
     params: Params,
     cells: Cells,
-    /// Each field's sources by chunk: the strength of each ticket there.
-    sources: [FxHashMap<(i32, i32), Vec<u8>>; 2],
+    /// Each field's sources by chunk: the strengths of the tickets there.
+    sources: [FxHashMap<(i32, i32), SourceList>; 2],
+    /// Chunks whose sources did not fit their `SourceList`, with all of them:
+    /// their packed word in `sources` is `SPILLED`.
+    overflow: [FxHashMap<(i32, i32), Vec<u8>>; 2],
     /// The chunks whose sources changed since the last spread.
     pending: [Vec<(i32, i32)>; 2],
     /// Each chunk this update changed, with its levels before.
@@ -254,6 +327,7 @@ impl Propagated {
             params,
             cells: Cells::default(),
             sources: Default::default(),
+            overflow: Default::default(),
             pending: Default::default(),
             touched: Vec::new(),
             raise: vec![Vec::new(); BUCKETS],
@@ -280,21 +354,65 @@ impl Propagated {
     }
 
     fn source(&mut self, field: usize, pos: (i32, i32), strength: u8, added: bool) {
-        let sources = &mut self.sources[field];
         if added {
-            sources.entry(pos).or_default().push(strength);
-        } else if let Some(list) = sources.get_mut(&pos)
-            && let Some(i) = list.iter().position(|&s| s == strength)
-        {
-            list.swap_remove(i);
-            if list.is_empty() {
-                sources.remove(&pos);
+            match self.sources[field].get(&pos).copied() {
+                None => {
+                    self.sources[field].insert(pos, SourceList::one(strength));
+                }
+                Some(list) if list.0 == SPILLED => {
+                    self.overflow[field].entry(pos).or_default().push(strength);
+                }
+                Some(mut list) => {
+                    if list.push(strength) {
+                        self.sources[field].insert(pos, list);
+                    } else {
+                        // Nine or more sources on one chunk: keep them all in the
+                        // overflow list the packed word now points at.
+                        let mut all: Vec<u8> = (0..INLINE_SOURCES).map(|i| list.at(i)).collect();
+                        all.push(strength);
+                        self.overflow[field].insert(pos, all);
+                        self.sources[field].insert(pos, SourceList(SPILLED));
+                    }
+                }
             }
-        } else {
-            debug_assert!(false, "removing a source that was never added at {pos:?}");
+            self.pending[field].push(pos);
             return;
         }
-        self.pending[field].push(pos);
+        match self.sources[field].get(&pos).copied() {
+            Some(list) if list.0 == SPILLED => {
+                let emptied = self.overflow[field].get_mut(&pos).and_then(|all| {
+                    let i = all.iter().position(|&s| s == strength)?;
+                    all.swap_remove(i);
+                    Some(all.is_empty())
+                });
+                match emptied {
+                    Some(false) => self.pending[field].push(pos),
+                    Some(true) => {
+                        self.sources[field].remove(&pos);
+                        self.overflow[field].remove(&pos);
+                        self.pending[field].push(pos);
+                    }
+                    None => {
+                        debug_assert!(false, "removing a source that was never added at {pos:?}")
+                    }
+                }
+            }
+            Some(mut list) => {
+                if list.remove(strength) {
+                    if list.is_empty() {
+                        self.sources[field].remove(&pos);
+                    } else {
+                        self.sources[field].insert(pos, list);
+                    }
+                    self.pending[field].push(pos);
+                } else {
+                    debug_assert!(false, "removing a source that was never added at {pos:?}");
+                }
+            }
+            None => {
+                debug_assert!(false, "removing a source that was never added at {pos:?}")
+            }
+        }
     }
 
     fn viewed(&mut self, t: ViewedTicket, added: bool) {
@@ -312,6 +430,29 @@ impl Propagated {
         }
     }
 
+    fn compact(&mut self, t: super::CompactTicket, added: bool) {
+        let ((cx, cz), r) = (t.center, i32::from(t.radius));
+        let full = t.reach();
+        for dz in -full..=full {
+            for dx in -full..=full {
+                let pos = (cx.wrapping_add(dx), cz.wrapping_add(dz));
+                if dx.abs() <= r && dz.abs() <= r {
+                    self.edit(pos, |c| {
+                        c.entity_ticking = if added {
+                            c.entity_ticking + 1
+                        } else {
+                            c.entity_ticking - 1
+                        };
+                    });
+                } else {
+                    self.edit(pos, |c| {
+                        c.loaded = if added { c.loaded + 1 } else { c.loaded - 1 };
+                    });
+                }
+            }
+        }
+    }
+
     /// Turns the change from `old` tickets to `new` ones into sources added and removed. The
     /// two share their distances; `Sources::default()` as `old` adds every ticket of `new`.
     pub(super) fn apply(&mut self, old: &Sources, new: &Sources) {
@@ -321,6 +462,9 @@ impl Propagated {
         });
         diff(&old.forced, &new.forced, |p, added| {
             self.source(OTHER, p, ENTITY_TICKING_STRENGTH, added)
+        });
+        diff(&old.compact, &new.compact, |t, added| {
+            self.compact(t, added)
         });
         diff(&old.portal, &new.portal, |(p, level), added| {
             if let Some(s) = strength(level) {
@@ -342,10 +486,14 @@ impl Propagated {
             let mut pending = std::mem::take(&mut self.pending[field]);
             let mut lowered = Vec::new();
             for &pos in &pending {
-                let new = self.sources[field]
-                    .get(&pos)
-                    .and_then(|list| list.iter().copied().max())
-                    .unwrap_or(0);
+                let new = match self.sources[field].get(&pos).copied() {
+                    Some(list) if list.0 == SPILLED => self.overflow[field]
+                        .get(&pos)
+                        .and_then(|all| all.iter().copied().max())
+                        .unwrap_or(0),
+                    Some(list) => list.max(),
+                    None => 0,
+                };
                 let cell = self.cells.get(pos);
                 let old = cell.source[field];
                 if new == old {

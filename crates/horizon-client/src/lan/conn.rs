@@ -23,7 +23,7 @@ use crate::text::Text;
 use horizon_protocol::{
     PROTOCOL_VERSION,
     connection::{ConnWriter, Connection, Counters},
-    crypto::{offline_uuid, server_hash, uuid_string},
+    crypto::{OPTION_COMPRESSION, offline_uuid, uuid_string},
     packets::{
         Empty,
         configuration::{self as cfg, ClientInformation, KnownPack},
@@ -33,6 +33,7 @@ use horizon_protocol::{
     text::translatable,
 };
 use mod_api::{PayloadFrameStage, PayloadId, PayloadSendError};
+pub use payloads::{PreparedBundle, PreparedPayload};
 use std::{
     cell::Cell,
     net::TcpStream,
@@ -113,6 +114,8 @@ struct ConfigurationWatch {
 #[derive(Default)]
 struct WatchState {
     deadline: Option<Instant>,
+    #[cfg(windows)]
+    automatic_left: Duration,
     done: bool,
     fired: bool,
 }
@@ -187,8 +190,35 @@ impl ConfigurationWatch {
                 return;
             }
             s.deadline = deadline;
+            #[cfg(windows)]
+            {
+                s.automatic_left = self.left;
+            }
             wake.notify_one();
         }
+    }
+
+    /// A queued write can start while the automatic clock is paused and still
+    /// be blocked when that clock resumes. Windows keeps the timeout chosen at
+    /// the start of the write. Cap a single send by the remaining allowance even
+    /// then, without charging a prompt or the server's own work to that clock.
+    #[cfg(windows)]
+    fn limit_writes(&self, connection: &mut Connection) -> Result<(), String> {
+        let Some(shared) = self.shared.clone() else {
+            return Ok(());
+        };
+        connection
+            .writer
+            .limit_writes(move || {
+                let state = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                match state.deadline {
+                    Some(at) => state
+                        .automatic_left
+                        .min(at.saturating_duration_since(Instant::now())),
+                    None => state.automatic_left,
+                }
+            })
+            .map_err(|e| e.to_string())
     }
 
     /// The automatic steps' allowance stops running; `limit` from now holds instead, or no
@@ -479,6 +509,13 @@ pub enum Ruling {
     Replace(Vec<u8>),
 }
 
+/// Shared by sender clones to keep deferred payloads within their journal budget.
+#[derive(Default)]
+struct ConnectionInfo {
+    client_build: Option<String>,
+    far: std::sync::OnceLock<std::sync::Weak<crate::lod_net::Seat>>,
+}
+
 /// The sending half given to the game thread.
 #[derive(Clone)]
 pub struct PlayerSender {
@@ -522,28 +559,34 @@ pub struct PlayerSender {
     /// The host and port the client typed in its handshake ([`typed_address`]), None for a
     /// connection that sent none.
     pub connect: Option<(Arc<str>, u16)>,
-    /// The older release the client is on, `None` for 26.3 (`Connection::older_client`).
+    /// The older release the client is on, `None` for the pinned one (`Connection::older_client`).
     pub older_client: Option<horizon_protocol::adapter::ServerVersion>,
-    /// The player's far terrain seat (`lod_net`), once its connection made one.
-    far: Arc<std::sync::OnceLock<std::sync::Weak<crate::lod_net::Seat>>>,
+    info: Arc<ConnectionInfo>,
 }
 #[derive(Clone)]
 enum To {
     /// A connectionless actor: nothing is ever delivered.
     Disabled,
+    /// A server-side virtual operator: bounded in-memory capture, no TCP socket.
+    Virtual(Arc<super::virtual_op::CaptureSink>),
     /// A test's channel.
     Channel(Sender<Out>),
     /// A connection on the network threads, and its keep-alive clock.
     Pool(Arc<io_pool::Outbox>, Arc<KeepAliveWatch>),
 }
 impl PlayerSender {
+    /// Optional client-reported Horizon build from configuration, for diagnostics only.
+    pub(super) fn client_build(&self) -> Option<&str> {
+        self.info.client_build.as_deref()
+    }
+
     /// This player's far terrain seat, made when its connection entered play.
     pub fn far_seat(&self) -> Option<Arc<crate::lod_net::Seat>> {
-        self.far.get()?.upgrade()
+        self.info.far.get()?.upgrade()
     }
     /// This player's far terrain seat is `seat`, from now on, for every clone of the sender.
     pub(crate) fn set_far_seat(&self, seat: &Arc<crate::lod_net::Seat>) {
-        let _ = self.far.set(Arc::downgrade(seat));
+        let _ = self.info.far.set(Arc::downgrade(seat));
     }
     /// The player is about to be told of another level (a `Respawn` or a `Login`):
     /// far terrain judges nothing of it until the tick has settled it there
@@ -560,6 +603,7 @@ impl PlayerSender {
         let (outbox, kind) = match &self.to {
             To::Pool(outbox, _) => (Some(Arc::downgrade(outbox)), "pool"),
             To::Disabled => (None, "disabled"),
+            To::Virtual(_) => (None, "virtual"),
             To::Channel(_) => (None, "test channel"),
         };
         Box::new(move || {
@@ -622,7 +666,7 @@ impl PlayerSender {
             packet_counts: Arc::default(),
             connect: None,
             older_client: None,
-            far: Arc::default(),
+            info: Arc::default(),
         }
     }
     #[cfg(test)]
@@ -669,12 +713,27 @@ impl PlayerSender {
             packet_counts: Arc::default(),
             connect: None,
             older_client: None,
-            far: Arc::default(),
+            info: Arc::default(),
         };
         (sender, move || inspect.queued_contents())
     }
     /// A connectionless actor has no writer, queue or packet delivery.
     pub fn disabled() -> Self {
+        Self::with_to(To::Disabled)
+    }
+    /// A virtual operator actor captures feedback and menu packets into an in-memory ring buffer
+    /// with no TCP socket or network thread.
+    pub fn virtual_capture(sink: Arc<super::virtual_op::CaptureSink>) -> Self {
+        Self::with_to(To::Virtual(sink))
+    }
+    /// The virtual operator capture sink, when this sender backs a virtual operator.
+    pub fn virtual_sink(&self) -> Option<&Arc<super::virtual_op::CaptureSink>> {
+        match &self.to {
+            To::Virtual(sink) => Some(sink),
+            _ => None,
+        }
+    }
+    fn with_to(to: To) -> Self {
         Self {
             undrained: Arc::default(),
             pending: Arc::default(),
@@ -683,7 +742,7 @@ impl PlayerSender {
             late: Arc::default(),
             taken: Arc::default(),
             framing: horizon_protocol::connection::Framing::Network(None),
-            to: To::Disabled,
+            to,
             wire: None,
             payload_transport: Transport::empty(),
             hidden_cauldron_kind: None,
@@ -695,7 +754,7 @@ impl PlayerSender {
             packet_counts: Arc::default(),
             connect: None,
             older_client: None,
-            far: Arc::default(),
+            info: Arc::default(),
         }
     }
     /// The bytes received from and sent to the client on the wire so far.
@@ -755,55 +814,19 @@ impl PlayerSender {
             None => Some(body),
         }
     }
-    /// Prepare a whole encoded packet without publishing it. The channel is diagnostic only;
-    /// its wire identifier must already be included in `body`.
-    pub fn prepare_payload(
-        &self,
-        body: Vec<u8>,
-        id: &PayloadId,
-    ) -> Result<PreparedPayload, PayloadSendError> {
-        let To::Pool(outbox, _) = &self.to else {
-            return Err(PayloadSendError::Disconnected);
-        };
-        if !outbox.alive() {
-            return Err(PayloadSendError::Disconnected);
-        }
-        let bytes = self
-            .framing
-            .contents_owned(body)
-            .map_err(|e| match e.frame_limit() {
-                Some(d) => PayloadSendError::FrameTooLarge {
-                    id: id.clone(),
-                    stage: match d.stage {
-                        horizon_protocol::frame::FrameSize::Encoded => PayloadFrameStage::Encoded,
-                        horizon_protocol::frame::FrameSize::Uncompressed => {
-                            PayloadFrameStage::Uncompressed
-                        }
-                    },
-                    size: d.size as u64,
-                    limit: d.limit as u64,
-                },
-                None => PayloadSendError::EncodeFailed(e.to_string()),
-            })?;
-        // Bookkeeping for PreparedPayload and the transaction's deferred journal record,
-        // including geometric journal growth (records are at most 256 bytes). This is
-        // retained-memory accounting, not a packet count or application-body cap.
-        let cost = io_pool::charge(bytes.capacity()).saturating_add(512);
-        if !self.reserve(cost) {
-            return Err(PayloadSendError::Backpressure);
-        }
-        Ok(PreparedPayload {
-            sender: self.clone(),
-            bytes: Some(bytes),
-            cost,
-        })
-    }
     pub fn send(&self, body: Vec<u8>) {
         self.send_body(body.into());
     }
     fn send_body(&self, body: Body) {
-        if matches!(self.to, To::Disabled) {
-            return;
+        match &self.to {
+            To::Disabled => return,
+            To::Virtual(sink) => {
+                for packet in body.packets() {
+                    sink.record_packet(packet);
+                }
+                return;
+            }
+            _ => {}
         }
         let from_mod = sent_by_mod();
         // A run a ruling could reach goes out as its packets, each ruled on its own (see
@@ -822,7 +845,7 @@ impl PlayerSender {
                 } else {
                     self.flush();
                     match &self.to {
-                        To::Disabled => {}
+                        To::Disabled | To::Virtual(_) => {}
                         To::Channel(tx) => {
                             // As one body at a time was: a run's packets each as a packet.
                             if matches!(body, Body::Run(_)) {
@@ -849,12 +872,12 @@ impl PlayerSender {
     }
     /// Packets queued for the network thread or held by the tick, and their bytes.
     pub fn queued(&self) -> (usize, usize) {
-        if matches!(self.to, To::Disabled) {
+        if matches!(self.to, To::Disabled | To::Virtual(_)) {
             return (0, 0);
         }
         let waiting = match &self.to {
             To::Pool(outbox, _) => outbox.queued(),
-            To::Channel(_) | To::Disabled => 0,
+            To::Channel(_) | To::Disabled | To::Virtual(_) => 0,
         };
         (
             waiting + self.held().len(),
@@ -868,13 +891,23 @@ impl PlayerSender {
     }
     /// Whether the tick holds packets it has not handed to the network thread yet.
     pub fn flush_pending(&self) -> bool {
-        !matches!(self.to, To::Disabled) && !self.held().is_empty()
+        !matches!(self.to, To::Disabled | To::Virtual(_)) && !self.held().is_empty()
     }
     /// Several packets in order, as [`Self::send`] each: under one lock
     /// while the tick holds them. Shared bodies stay shared up to the wire.
     pub fn send_many<B: Into<Body>>(&self, bodies: impl IntoIterator<Item = B>) {
-        if matches!(self.to, To::Disabled) {
-            return;
+        match &self.to {
+            To::Disabled => return,
+            To::Virtual(sink) => {
+                for body in bodies {
+                    let body = body.into();
+                    for packet in body.packets() {
+                        sink.record_packet(packet);
+                    }
+                }
+                return;
+            }
+            _ => {}
         }
         if !HOLDING.get() && !self.staging() {
             bodies
@@ -1081,15 +1114,29 @@ impl PlayerSender {
         }
         match &self.to {
             To::Disabled => bodies.clear(),
+            To::Virtual(sink) => {
+                for body in bodies.drain(..) {
+                    for packet in body.packets() {
+                        sink.record_packet(packet);
+                    }
+                }
+            }
             To::Channel(tx) => drop(tx.send(unshared(std::mem::take(bodies)))),
             To::Pool(outbox, _) => outbox.send_from(bodies, None),
         }
     }
-    /// Queue a payload that waited for a ruling, with the charge it reserved.
+    /// Queue a payload (or bundle) that waited for a ruling, with the charge it reserved.
     fn publish_late(&self, payload: LatePayload) {
         if let To::Pool(outbox, _) = &self.to {
             // A refused payload gives its charge back itself, as it drops.
-            outbox.publish(payload.bytes, payload.cost);
+            match payload.body {
+                LatePayloadBody::Single(bytes, cost) => {
+                    outbox.publish(bytes, cost);
+                }
+                LatePayloadBody::Bundle(packets) => {
+                    outbox.publish_many(packets);
+                }
+            }
         }
     }
     /// Give back what a body that is not sent was charged.
@@ -1104,6 +1151,13 @@ impl PlayerSender {
         }
         match &self.to {
             To::Disabled => held.clear(),
+            To::Virtual(sink) => {
+                for body in held.drain(..) {
+                    for packet in body.packets() {
+                        sink.record_packet(packet);
+                    }
+                }
+            }
             To::Channel(tx) => drop(tx.send(unshared(std::mem::take(&mut *held)))),
             To::Pool(outbox, _) => outbox.send_from(&mut held, None),
         }
@@ -1125,6 +1179,7 @@ impl PlayerSender {
         }
         match &self.to {
             To::Disabled => {}
+            To::Virtual(sink) => sink.record_disconnect(&reason),
             To::Channel(tx) => drop(tx.send(Out::Disconnect(reason))),
             To::Pool(outbox, _) => {
                 let body = play::Clientbound::Disconnect(cfg::Disconnect { reason }).encode();
@@ -1179,64 +1234,16 @@ fn unshared(held: Vec<Body>) -> Out {
     )
 }
 
-/// A prepared payload waiting for a ruling to end: its framed bytes, their charge and `at`, where
+/// A prepared payload or bundle waiting for a ruling to end: its framed bytes, their charge and `at`, where
 /// it sits in the staged order. `at` counts the packets `take_staged` has taken plus the bodies
 /// still held; taking those bodies remaps the held part to packets (see there).
 struct LatePayload {
     at: usize,
-    bytes: Vec<u8>,
-    cost: usize,
+    body: LatePayloadBody,
 }
-
-/// A transaction-owned packet. Dropping it cancels its retained-byte reservation.
-pub struct PreparedPayload {
-    sender: PlayerSender,
-    bytes: Option<Vec<u8>>,
-    cost: usize,
-}
-impl PreparedPayload {
-    /// Publish exactly the bytes prepared earlier, after the transaction commits.
-    pub fn publish(mut self) -> Result<(), PayloadSendError> {
-        let To::Pool(outbox, _) = &self.sender.to else {
-            unreachable!()
-        };
-        {
-            // Under the late list's lock, which `release_ruled` keeps until staging has ended.
-            let mut late = self
-                .sender
-                .late
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if self.sender.staging() {
-                // Packets wait for a ruling: this one waits behind exactly the ones sent before it.
-                if !outbox.alive() {
-                    return Err(PayloadSendError::Disconnected);
-                }
-                let bytes = self.bytes.take().expect("prepared bytes");
-                let at = self.sender.taken.load(Ordering::Relaxed) + self.sender.held().len();
-                late.push(LatePayload {
-                    at,
-                    bytes,
-                    cost: self.cost,
-                });
-                return Ok(());
-            }
-        }
-        self.sender.deliver_held();
-        let bytes = self.bytes.take().expect("prepared bytes");
-        if outbox.publish(bytes, self.cost) {
-            Ok(())
-        } else {
-            Err(PayloadSendError::Disconnected)
-        }
-    }
-}
-impl Drop for PreparedPayload {
-    fn drop(&mut self) {
-        if self.bytes.is_some() {
-            self.sender.pending.fetch_sub(self.cost, Ordering::Relaxed);
-        }
-    }
+enum LatePayloadBody {
+    Single(Vec<u8>, usize),
+    Bundle(Vec<(Vec<u8>, usize)>),
 }
 
 /// Hand every player's held packets to their network threads, waking each
@@ -1255,6 +1262,13 @@ pub fn flush_all<'a>(senders: impl IntoIterator<Item = &'a PlayerSender>) {
         }
         match &s.to {
             To::Disabled => held.clear(),
+            To::Virtual(sink) => {
+                for body in held.drain(..) {
+                    for packet in body.packets() {
+                        sink.record_packet(packet);
+                    }
+                }
+            }
             To::Channel(tx) => drop(tx.send(unshared(std::mem::take(&mut *held)))),
             To::Pool(outbox, _) => {
                 if let Some(worker) = outbox.push_from(&mut held, None)
@@ -1514,7 +1528,7 @@ fn typed_address(intention: &handshake::Intention, memory: bool) -> Option<(Arc<
 }
 
 /// The older release a client's handshake states, when this server lets it join
-/// (`horizon-accept-older-clients`): 26.2 down to 1.20.5. The client-direction adapter
+/// (`horizon-accept-older-clients`): 26.3 down to 1.20.5. The client-direction adapter
 /// also knows older releases whose server-direction layouts are not implemented.
 fn older_client(
     shared: &Shared,
@@ -1523,7 +1537,7 @@ fn older_client(
     use horizon_protocol::adapter::ServerVersion;
     let version = ServerVersion::from_protocol(protocol)?;
     (shared.config.accept_older_clients
-        && version.at_most(ServerVersion::V26_2)
+        && version.at_most(ServerVersion::V26_4)
         && !version.at_most(ServerVersion::V1_20_3))
     .then_some(version)
 }
@@ -1662,36 +1676,21 @@ fn authenticate(
     user: &str,
 ) -> Result<Result<(u128, Vec<login::Property>), String>, String> {
     let e = |e: horizon_protocol::Error| e.to_string();
-    let mut challenge = [0u8; 4];
-    horizon_protocol::crypto::random_bytes(&mut challenge).map_err(e)?;
-    c.send(
-        &login::Clientbound::Hello(login::Hello {
-            server_id: String::new(),
-            public_key: online.public_der.clone(),
-            challenge: challenge.to_vec(),
-            should_authenticate: true,
-        })
-        .encode(),
-    )
-    .map_err(e)?;
-    let (id, payload) = c.recv().map_err(e)?;
-    let key = match login::Serverbound::decode(id, &payload).map_err(e)? {
-        login::Serverbound::Key(k) => k,
-        _ => return Err("Unexpected packet during login".into()),
+    let (digest, session) = match c.older_client().filter(|v| !v.is_pinned_layout()) {
+        // A client before 26.4 still logs in with RSA, encrypted as soon as its key arrives.
+        Some(version) => (legacy_key_exchange(c, online, version)?, None),
+        None => {
+            let session = horizon_protocol::login_server::key_exchange(
+                c,
+                &online.key,
+                &online.public_der,
+                name,
+            )
+            .map_err(|_| "Protocol error".to_owned())?;
+            // ServerboundKeyPacket: the client proved it derived the same session keys.
+            (session.authentication_digest(), Some(session))
+        }
     };
-    // ServerboundKeyPacket.isChallengeValid and getSecretKey.
-    let protocol_error = || "Protocol error".to_owned();
-    if online.key.decrypt(&key.challenge).ok().as_deref() != Some(&challenge[..]) {
-        return Err(protocol_error());
-    }
-    let secret: [u8; 16] = online
-        .key
-        .decrypt(&key.key)
-        .ok()
-        .and_then(|s| s.try_into().ok())
-        .ok_or_else(protocol_error)?;
-    let digest = server_hash("", &secret, &online.public_der);
-    c.enable_encryption(&secret);
     let thread = format!(
         "User Authenticator #{}",
         AUTHENTICATORS.fetch_add(1, Ordering::Relaxed) + 1
@@ -1702,13 +1701,15 @@ fn authenticate(
         }
     };
     let ip = online.prevent_proxy.then(|| address.ip());
-    match crate::auth::has_joined(name, &digest, ip) {
+    // Vanilla verifies the signature and runs `hasJoinedServer` before sending
+    // `ApplyOptions`: a refused login goes out unencrypted.
+    let profile = match crate::auth::has_joined(name, &digest, ip) {
         Ok(Some(profile)) => {
             log(
                 "INFO",
                 &format!("UUID of player {name} is {}", uuid_string(profile.uuid)),
             );
-            Ok(Ok((profile.uuid, profile.properties)))
+            profile
         }
         Ok(None) => {
             super::flood::reached(super::flood::Stage::VerifyFailed);
@@ -1723,7 +1724,7 @@ fn authenticate(
                 "ERROR",
                 &format!("Username '{name}' tried to join with an invalid session"),
             );
-            Ok(Err(text))
+            return Ok(Err(text));
         }
         Err(_) => {
             super::flood::reached(super::flood::Stage::VerifyUnavailable);
@@ -1738,9 +1739,59 @@ fn authenticate(
                 "ERROR",
                 "Couldn't verify username because servers are unavailable",
             );
-            Ok(Err(text))
+            return Ok(Err(text));
         }
+    };
+    // The encryption switch is acknowledged before either side uses it.
+    if let Some(session) = &session {
+        horizon_protocol::login_server::apply_encryption(c, session).map_err(e)?;
     }
+    Ok(Ok((profile.uuid, profile.properties)))
+}
+
+/// The login an older client (accept-older-clients) knows, ServerLoginPacketListenerImpl.handleKey before
+/// 26.4: an RSA public key and a challenge, the client's encrypted secret back, and the connection encrypted
+/// with that secret at once. The session service's server hash.
+fn legacy_key_exchange(
+    c: &mut Connection,
+    online: &super::OnlineMode,
+    version: horizon_protocol::adapter::ServerVersion,
+) -> Result<String, String> {
+    use horizon_protocol::{adapter::ServerVersion, buf::Writer, crypto::server_hash};
+    let e = |e: horizon_protocol::Error| e.to_string();
+    let protocol_error = || "Protocol error".to_owned();
+    let (key, public_der) = online.legacy_key().ok_or_else(protocol_error)?;
+    let mut challenge = [0u8; 4];
+    horizon_protocol::crypto::random_bytes(&mut challenge).map_err(e)?;
+    // ClientboundHelloPacket; 1.20.5 added whether the client authenticates.
+    let mut w = Writer::new();
+    w.varint(horizon_protocol::ids::login::clientbound::KEY);
+    w.string("");
+    w.byte_array(public_der);
+    w.byte_array(&challenge);
+    if !version.at_most(ServerVersion::V1_20_3) {
+        w.bool(true);
+    }
+    c.send(&w.data).map_err(e)?;
+    let (id, payload) = c.recv().map_err(e)?;
+    if id != horizon_protocol::ids::login::serverbound::KEY {
+        return Err("Unexpected packet during login".into());
+    }
+    // ServerboundKeyPacket: the encrypted secret, then the encrypted challenge.
+    let mut r = horizon_protocol::buf::Reader::new(&payload);
+    let (secret, answer) = (r.byte_array(256).map_err(e)?, r.byte_array(256).map_err(e)?);
+    // ServerboundKeyPacket.isChallengeValid and getSecretKey.
+    if key.decrypt(&answer).ok().as_deref() != Some(&challenge[..]) {
+        return Err(protocol_error());
+    }
+    let secret: [u8; 16] = key
+        .decrypt(&secret)
+        .ok()
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(protocol_error)?;
+    let digest = server_hash("", &secret, public_der);
+    c.enable_encryption(&secret);
+    Ok(digest)
 }
 
 /// The profile property limits the login success keeps (`ExtraCodecs.GAME_PROFILE_PROPERTIES`):
@@ -2076,11 +2127,14 @@ fn serve_login(
     let result = login_and_configure(&mut c, shared, uuid, &name, &user, properties);
     match result {
         Ok(Some(parts)) => {
+            // Asked while the admission still releases the uuid if the mod's factory panics.
+            let rewriter = super::clientbound_rewriter::clientbound_rewriter_for(uuid);
             admitted.disarm();
             play(
                 c,
                 shared,
                 parts,
+                rewriter,
                 address,
                 typed,
                 counted,
@@ -2140,6 +2194,7 @@ struct Parts {
     properties: Vec<login::Property>,
     info: ClientInformation,
     brand: String,
+    client_build: Option<String>,
     datapack_offer: Option<Vec<u8>>,
     data_map_generation: u64,
     channels: super::config_payloads::EngineChannels,
@@ -2160,6 +2215,8 @@ fn login_and_configure(
     // The place is taken already (`try_admit`): from here each step runs to a deadline, its
     // writes included, and the watch closes the connection when one passes.
     let mut watch = ConfigurationWatch::start(c, limits.automatic)?;
+    #[cfg(windows)]
+    watch.limit_writes(c)?;
     let result = configure(
         c,
         shared,
@@ -2170,6 +2227,10 @@ fn login_and_configure(
     );
     if watch.finish() {
         return Err(horizon_protocol::Error::timed_out().to_string());
+    }
+    #[cfg(windows)]
+    if matches!(result, Ok(Some(_))) {
+        c.writer.clear_write_limit().map_err(|e| e.to_string())?;
     }
     result
 }
@@ -2188,10 +2249,19 @@ fn configure(
     let mut automatic = limits.automatic;
     // ServerLoginPacketListenerImpl: memory connections are not compressed.
     let threshold = shared.config.compression_threshold;
-    if threshold >= 0 && !c.is_memory() {
-        c.send(&login::Clientbound::Compression(login::Compression { threshold }).encode())
-            .map_err(e)?;
-        c.set_compression(threshold);
+    let compress = threshold >= 0 && !c.is_memory();
+    // A client before 26.4 compresses as soon as it is told the threshold, both ways.
+    let legacy = c.older_client().is_some_and(|v| !v.is_pinned_layout());
+    if compress {
+        // ClientboundSetupCompressionPacket: the threshold is stored now and applied with the login
+        // finished packet's options.
+        c.send(
+            &login::Clientbound::SetupCompression(login::SetupCompression { threshold }).encode(),
+        )
+        .map_err(e)?;
+        if legacy {
+            c.set_compression(threshold);
+        }
         REMOTE_THRESHOLD.store(threshold, Ordering::Relaxed);
     }
     c.send(
@@ -2202,6 +2272,7 @@ fn configure(
                 properties: properties.clone(),
             },
             session: uuid,
+            options: if compress { OPTION_COMPRESSION } else { 0 },
         })
         .encode(),
     )
@@ -2218,6 +2289,10 @@ fn configure(
             return Ok(None);
         }
         _ => return Err("unexpected packet during login".into()),
+    }
+    // The acknowledgement itself is uncompressed; from here on both directions are.
+    if compress && !legacy {
+        c.set_compression(threshold);
     }
     c.reader.set_read_timeout(Some(READ_TIMEOUT)).map_err(e)?;
     super::flood::reached(super::flood::Stage::Configuration);
@@ -2357,8 +2432,10 @@ fn configure(
                     return Err(negotiation_disconnect(c, error));
                 }
                 if payload_transport.epoch().is_none()
-                    && let Err(error) =
-                        payload_transport.accept(payload_negotiation.accepted().unwrap_or_default())
+                    && let Err(error) = payload_transport.accept_negotiated(
+                        payload_negotiation.accepted().unwrap_or_default(),
+                        payload_negotiation.peer_negotiated(),
+                    )
                 {
                     return Err(payload_disconnect(c, error));
                 }
@@ -2372,7 +2449,7 @@ fn configure(
     };
     // An older client's packet ids are translated, not yet what is inside them (#10404): the registry data,
     // tags and play packets would reach it in 26.3's ids and layouts, so it is turned away before them.
-    if let Some(version) = c.older_client()
+    if let Some(version) = c.older_client().filter(|v| !v.is_pinned_layout())
         && !shared.config.older_clients_play
     {
         let text = super::OLDER_CLIENTS_UNFINISHED;
@@ -2651,6 +2728,7 @@ fn configure(
         properties,
         info,
         brand,
+        client_build: c.client_build.take(),
         datapack_offer,
         data_map_generation,
     }))
@@ -3051,6 +3129,7 @@ fn play(
     c: Connection,
     shared: &Arc<Shared>,
     parts: Parts,
+    rewriter: Option<Arc<dyn horizon_protocol::connection::ClientboundRewriter>>,
     address: std::net::SocketAddr,
     typed: Option<(Arc<str>, u16)>,
     counted: Option<super::Counted>,
@@ -3098,7 +3177,10 @@ fn play(
         packet_counts: packet_counts.clone(),
         connect: typed,
         older_client: c.older_client(),
-        far: Arc::default(),
+        info: Arc::new(ConnectionInfo {
+            client_build: parts.client_build,
+            ..Default::default()
+        }),
     };
     let required_pack = shared
         .config
@@ -3164,8 +3246,25 @@ fn play(
     let report = before_play
         .as_ref()
         .and_then(|before_play| shared.reached_play(before_play));
-    let (socket, reader, writer) = c.detach();
-    io_pool::adopt(socket, (reader, writer), outbox, session, READ_TIMEOUT);
+    // ServerConnectionListener.startMemoryChannel: configureInMemoryPipeline adds no
+    // ReadTimeoutHandler (only the TCP listener's channels have one), so a memory connection
+    // (the integrated server's own player) never times out on a quiet or busy client.
+    // Its outbox is already uncapped for the same reason (`reserve_body`, `Outbox::new`'s
+    // `capped`): retention is the output queued while the client is stalled, and dropping
+    // it would corrupt the ordered stream while closing it would undo this exemption.
+    let timeout = if c.is_memory() {
+        Duration::MAX
+    } else {
+        READ_TIMEOUT
+    };
+    let (socket, reader, mut writer) = c.detach();
+    if let Some(rewriter) = rewriter {
+        writer.set_rewriter(
+            rewriter,
+            Some(Arc::new(shared.payload_local.codecs.clone())),
+        );
+    }
+    io_pool::adopt(socket, (reader, writer), outbox, session, timeout);
     // The minute's report, if reaching play made it due, waits until the socket is posted.
     if let Some(report) = report {
         shared.write_report(report);
@@ -3241,6 +3340,11 @@ impl PlayConn {
     }
 }
 impl io_pool::Session for PlayConn {
+    #[cfg(feature = "wire-fixture")]
+    fn fixture_ordinal(&self) -> Option<u64> {
+        // Acceptance order, not the order concurrent login workers finished.
+        self.counted.as_ref().map(|counted| counted.2 + 1)
+    }
     /// Forward the player's packet, or say why it ends the connection: a
     /// required resource pack declined, a rate-limit excess, a cookie response
     /// nobody asked for, a malformed packet.
@@ -3825,8 +3929,8 @@ pub(super) fn frame_body(
 ) -> horizon_protocol::Result<()> {
     // Renumbered first for a client of an older release; one with no such packet gets nothing, and what a packet
     // brought with it (a boat's wood, an experience orb's value) follows it.
-    // A client of this release takes the body as it is: no allocation per packet.
-    if !writer.serves_older_client() {
+    // A client of this release no mod rewrites for takes the body as it is: no allocation per packet.
+    if writer.for_client_is_plain() {
         return frame_one(writer, body, out, shared);
     }
     for body in writer.for_client(body)? {
@@ -4342,6 +4446,47 @@ mod tests {
         });
     }
 
+    /// The queue can pick up a frame just as the server pauses for its own work.
+    /// Force that ordering without having to win a race with a second thread.
+    #[cfg(windows)]
+    #[test]
+    fn a_queued_write_stays_bounded_during_a_configuration_pause() {
+        for (encrypted, normal) in [(false, 30), (true, 30), (false, 3)] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut peer = Connection::from_stream(
+                std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap(),
+            )
+            .unwrap();
+            let mut server = Connection::from_stream(listener.accept().unwrap().0).unwrap();
+            peer.reader
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            if encrypted {
+                peer.enable_encryption(&[7; 16]);
+                server.enable_encryption(&[7; 16]);
+            }
+            let normal = Duration::from_secs(normal);
+            server.writer.set_write_timeout(Some(normal)).unwrap();
+            let mut watch = ConfigurationWatch::start(&server, Duration::from_secs(10)).unwrap();
+            watch.limit_writes(&mut server).unwrap();
+            let mut writer = server.writer.take();
+            for (value, prompt, maximum) in [(1, None, 10), (2, Some(Duration::from_secs(2)), 2)] {
+                watch.pause(prompt);
+                writer.send(&[0, value]).unwrap();
+                assert_eq!(peer.recv().unwrap(), (0, vec![value]));
+                let applied = writer.write_timeout().unwrap().unwrap();
+                assert!(applied <= normal.min(Duration::from_secs(maximum)));
+                watch.resume();
+            }
+            server.writer = writer;
+            assert!(!watch.finish());
+            server.writer.clear_write_limit().unwrap();
+            assert_eq!(server.writer.write_timeout().unwrap(), Some(normal));
+            server.send(&[0, 3]).unwrap();
+            assert_eq!(peer.recv().unwrap(), (0, vec![3]));
+        }
+    }
+
     /// A configuration deadline that passed while the configuring thread worked, before the watch
     /// thread woke to it, fires at the next phase change or at the stop: the connection closes
     /// and the login counts as timed out. The watch here has no thread, so only those checks can
@@ -4532,6 +4677,78 @@ mod tests {
         }
     }
 
+    /// A 26.2 client (protocol 776) compresses from `login_compression` (id 3) on and reads
+    /// `login_finished` (id 2) as 26.2 lays it out: the profile and the session id, nothing after
+    /// (`ClientboundLoginFinishedPacket` of 26.2; 26.4 added an options byte and moved compression
+    /// after the acknowledgement).
+    #[test]
+    fn an_older_client_is_compressed_from_setup_on_and_sent_its_own_login_finished() {
+        use std::io::{Read, Write};
+        let lan = crate::lan::Lan::start_with(
+            Arc::new(SyncData::empty()),
+            crate::lan::NetConfig {
+                listen: false,
+                accept_older_clients: true,
+                compression_threshold: 256,
+                ..crate::lan::NetConfig::loopback(0, "Older clients".into(), 8)
+            },
+        )
+        .unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, peer) = listener.accept().unwrap();
+        let shared = lan.shared.clone();
+        let worker = std::thread::spawn(move || {
+            let c = Connection::from_stream(server).unwrap();
+            let _ = super::serve_connection(c, peer, shared, None);
+        });
+        let frame = |body: Vec<u8>| {
+            let mut w = horizon_protocol::buf::Writer::new();
+            w.varint(body.len() as i32);
+            w.bytes(&body);
+            w.data
+        };
+        let mut handshake = horizon_protocol::buf::Writer::new();
+        handshake.varint(0);
+        handshake.varint(776);
+        handshake.string("127.0.0.1");
+        handshake.u16(25565);
+        handshake.varint(2);
+        let mut hello = horizon_protocol::buf::Writer::new();
+        hello.varint(0);
+        hello.string("Old");
+        hello.uuid(offline_uuid("Old"));
+        client.write_all(&frame(handshake.data)).unwrap();
+        client.write_all(&frame(hello.data)).unwrap();
+        let mut read_frame = || {
+            let mut length = 0usize;
+            for shift in (0..35).step_by(7) {
+                let mut byte = [0u8];
+                client.read_exact(&mut byte).unwrap();
+                length |= usize::from(byte[0] & 0x7f) << shift;
+                if byte[0] & 0x80 == 0 {
+                    break;
+                }
+            }
+            let mut body = vec![0; length];
+            client.read_exact(&mut body).unwrap();
+            body
+        };
+        // Uncompressed: id 3 and the threshold 256 as a VarInt.
+        assert_eq!(read_frame(), [3, 0x80, 0x02]);
+        // Compressed framing: data length 0 (under the threshold, sent as is), then the packet.
+        let mut expected = horizon_protocol::buf::Writer::new();
+        expected.varint(0);
+        expected.varint(2);
+        expected.uuid(offline_uuid("Old"));
+        expected.string("Old");
+        expected.varint(0);
+        expected.uuid(offline_uuid("Old"));
+        assert_eq!(read_frame(), expected.data);
+        drop(client);
+        worker.join().unwrap();
+    }
+
     /// Having tables for Horizon to join an old server does not make the reverse direction supported.
     #[test]
     fn nbt_item_clients_are_refused_even_when_older_clients_are_enabled() {
@@ -4604,7 +4821,7 @@ mod tests {
         loop {
             let (id, payload) = c.recv().unwrap();
             match login::Clientbound::decode(id, &payload).unwrap() {
-                login::Clientbound::Compression(p) => c.set_compression(p.threshold),
+                login::Clientbound::SetupCompression(_) => {}
                 login::Clientbound::LoginFinished(p) => return p.profile,
                 other => panic!("unexpected login packet {other:?}"),
             }
@@ -4636,7 +4853,7 @@ mod tests {
         loop {
             let (id, payload) = c.recv().unwrap();
             match login::Clientbound::decode(id, &payload).unwrap() {
-                login::Clientbound::Compression(p) => c.set_compression(p.threshold),
+                login::Clientbound::SetupCompression(_) => {}
                 login::Clientbound::LoginFinished(_) => return Ok(()),
                 login::Clientbound::Disconnect(d) => return Err(d.reason_json),
                 other => panic!("unexpected login packet {other:?}"),
@@ -5270,7 +5487,7 @@ mod tests {
         loop {
             let (id, payload) = c.recv().unwrap();
             match login::Clientbound::decode(id, &payload).unwrap() {
-                login::Clientbound::Compression(p) => c.set_compression(p.threshold),
+                login::Clientbound::SetupCompression(_) => {}
                 login::Clientbound::LoginFinished(_) => break,
                 other => panic!("unexpected login packet {other:?}"),
             }
@@ -6059,6 +6276,13 @@ mod tests {
         let mut c = conn(1, Some(7));
         assert!(matches!(answer(&mut c, 8), Verdict::Go));
         assert_eq!(c.watch.alive.load(Ordering::Relaxed), -1);
+        // keepConnectionAlive: a due keep-alive goes to another player, never to the owner.
+        let mut c = conn(2, None);
+        assert!(c.payload_tick(Instant::now()).is_some());
+        assert!(c.sent_at.is_some());
+        let mut c = conn(1, None);
+        assert!(c.payload_tick(Instant::now()).is_none());
+        assert!(c.sent_at.is_none());
     }
 
     /// `ServerCommonPacketListenerImpl.handleCookieResponse`: the server asks for no cookie, so a
@@ -6186,7 +6410,7 @@ mod outgoing_budget_tests {
             packet_counts: Arc::default(),
             connect: None,
             older_client: None,
-            far: Arc::default(),
+            info: Arc::default(),
         }
     }
     #[test]

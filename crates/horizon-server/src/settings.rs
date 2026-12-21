@@ -179,6 +179,17 @@ fn optional_setting_type(section: &str, field: &str) -> Option<toml::Value> {
             | "spawn_limits.water_creature"
             | "spawn_limits.water_ambient",
         ) => Some(toml::Value::Integer(0)),
+        (
+            "exploits",
+            "disable_rail_duplication"
+            | "disable_carpet_duplication"
+            | "disable_gravity_block_duplication"
+            | "disable_tnt_duplication"
+            | "disable_vanilla_chunk_loaders",
+        ) => Some(toml::Value::Boolean(false)),
+        ("virtual_operator", "enabled") => Some(toml::Value::Boolean(false)),
+        ("virtual_operator", "name" | "uuid") => Some(toml::Value::String(String::new())),
+        ("virtual_operator", "log_capacity") => Some(toml::Value::Integer(0)),
         _ => None,
     }
 }
@@ -211,6 +222,7 @@ pub(crate) fn range(section: &str, field: &str) -> Option<std::ops::RangeInclusi
             | "spawn_limits.water_creature"
             | "spawn_limits.water_ambient",
         ) => Some(0..=i64::from(config::MAX_SPAWN_LIMIT)),
+        ("virtual_operator", "log_capacity") => Some(16..=4096),
         _ => None,
     }
 }
@@ -804,6 +816,97 @@ mod tests {
         assert!(apply(&dir, &["entities.despawn_range_hard=20"], None).is_err());
         assert!(apply(&dir, &["entities.despawn_range_hard=0"], None).is_err());
         assert!(apply(&dir, &["entities.spawn_limits.monsters=35"], None).is_err());
+        assert_eq!(config::Config::load(&dir).unwrap(), cfg);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn config_set_toggles_exploits_from_default_server_toml() {
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-server-exploit-settings-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(config::FILE), config::TEMPLATE).unwrap();
+
+        let outcome = apply(
+            &dir,
+            &[
+                "exploits.disable_rail_duplication=true",
+                "exploits.disable_carpet_duplication=true",
+                "exploits.disable_gravity_block_duplication=true",
+                "exploits.disable_tnt_duplication=true",
+                "exploits.disable_vanilla_chunk_loaders=true",
+            ],
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            outcome.saved,
+            [
+                "exploits.disable_rail_duplication",
+                "exploits.disable_carpet_duplication",
+                "exploits.disable_gravity_block_duplication",
+                "exploits.disable_tnt_duplication",
+                "exploits.disable_vanilla_chunk_loaders",
+            ]
+        );
+        let cfg = config::Config::load(&dir).unwrap();
+        assert!(cfg.exploits.disable_rail_duplication);
+        assert!(cfg.exploits.disable_carpet_duplication);
+        assert!(cfg.exploits.disable_gravity_block_duplication);
+        assert!(cfg.exploits.disable_tnt_duplication);
+        assert!(cfg.exploits.disable_vanilla_chunk_loaders);
+        assert!(apply(&dir, &["exploits.disable_rail_duplication=maybe"], None).is_err());
+        assert!(apply(&dir, &["exploits.unknown_toggle=true"], None).is_err());
+        assert_eq!(config::Config::load(&dir).unwrap(), cfg);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn config_set_updates_virtual_operator_from_default_server_toml() {
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-server-vop-settings-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(config::FILE), config::TEMPLATE).unwrap();
+
+        let outcome = apply(
+            &dir,
+            &[
+                "virtual_operator.enabled=true",
+                "virtual_operator.name=OpsBot",
+                "virtual_operator.uuid=01234567-89ab-cdef-0123-456789abcdef",
+                "virtual_operator.log_capacity=512",
+            ],
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            outcome.saved,
+            [
+                "virtual_operator.enabled",
+                "virtual_operator.name",
+                "virtual_operator.uuid",
+                "virtual_operator.log_capacity",
+            ]
+        );
+        let cfg = config::Config::load(&dir).unwrap();
+        assert!(cfg.virtual_operator.enabled);
+        assert_eq!(cfg.virtual_operator.name, "OpsBot");
+        assert_eq!(
+            cfg.virtual_operator.uuid.as_deref(),
+            Some("01234567-89ab-cdef-0123-456789abcdef")
+        );
+        assert_eq!(cfg.virtual_operator.log_capacity, 512);
+        assert!(apply(&dir, &["virtual_operator.log_capacity=4"], None).is_err());
+        assert!(apply(&dir, &["virtual_operator.enabled=maybe"], None).is_err());
+        assert!(apply(&dir, &["virtual_operator.unknown=1"], None).is_err());
         assert_eq!(config::Config::load(&dir).unwrap(), cfg);
 
         std::fs::remove_dir_all(&dir).unwrap();

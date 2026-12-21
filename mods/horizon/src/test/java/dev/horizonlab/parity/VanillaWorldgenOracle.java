@@ -22,7 +22,7 @@ public final class VanillaWorldgenOracle {
         var noises=new net.minecraft.core.MappedRegistry<NormalNoise>(net.minecraft.core.registries.Registries.NOISE,com.mojang.serialization.Lifecycle.stable());
         var densities=new net.minecraft.core.MappedRegistry<net.minecraft.world.level.levelgen.densityfunction.DensityFunction>(net.minecraft.core.registries.Registries.DENSITY_FUNCTION,com.mojang.serialization.Lifecycle.stable());
         var noiseLookup=noises.createRegistrationLookup();var densityLookup=densities.createRegistrationLookup();
-        var ops=net.minecraft.resources.RegistryOps.create(JsonOps.INSTANCE,new net.minecraft.resources.RegistryOps.RegistryInfoLookup() {
+        var ops=net.minecraft.resources.RegistryOps.create(JsonOps.INSTANCE,new net.minecraft.core.HolderGetter.Provider() {
             public <T> java.util.Optional<net.minecraft.core.HolderGetter<T>> lookup(net.minecraft.resources.ResourceKey<? extends net.minecraft.core.Registry<? extends T>> key) {
                 if(key.equals(net.minecraft.core.registries.Registries.NOISE))return (java.util.Optional<net.minecraft.core.HolderGetter<T>>)(java.util.Optional<?>)java.util.Optional.of(noiseLookup);
                 if(key.equals(net.minecraft.core.registries.Registries.DENSITY_FUNCTION))return (java.util.Optional<net.minecraft.core.HolderGetter<T>>)(java.util.Optional<?>)java.util.Optional.of(densityLookup);
@@ -53,7 +53,7 @@ public final class VanillaWorldgenOracle {
             functions.put("depth",router.depth());functions.put("ridges",router.ridges());
             functions.put("chunk_surface_level",router.chunkSurfaceLevel());functions.put("final_density",router.finalDensity());
         }
-        var state=net.minecraft.world.level.levelgen.RandomState.create(noises,seed,legacy,net.minecraft.world.level.block.Blocks.STONE.defaultBlockState(),63,router);
+        var state=new net.minecraft.world.level.levelgen.RandomState(noises,seed,legacy,router,new net.minecraft.world.level.levelgen.VerticalAnchor.Context(-64,384,63));
         var compilerField=state.getClass().getDeclaredField("densityFunctionCompiler");compilerField.setAccessible(true);
         var compiler=(net.minecraft.world.level.levelgen.densityfunction.DensityFunctionCompiler)compilerField.get(state);
         var contextField=compiler.getClass().getDeclaredField("context");contextField.setAccessible(true);
@@ -117,7 +117,7 @@ public final class VanillaWorldgenOracle {
                 for(var position:positions)out.println("biome "+resolver.getNoiseBiome(position[0],position[1],position[2]).unwrapKey().orElseThrow().identifier());
                 // F3's Biome builder line (MultiNoiseBiomeSource.addDebugInfo) at block positions.
                 int[][] feet={{0,64,0},{-17,-64,32},{1000,100,-2000},{30000000,319,-30000000},{Integer.MIN_VALUE,Integer.MAX_VALUE,-1}};
-                for(var position:feet){var lines=new java.util.ArrayList<String>();source.addDebugInfo(lines,new net.minecraft.core.BlockPos(position[0],position[1],position[2]),climate);for(var line:lines)out.println("biomedebug "+line);}
+                for(var position:feet){var parts=new java.util.ArrayList<String>();source.addDebugInfo((label,value)->parts.add(value),new net.minecraft.core.BlockPos(position[0],position[1],position[2]),climate);out.println("biomedebug Biome builder PV: "+parts.get(0)+" C: "+parts.get(1)+" E: "+parts.get(2)+" T: "+parts.get(3)+" H: "+parts.get(4));}
                 int[][] minima={{-5,-16,8},{-4,-16,8},{Integer.MAX_VALUE-1,Integer.MIN_VALUE,-1}},extents={{3,4,2},{3,4,2},{2,2,2}};
                 for(int v=0;v<3;v++) {
                     var min=minima[v];var size=extents[v];
@@ -307,6 +307,24 @@ public final class VanillaWorldgenOracle {
         for(var entry:sorted.entrySet()){out.println("tag members "+entry.getKey()+" "+entry.getValue().size());for(var value:entry.getValue())out.println("tag member "+value);}
         definitions.keySet().stream().filter(name->!result.containsKey(name)).map(Object::toString).sorted().forEach(name->out.println("tag missing "+name));
     }
+    private static void tagLayersProbe(com.google.gson.JsonObject fixture,PrintWriter out)throws Exception {
+        var definitions=new java.util.HashMap<net.minecraft.resources.Identifier,java.util.List<net.minecraft.tags.TagLoader.EntryWithSource>>();
+        for(var raw:fixture.getAsJsonArray("files")){
+            var row=raw.getAsJsonArray();var name=net.minecraft.resources.Identifier.parse(row.get(0).getAsString());String source=row.get(1).getAsString();
+            var json=JsonParser.parseString(row.get(2).getAsString());var entries=definitions.computeIfAbsent(name,ignored->new java.util.ArrayList<>());
+            var decoded=net.minecraft.tags.TagFile.CODEC.parse(JsonOps.INSTANCE,json).result();
+            if(decoded.isEmpty()){out.println("tag_layers resource error "+name+" "+source);continue;}
+            var file=decoded.get();if(file.replace())entries.clear();
+            for(var entry:file.entries())entries.add(new net.minecraft.tags.TagLoader.EntryWithSource(entry,source));
+        }
+        var elements=fixture.getAsJsonObject("elements");
+        var loader=new net.minecraft.tags.TagLoader<String>((id,required)->elements.has(id.toString())?java.util.Optional.of(elements.get(id.toString()).getAsString()):java.util.Optional.empty(),"tags/block");
+        var result=loader.build(definitions);
+        var sorted=new java.util.TreeMap<String,java.util.List<String>>();result.forEach((key,value)->sorted.put(key.toString(),value));
+        out.println("tag_layers built "+sorted.size());
+        for(var entry:sorted.entrySet()){out.println("tag_layers members "+entry.getKey()+" "+entry.getValue().size());for(var value:entry.getValue())out.println("tag_layers member "+value);}
+        definitions.keySet().stream().filter(name->!result.containsKey(name)).map(Object::toString).sorted().forEach(name->out.println("tag_layers missing "+name));
+    }
     private static void tagRegistryProbe(String path,PrintWriter out)throws Exception {
         var bundle=JsonParser.parseString(Files.readString(Path.of(path))).getAsJsonObject();
         var fixture=new com.google.gson.JsonObject();var files=new com.google.gson.JsonArray();
@@ -332,6 +350,7 @@ public final class VanillaWorldgenOracle {
                 if(line.startsWith("tag_entry ")){tagEntryProbe(line.substring(10),out);continue;}
                 if(line.startsWith("tag_file ")){tagFileProbe(line.substring(9),out);continue;}
                 if(line.startsWith("tag_registry ")){tagRegistryProbe(line.substring(13),out);continue;}
+                if(line.startsWith("tag_layers ")){tagLayersProbe(JsonParser.parseString(line.substring(11)).getAsJsonObject(),out);continue;}
                 if(line.startsWith("tags ")){tagsProbe(JsonParser.parseString(line.substring(5)).getAsJsonObject(),out);continue;}
                 if(line.startsWith("noise_aquifer ")){var fields=line.split(" ",6);registryProbe(fields[3],Long.parseLong(fields[1]),fields[2].equals("1"),true,fields[4],fields[5],out);continue;}
                 if(line.startsWith("aquifer ")){aquiferProbe(line,out);continue;}

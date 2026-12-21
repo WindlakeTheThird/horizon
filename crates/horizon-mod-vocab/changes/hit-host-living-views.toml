@@ -1,0 +1,7 @@
+ids = [
+    "core:wire",
+    "type:AttachmentError",
+    "type:AttachmentRowError",
+]
+why = "Damage listeners can inspect live victim and causing entity attachments without modifying them. AttachmentError::ReadOnlyHolder (tag 9) changes the wire layouts of attachment errors and operations that return them."
+migrate = "Rebuild against this SDK and handle AttachmentError::ReadOnlyHolder for writes or default initialization on hit participants. Read with get_existing. Damage hooks keep their LevelRandomHost signatures; native listeners can use level.hit() to borrow the hit views."

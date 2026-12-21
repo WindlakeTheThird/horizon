@@ -29,6 +29,7 @@ import net.minecraft.network.RegistryFriendlyByteBuf;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.ComponentSerialization;
 import net.minecraft.network.protocol.Packet;
+import net.minecraft.network.protocol.common.ClientboundCustomPayloadPacket;
 import net.minecraft.network.protocol.common.ClientboundDisconnectPacket;
 import net.minecraft.network.protocol.common.ClientboundKeepAlivePacket;
 import net.minecraft.network.protocol.common.ClientboundPingPacket;
@@ -49,7 +50,7 @@ import net.minecraft.network.protocol.game.GameProtocols;
 import net.minecraft.network.protocol.handshake.ClientIntent;
 import net.minecraft.network.protocol.handshake.ClientIntentionPacket;
 import net.minecraft.network.protocol.handshake.HandshakeProtocols;
-import net.minecraft.network.protocol.login.ClientboundLoginCompressionPacket;
+import net.minecraft.network.protocol.login.ClientboundSetupCompressionPacket;
 import net.minecraft.network.protocol.login.ClientboundLoginDisconnectPacket;
 import net.minecraft.network.protocol.login.ClientboundLoginFinishedPacket;
 import net.minecraft.network.protocol.login.LoginProtocols;
@@ -145,6 +146,9 @@ public final class ServerPackClient {
         /** A configuration packet: consecutive ones of the same type are one line with their count. */
         private void config(Packet<?> p) {
             String type = p.type().id().getPath();
+            if (p instanceof ClientboundCustomPayloadPacket custom) {
+                type += " " + custom.payload().type().id();
+            }
             if (type.equals(lastConfig)) {
                 run++;
                 return;
@@ -189,12 +193,14 @@ public final class ServerPackClient {
             outbound = LoginProtocols.SERVERBOUND;
             inbound = LoginProtocols.CLIENTBOUND;
             send(new ServerboundHelloPacket(name, UUIDUtil.createOfflinePlayerUUID(name)));
+            int pendingCompression = -1;
             while (true) {
                 Packet<?> p = read();
-                if (p instanceof ClientboundLoginCompressionPacket c) {
-                    threshold = c.getCompressionThreshold();
-                } else if (p instanceof ClientboundLoginFinishedPacket) {
+                if (p instanceof ClientboundSetupCompressionPacket c) {
+                    pendingCompression = c.compressionThreshold();
+                } else if (p instanceof ClientboundLoginFinishedPacket finished) {
                     send(ServerboundLoginAcknowledgedPacket.INSTANCE);
+                    if ((finished.options() & 2) != 0) threshold = pendingCompression;
                     break;
                 } else if (p instanceof ClientboundLoginDisconnectPacket d) {
                     record("login refused " + d.reason().getString());

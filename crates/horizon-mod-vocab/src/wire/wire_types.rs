@@ -717,6 +717,17 @@ impl Wire for crate::RenderPipelineRef {
         Self::from_parts(input.take()?, input.take()?).map_err(WireError::Invalid)
     }
 }
+impl Wire for crate::RenderTypeRef {
+    layout_fields!("id" => u64);
+    const LAYOUT_SEED: u64 = crate::wire::layout_seed(stringify!(crate::RenderTypeRef));
+    const MIN: usize = 8;
+    fn put(&self, out: &mut Writer) {
+        out.put(&self.0);
+    }
+    fn take(input: &mut Reader<'_>) -> Result<Self, WireError> {
+        Self::from_id(input.take()?).map_err(WireError::Invalid)
+    }
+}
 impl Wire for crate::InstanceGroupRef {
     layout_fields!("generation" => u64, "slot" => u32);
     const LAYOUT_SEED: u64 = crate::wire::layout_seed(stringify!(crate::InstanceGroupRef));
@@ -730,14 +741,33 @@ impl Wire for crate::InstanceGroupRef {
     }
 }
 impl Wire for crate::TicketController {
-    layout_fields!("0" => u32);
+    layout_fields!("slot" => u32, "id" => String);
     const LAYOUT_SEED: u64 = crate::wire::layout_seed(stringify!(crate::TicketController));
-    const MIN: usize = 4;
+    const MIN: usize = 8;
     fn put(&self, out: &mut Writer) {
         out.put(&self.slot());
+        out.put(&self.id());
     }
     fn take(input: &mut Reader<'_>) -> Result<Self, WireError> {
-        Self::from_slot(input.take()?).ok_or(WireError::Invalid("unknown ticket controller"))
+        let slot = input.take::<u32>()?;
+        let registered_id = input.take::<&str>()?;
+        // The slot belongs to the host's controller table. A wasm guest carries the
+        // opaque token and its registered id back; its separate table cannot
+        // validate a host slot or resolve the id, so the handle carries both.
+        // Host decoding remains the authoritative validation boundary and reads
+        // the id from its own table, never from the wire.
+        #[cfg(target_arch = "wasm32")]
+        {
+            Ok(Self {
+                slot,
+                registered_id,
+            })
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = registered_id;
+            Self::from_slot(slot).ok_or(WireError::Invalid("unknown ticket controller"))
+        }
     }
 }
 
@@ -1562,7 +1592,7 @@ impl crate::wire::Wire for crate::AttachmentRowError {
 }
 #[allow(unreachable_patterns, unused_variables)]
 impl crate::wire::Wire for crate::AttachmentError {
-    layout_fields!("tag" => u32, "0:MissingHolder" => (), "1:TypeMismatch" => (), "2:Decode" => (), "3:Encode" => (), "4:InvalidNamespace" => (), "5:InvalidCopyPolicy" => (), "6:InvalidSyncPolicy" => (), "7:HolderBusy" => (), "8:UnsupportedHolder" => &'static str);
+    layout_fields!("tag" => u32, "0:MissingHolder" => (), "1:TypeMismatch" => (), "2:Decode" => (), "3:Encode" => (), "4:InvalidNamespace" => (), "5:InvalidCopyPolicy" => (), "6:InvalidSyncPolicy" => (), "7:HolderBusy" => (), "8:UnsupportedHolder" => &'static str, "9:ReadOnlyHolder" => ());
     const LAYOUT_SEED: u64 = crate::wire::layout_name("AttachmentError");
     const MIN: usize = 4;
     fn put(&self, out: &mut crate::wire::Writer) {
@@ -1580,6 +1610,7 @@ impl crate::wire::Wire for crate::AttachmentError {
                 out.put(kind);
                 return;
             }
+            Self::ReadOnlyHolder => 9u32,
             _ => {
                 out.fail(crate::wire::WireError::Invalid("unknown AttachmentError"));
                 return;
@@ -1599,6 +1630,7 @@ impl crate::wire::Wire for crate::AttachmentError {
             6 => Self::InvalidSyncPolicy,
             7 => Self::HolderBusy,
             8 => Self::UnsupportedHolder(input.take()?),
+            9 => Self::ReadOnlyHolder,
             tag => return Err(crate::wire::WireError::Tag(tag)),
         })
     }

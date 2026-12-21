@@ -104,6 +104,7 @@ fn projectile_kind(kind: &str) -> Option<ProjectileKind> {
             effect: None,
         },
         "minecraft:snowball" => ProjectileKind::Snowball,
+        "minecraft:ice_ball" => ProjectileKind::IceBall,
         "minecraft:egg" => ProjectileKind::Egg,
         "minecraft:ender_pearl" => ProjectileKind::EnderPearl,
         "minecraft:small_fireball" => ProjectileKind::SmallFireball,
@@ -428,6 +429,7 @@ impl Game<'_> {
         match kind {
             "minecraft:evoker_fangs" => self.insert_fangs(id, position, yaw, 0, 0),
             "minecraft:tnt" => self.tnts.push(super::tnt::PrimedTnt {
+                ticks: 0,
                 attachment_lifetime: Default::default(),
                 rotation: [0.0, 0.0],
                 join: Default::default(),
@@ -438,14 +440,17 @@ impl Game<'_> {
                 velocity,
                 fuse: 80,
                 on_ground: false,
+                support: Default::default(),
                 fall_distance: 0.0,
                 stuck: Vec3::ZERO,
                 in_water: false,
                 owner: None,
                 guest: None,
+                primer: None,
                 power: 4.0,
                 used_portal: false,
                 block_state: None,
+                size_answer: None,
             }),
             // FallingBlockEntity.recreateFromPacket: the block state is the data.
             "minecraft:falling_block" => self.falling.push(FallingBlock {
@@ -464,9 +469,11 @@ impl Game<'_> {
                 drop_item: false,
                 fall_distance: 0.0,
                 on_ground: false,
+                support: Default::default(),
                 stuck: Vec3::ZERO,
                 damage: Default::default(),
                 saved: None,
+                size_answer: None,
             }),
             "minecraft:trident" => {
                 let mut t = super::trident::ThrownTrident::remote(id, at, yaw, pitch);

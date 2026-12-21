@@ -367,7 +367,6 @@ fn fill_block_ids(scratch: &mut Vec<u32>, id: u32, vertices: u64) {
     scratch.resize(count, id);
 }
 
-#[allow(clippy::too_many_arguments)]
 fn plan(
     draws: &[[u32; 5]],
     pages: &[(u32, Option<u32>)],
@@ -474,7 +473,6 @@ fn plan(
 /// those whose section `keep` turns down by the draw's first instance) as quads, whole, from
 /// index `total` on, after every index `plan` laid out; their ranges a
 /// segment of their own, padded as `plan` pads them. Returns the new total.
-#[allow(clippy::too_many_arguments)]
 fn mirror_plan(
     draws: &[[u32; 5]],
     pages: &[(u32, Option<u32>)],
@@ -749,7 +747,6 @@ impl Flat {
     /// Makes the blocks of `vertices` vertices from `start` of the page keyed `page` name
     /// `id`: a section's other range (its translucent quads, in the translucent arena), or
     /// a range that moved.
-    #[allow(clippy::too_many_arguments)]
     pub fn place(
         &mut self,
         device: &wgpu::Device,
@@ -960,7 +957,6 @@ impl Flat {
     /// draws `skip`, drawn indirectly, are left out. `mirror`: the water mirror draws this
     /// frame, and gets phase 2's draws whole in `mirror_calls`, but those of the sections it
     /// turns down by the draw's first instance (wholly below the water, which it cuts away).
-    #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         &mut self,
         device: &wgpu::Device,
@@ -1995,14 +1991,20 @@ mod tests {
         };
         // First pass needs three storage buffers, second pass needs four.
         // Limit a real device to exercise the same optional setup failure.
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_limits: wgpu::Limits {
-                max_storage_buffers_per_shader_stage: 3,
-                ..wgpu::Limits::downlevel_defaults()
+        let Some((device, queue)) = crate::gfx::test_gpu::request_device(
+            &adapter,
+            &wgpu::DeviceDescriptor {
+                required_limits: wgpu::Limits {
+                    max_storage_buffers_per_shader_stage: 3,
+                    max_storage_buffers_in_vertex_stage: 3,
+                    max_storage_buffers_in_fragment_stage: 3,
+                    ..wgpu::Limits::downlevel_defaults()
+                },
+                ..Default::default()
             },
-            ..Default::default()
-        }))
-        .expect("GPU test device with three storage buffers");
+        ) else {
+            return;
+        };
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: None,
             entries: &[],
@@ -2035,14 +2037,13 @@ mod tests {
     #[test]
     fn flatten_writes_the_indices_of_the_per_section_draws() {
         let _gpu = crate::gfx::test_gpu::lock();
-        let instance = crate::gfx::test_gpu::instance();
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+        let Some(adapter) = crate::gfx::test_gpu::adapter() else {
             eprintln!("no GPU adapter: skipped");
             return;
         };
-        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&Default::default()))
+        let Some((device, queue)) =
+            crate::gfx::test_gpu::request_device(&adapter, &Default::default())
         else {
-            eprintln!("no GPU device: skipped");
             return;
         };
         use wgpu::util::DeviceExt;
@@ -2395,16 +2396,20 @@ mod tests {
             .flags
             .contains(wgpu::DownlevelFlags::INDIRECT_EXECUTION)
         {
-            eprintln!("skipped: no indirect draws");
+            crate::gfx::test_gpu::skip_or_fail("no indirect draws");
             return;
         }
-        let (device, queue) = crate::gfx::test_gpu::device(&adapter);
+        let Some((device, queue)) =
+            crate::gfx::test_gpu::request_device(&adapter, &Default::default())
+        else {
+            return;
+        };
         let terrain_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Flat test terrain layout"),
             entries: &[],
         });
         let Some(mut flat) = Flat::test_flat(&device, &terrain_layout, 4 * GRAIN, true) else {
-            eprintln!("skipped: flat pipelines unavailable");
+            crate::gfx::test_gpu::skip_or_fail("flat pipelines unavailable");
             return;
         };
         let (origins_start, indices_start, ranges_start, calls_start) = (

@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <b>Minecraft 26.3, rewritten from scratch in Rust.</b><br>
+  <b>Minecraft 26.4.1, rewritten from scratch in Rust.</b><br>
   Play on existing worlds and servers.
 </p>
 
@@ -19,7 +19,13 @@
   <a href="https://playhorizon.dev/docs/install"><b>Install guide</b></a> ·
   <a href="https://playhorizon.dev/docs/"><b>Docs</b></a> ·
   <a href="https://playhorizon.dev/mods"><b>Mods</b></a> ·
+  <a href="#official-smp"><b>SMP</b></a> ·
   <a href="https://discord.gg/playhorizon"><b>Discord</b></a>
+</p>
+
+<p align="center">
+  <b>Official SMP:</b> <code>play.playhorizon.dev</code><br>
+  <sub>Running on Horizon's Rust server. Join with Horizon or any Minecraft: Java Edition 26.3 client.</sub>
 </p>
 
 <p align="center">
@@ -34,6 +40,13 @@
   <sub>*Against Java Edition with Sodium, Lithium, FerriteCore and ImmediatelyFast on a Ryzen 7 9800X3D with an RTX 5080. More computers on the <a href="https://playhorizon.dev/benchmarks">benchmarks page</a>.</sub>
 </p>
 
+<h2 align="center">Official SMP</h2>
+
+<p align="center">
+  Our community survival server at <code>play.playhorizon.dev</code> runs on Horizon's own Rust server.<br>
+  Everyone is welcome with Horizon or any Minecraft: Java Edition 26.3 client, no mods required. Say hi on <a href="https://discord.gg/playhorizon">Discord</a>.
+</p>
+
 <h2 align="center">What you get</h2>
 
 - **Vanilla Minecraft:** survival, creative and hardcore in every dimension, with the same terrain, mobs, villagers and redstone. Your saves open as they are.
@@ -44,7 +57,7 @@
 
 <h2 align="center">What you need</h2>
 
-- **Your own copy of Minecraft: Java Edition.** Horizon ships no Minecraft files. It builds them from the game you bought, so install version 26.3 and start it once.
+- **Your own copy of Minecraft: Java Edition.** Horizon ships no Minecraft files. It builds them from the game you bought, so install version 26.4.1 and start it once.
 - **Windows, macOS or Linux:** Windows on x64 or ARM64, macOS 12 or later, Linux on x86-64.
 
 <h2 align="center">Made by the Horizon Team</h2>

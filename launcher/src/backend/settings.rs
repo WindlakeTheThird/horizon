@@ -85,6 +85,11 @@ pub struct Settings {
     /// (`prune_old_versions`). Only a player who turned it off has `false` here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prune_old_versions: Option<bool>,
+    /// Whether Versions and Instance Settings list older, unsupported Minecraft versions.
+    /// Off by default so only the current Minecraft version (plus any already-installed or
+    /// pinned older version) is shown unless the player opts in.
+    #[serde(default)]
+    pub show_outdated_versions: bool,
     /// How many of the newest release versions pruning keeps. Unset means [`KEEP_NEWEST`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_versions: Option<usize>,
@@ -92,6 +97,10 @@ pub struct Settings {
     /// means yes; removing the entry stores `false`, so it doesn't come back on the next start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desktop_entry: Option<bool>,
+    /// macOS: whether the launcher keeps its command line tool on the PATH (`cli_path`). Unset
+    /// means yes; taking it away stores `false`, so it isn't linked again on the next start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_path: Option<bool>,
     /// Extra arguments for the game's command line, as one line (see [`split_args`]). Empty by
     /// default. Appended after the launcher's own arguments, so they can add to or override them.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -123,11 +132,11 @@ pub struct Settings {
     /// one now (the owner gate's screen).
     #[serde(default)]
     pub owner_notice_seen: bool,
-    /// Seconds a partner banner (the sidebar's card or the Servers page's banner) has been on
-    /// screen, over every start, up to `partner::SEEN_BEFORE_HIDE`: only then can the player hide it.
+    /// Seconds elapsed over every start, up to `partner::SEEN_BEFORE_HIDE`: only then can the
+    /// player hide the Servers page's partner banner.
     #[serde(default)]
     pub partner_seen_secs: u64,
-    /// The player hid a partner banner: the sidebar's card and the Servers page's banner are both gone for good.
+    /// The player hid the Servers page's partner banner for good.
     #[serde(default)]
     pub partner_hidden: bool,
     /// What the window does while the game runs. Stays by default.
@@ -214,8 +223,14 @@ impl Settings {
     /// Takes the selection (`selected`, `following`) as `saved` has it: what the command line,
     /// or another window, saved meanwhile.
     pub fn selection_from(&mut self, saved: &Settings) {
-        self.selected = saved.selected.clone();
-        self.following = saved.following.clone();
+        // Unchanged is the usual case (a poll that found the same file): don't free and
+        // re-copy strings that already hold the saved value.
+        if self.selected != saved.selected {
+            self.selected = saved.selected.clone();
+        }
+        if self.following != saved.following {
+            self.following = saved.following.clone();
+        }
     }
 
     /// Remember an explicit approval; merely finding an installed toolchain never grants it.
@@ -257,12 +272,7 @@ impl Settings {
                     .as_secs(),
             );
         }
-        for (id, digest) in mods {
-            self.native_mod_consents
-                .entry(id.clone())
-                .or_default()
-                .insert(digest.clone());
-        }
+        self.record_consents(mods);
         self.native_consents_migrated = true;
         self.save()
     }
@@ -272,14 +282,28 @@ impl Settings {
     /// already granted. Marks the migration done either way; the caller saves.
     pub fn grandfather_native_mods(&mut self, mods: &[(String, String)]) {
         if self.native_mods_allowed_at.is_some() {
-            for (id, digest) in mods {
-                self.native_mod_consents
-                    .entry(id.clone())
-                    .or_default()
-                    .insert(digest.clone());
-            }
+            self.record_consents(mods);
         }
         self.native_consents_migrated = true;
+    }
+
+    /// Records consent to each of `mods` (`id`, file digest) as it now stands, in memory
+    /// only. An id already recorded -- a second digest for one mod, or a re-run over the
+    /// same mods -- keeps its key: only a new id's string is copied.
+    fn record_consents(&mut self, mods: &[(String, String)]) {
+        for (id, digest) in mods {
+            match self.native_mod_consents.get_mut(id.as_str()) {
+                Some(digests) => {
+                    digests.insert(digest.clone());
+                }
+                None => {
+                    self.native_mod_consents.insert(
+                        id.clone(),
+                        std::collections::BTreeSet::from([digest.clone()]),
+                    );
+                }
+            }
+        }
     }
 
     /// The saved settings. Only reads: a file from before `following` is migrated in memory
@@ -332,10 +356,61 @@ impl Settings {
             // A fresh launcher has no global pick to absorb.
             settings.instance_versions_migrated = true;
         }
-        let legacy = serde_json::from_str::<serde_json::Value>(text)
-            .ok()
-            .and_then(|v| v.as_object().map(|o| !o.contains_key("following")))
-            .unwrap_or(false);
+        // Only whether `following` is there matters (`"following": null` was written, so it
+        // counts as present), so a presence-only probe reads the file skipping every other
+        // value instead of retaining a second, whole `Value` tree -- a map node and a string
+        // per leaf, consent digests included -- beside the settings just parsed. A duplicate
+        // `following` key fails the probe, as the old tree's `contains_key` also answered
+        // present; a non-object or unreadable file fails it too, likewise not legacy.
+        #[derive(Default)]
+        enum Following {
+            #[default]
+            Missing,
+            Present,
+        }
+        // Map-only on purpose: a derived probe struct also reads a JSON
+        // array positionally, so `[]` would probe as "field missing"
+        // (legacy) where the old tree answered not-legacy for every
+        // non-object. Values are skipped unseen (a written `null` counts
+        // as present, like any other value).
+        impl<'de> serde::Deserialize<'de> for Following {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct PresenceMap;
+                impl<'de> serde::de::Visitor<'de> for PresenceMap {
+                    type Value = Following;
+
+                    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                        f.write_str("a settings object")
+                    }
+
+                    fn visit_map<A: serde::de::MapAccess<'de>>(
+                        self,
+                        mut map: A,
+                    ) -> Result<Following, A::Error> {
+                        let mut found = Following::Missing;
+                        while let Some(key) = map.next_key::<String>()? {
+                            let is_following = key == "following";
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                            if is_following {
+                                if matches!(found, Following::Present) {
+                                    return Err(serde::de::Error::duplicate_field("following"));
+                                }
+                                found = Following::Present;
+                            }
+                        }
+                        Ok(found)
+                    }
+                }
+                deserializer.deserialize_map(PresenceMap)
+            }
+        }
+        let legacy = matches!(
+            serde_json::from_str::<Following>(text),
+            Ok(Following::Missing)
+        );
         if legacy
             && settings
                 .selected
@@ -405,30 +480,65 @@ impl Settings {
     }
 
     fn parse_checked(text: &str) -> serde_json::Result<Self> {
+        // The common case is a file this launcher wrote: every field already the type it
+        // declares, so it reads straight into the struct in one pass. The tolerant path
+        // below used to be the only one, and it costs a whole `Value` tree (a map node and
+        // a string allocation per leaf) plus a second traversal to convert it, for every
+        // start. Anything the direct read rejects -- a bad appearance, a non-boolean
+        // effect flag, a non-numeric `glass` -- is exactly what the tolerant
+        // path salvages field by field, so a direct failure falls through to it unchanged
+        // rather than losing the rest. A direct success needs no tidying: every field it
+        // accepted is one the tolerant path would have kept as it stands -- with one
+        // exception. serde reads a struct from a JSON array by position, so the direct
+        // read accepts `"effects": [false, false, false]` as three flags off, where the
+        // tolerant path drops a non-object `effects` and keeps the default (all on). The
+        // forms can only disagree when the direct read turned something off, so a probe
+        // that reads only `effects` as a `Value` runs just then (however the key is
+        // spelled) and sends the array form through the tolerant path as before; an
+        // array that reads to all-on matches the default either way.
+        fn effects_is_array(text: &str) -> bool {
+            #[derive(serde::Deserialize)]
+            struct EffectsForm {
+                effects: Option<serde_json::Value>,
+            }
+            serde_json::from_str::<EffectsForm>(text)
+                .ok()
+                .and_then(|probe| probe.effects)
+                .is_some_and(|v| v.is_array())
+        }
+        if let Ok(mut settings) = serde_json::from_str::<Self>(text) {
+            if settings.effects == crate::effects::Effects::ALL || !effects_is_array(text) {
+                look_settings::settle(&mut settings);
+                return Ok(settings);
+            }
+        }
         let mut value = serde_json::from_str::<serde_json::Value>(text)?;
         if let Some(fields) = value.as_object_mut() {
+            // Borrowed, not cloned: the checks only ask whether the value reads as the type.
+            use serde::Deserialize as _;
             // An appearance from a newer launcher is Dark, not a reason to lose every setting.
             if fields
                 .get("appearance")
-                .is_some_and(|a| serde_json::from_value::<Appearance>(a.clone()).is_err())
+                .is_some_and(|a| Appearance::deserialize(a).is_err())
             {
                 fields.remove("appearance");
             }
             if fields
                 .get("while_playing")
-                .is_some_and(|w| serde_json::from_value::<WhilePlaying>(w.clone()).is_err())
+                .is_some_and(|w| WhilePlaying::deserialize(w).is_err())
             {
                 fields.remove("while_playing");
             }
             if fields
                 .get("game_architecture")
-                .is_some_and(|a| serde_json::from_value::<GameArchitecture>(a.clone()).is_err())
+                .is_some_and(|a| GameArchitecture::deserialize(a).is_err())
             {
                 fields.remove("game_architecture");
             }
-            if fields.get("accent").is_some_and(|a| {
-                serde_json::from_value::<crate::themes::Accent>(a.clone()).is_err()
-            }) {
+            if fields
+                .get("accent")
+                .is_some_and(|a| crate::themes::Accent::deserialize(a).is_err())
+            {
                 fields.remove("accent");
             }
             // A glass or blur that isn't a number is the default, not a reason to lose the rest.
@@ -459,8 +569,10 @@ impl Settings {
             drop_bad::<std::path::PathBuf>(fields, "server_dir");
             drop_bad::<Option<bool>>(fields, "install_new_versions");
             drop_bad::<Option<bool>>(fields, "prune_old_versions");
+            drop_bad::<bool>(fields, "show_outdated_versions");
             drop_bad::<Option<usize>>(fields, "keep_versions");
             drop_bad::<Option<bool>>(fields, "desktop_entry");
+            drop_bad::<Option<bool>>(fields, "cli_path");
             drop_bad::<String>(fields, "game_args");
             drop_bad::<Option<String>>(fields, "proxy");
             drop_bad::<bool>(fields, "ping_notice_seen");
@@ -498,9 +610,10 @@ impl Settings {
                 None => {}
             }
             // A language this launcher doesn't have yet follows the system's.
-            if fields.get("language").is_some_and(|l| {
-                serde_json::from_value::<Option<crate::i18n::Language>>(l.clone()).is_err()
-            }) {
+            if fields
+                .get("language")
+                .is_some_and(|l| Option::<crate::i18n::Language>::deserialize(l).is_err())
+            {
                 fields.remove("language");
             }
         }
@@ -511,6 +624,10 @@ impl Settings {
     /// Whether the launcher keeps its entry in the applications menu (Linux).
     pub fn desktop_entry(&self) -> bool {
         self.desktop_entry.unwrap_or(true)
+    }
+    /// Whether the launcher keeps its command line tool on the PATH (macOS).
+    pub fn cli_path(&self) -> bool {
+        self.cli_path.unwrap_or(true)
     }
     /// The window's language: the one picked, else the system's.
     pub fn language(&self) -> crate::i18n::Language {
@@ -639,6 +756,38 @@ mod tests {
         assert!(!with_consents(false, &[]).native_mod_consented("maps", "aaa"));
     }
 
+    /// Legacy detection is by presence, not by value: a `following` written as `null`
+    /// (however the key is spelled) is a new-style file and adopts nothing, while a
+    /// missing one is judged against what is installed.
+    #[test]
+    fn legacy_detection_counts_null_and_escaped_following_as_present() {
+        let tag = "nightly-2026-10-01";
+        let (s, legacy) = Settings::from_saved(r#"{"selected": "nightly-2026-10-01"}"#, || {
+            vec![tag.to_string()]
+        });
+        assert!(legacy);
+        assert_eq!(s.following.as_deref(), Some(tag));
+        for text in [
+            r#"{"selected": "nightly-2026-10-01", "following": null}"#,
+            r#"{"selected": "nightly-2026-10-01", "\u0066ollowing": null}"#,
+            r#"{"selected": "nightly-2026-10-01", "following": "nightly-2026-10-01"}"#,
+        ] {
+            let (s, legacy) = Settings::from_saved(text, || vec![tag.to_string()]);
+            assert!(!legacy, "{text}");
+            assert_eq!(
+                s.following.is_some(),
+                text.contains("\"nightly-2026-10-01\"}"),
+                "{text}"
+            );
+        }
+        for text in ["[]", "[1, 2]", "123", "\"x\"", "{", ""] {
+            assert!(
+                !Settings::from_saved(text, || vec![tag.to_string()]).1,
+                "{text}"
+            );
+        }
+    }
+
     #[test]
     fn grandfathering_on_migration_covers_only_mods_turned_on_under_global_permission() {
         // Granted long ago, nothing recorded yet: the mods turned on at migration are
@@ -665,6 +814,30 @@ mod tests {
         never.grandfather_native_mods(&[("maps".into(), "aaa".into())]);
         assert!(never.native_consents_migrated);
         assert!(!never.native_mod_consented("maps", "aaa"));
+    }
+
+    /// A file this launcher wrote reads straight in and settles as the tolerant path
+    /// settled it; a duplicate key, which the direct read rejects, still falls back to
+    /// that path and keeps the last value.
+    #[test]
+    fn well_formed_settings_round_trip_and_duplicates_fall_back() {
+        let mut settings = with_consents(true, &[("maps", "aaa"), ("hud", "bbb")]);
+        settings.appearance = Appearance::Light;
+        settings
+            .theme_accents
+            .insert("horizon".to_string(), crate::themes::Accent::TEAL);
+        let text = serde_json::to_string(&settings).unwrap();
+        let parsed = Settings::parse(&text);
+        assert_eq!(parsed.appearance, Appearance::Dark);
+        assert_eq!(
+            parsed.theme.as_deref(),
+            Some(crate::themes::TAIGA.id),
+            "a light appearance still settles onto Taiga"
+        );
+        assert_eq!(parsed.native_mod_consents, settings.native_mod_consents);
+        assert_eq!(parsed.theme_accents, settings.theme_accents);
+        let dup = Settings::parse(r#"{"game_args": "--first", "game_args": "--second"}"#);
+        assert_eq!(dup.game_args, "--second");
     }
 
     /// `save` renames its temporary file over `settings.json`: the renamed file, proxy
@@ -706,5 +879,17 @@ mod tests {
             "{}",
             path.display()
         );
+    }
+
+    #[test]
+    fn show_outdated_versions_defaults_off_and_drops_malformed_values() {
+        assert!(!Settings::default().show_outdated_versions);
+        assert!(!Settings::parse("{}").show_outdated_versions);
+        assert!(Settings::parse(r#"{"show_outdated_versions": true}"#).show_outdated_versions);
+        assert!(!Settings::parse(r#"{"show_outdated_versions": false}"#).show_outdated_versions);
+        let parsed =
+            Settings::parse(r#"{"show_outdated_versions": "yes", "install_new_versions": false}"#);
+        assert!(!parsed.show_outdated_versions);
+        assert!(!parsed.auto_install());
     }
 }

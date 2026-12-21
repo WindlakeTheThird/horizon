@@ -71,13 +71,39 @@ fn register(r: &mut dyn Registrar) {
   handler does not run. A handler that panics is disabled: its transaction rolls back, nothing it
   staged is sent, the session closes, and it is not called again.
 
+## Negotiated connection type (`ConnectionType`)
+
+Query whether a peer actually negotiated Horizon's `horizon:payloads` protocol rather than
+inferring capabilities from the self-declared `minecraft:brand` string (`PlayerRef::client_brand`):
+
+- **`PlayerRef::connection_type(host) -> Option<ConnectionType>`** (server): `Some(ConnectionType::Horizon)` only when `horizon:payloads` negotiation ran and matched, `Some(ConnectionType::Other)` when the peer did not negotiate, and `None` on a client, for a stale/offline player, or for a connectionless fake player. Available in `player_leaving`, but not in `player_logged_out` after removal from the online list; cleared while reconfiguring.
+- **`ClientHost::server_connection_type() -> Option<ConnectionType>`** (client): `None` when disconnected or before configuration negotiation finishes; `Some(ConnectionType::Horizon)` or `Some(ConnectionType::Other)` once negotiation completes.
+- **`IPayloadContext::connection_type() -> ConnectionType`** (both sides, main and network threads, configuration and play): the negotiated connection type for the receiving connection.
+
+## Bundled clientbound play payloads (`PayloadBundle`)
+
+Use `PayloadBundle` to queue multiple clientbound play payloads (typed via `push(&token, &value)`
+or raw via `push_raw(id, bytes)`) and send them atomically inside one vanilla `BundleDelimiter`
+pair so the client handles them in order without interleaving:
+
+- **Single and group sends:** `send(host, player)`, `send_to_all(host)`, `send_in_level(host, level)`,
+  `send_near(host, level, center, radius, exclude)`, `send_tracking_chunk(host, chunk)`, and
+  `send_tracking_entity(host, entity)`. A `PayloadBundle` is reusable across targets and sends.
+- **Direct raw host calls:** `PlayerRef::send_bundled_payloads(host, &entries)` and
+  `ServerHost::players_send_bundled_payloads(&players, &entries)`.
+- **Limits and atomicity:** If the target protocol would drop a packet, the whole bundle is refused with `DroppableInBundle`. Empty bundles are allowed and emit an empty vanilla bundle. Bundles
+  with more than `PAYLOAD_BUNDLE_LIMIT` (4,096) entries fail with `PayloadSendError::BundleTooLarge`.
+  Every entry's token, declaration, negotiation, direction, size, and framing checks run before any
+  budget is reserved; a bundle is never sent in part, and aborting the root transaction publishes
+  nothing.
+
 ## Raw play packets
 
-On the server, `host.player_send_packet(player, ClientboundPlayPacket::new(id, body))` sends one clientbound play packet to one player as it is: `body` is the vanilla packet body, without the packet id, length prefix or compression framing. The body must decode whole as the named packet, or the call returns `Result<(), SendPacketError>` with `InvalidBody` and nothing is sent. `UnknownPacket` names a packet that is not clientbound play, `PayloadTooLarge` a custom payload past vanilla's limit, and `NotConnected` a stale, offline or fake player and any call from a client. Nothing on the server changes; a custom payload on a `horizon:` channel is refused.
+On the server, `host.player_send_packet(player, ClientboundPlayPacket::new(id, body))` sends one clientbound play packet to one player as it is: `body` is the vanilla packet body, without the packet id, length prefix or compression framing. The body must decode whole as the named packet, or the call returns `Result<(), SendPacketError>` with `InvalidBody` and nothing is sent. `UnknownPacket` names a packet that is not clientbound play, `PayloadTooLarge` a custom payload past vanilla's limit, and `NotConnected` a stale, offline or fake player and any call from a client. Nothing on the server changes; a custom payload on a `horizon:` channel is refused. `host.player_send_packets(player, packets, bundle)` sends a list in order after validating the whole list, so a refused packet sends none of it; only presentation packets are allowed (entities, sounds, particles, text and titles, Tab-list, teams, objectives and scores, boss bars, time, maps, waypoints, block updates and events), and connection or gameplay transitions and custom payloads stay behind their existing APIs. With `bundle`, two or more packets go between bundle delimiters, up to vanilla's 4096-packet bundle limit; the delimiters carry no same-frame promise.
 
 `Hooks::serverbound_packet` is the other direction on the server: a `ServerboundPacketEvent` with the sender's `player` (UUID) and the same read-only `ClientPacket` view `client_packet_send` gives a client mod, the packet's protocol type id and, for a custom payload, its channel and bytes. It is heard for each play packet a player's client sent, in order, before the server handles it (movement, digging, placing, the end of the client tick, pongs). Return `Flow::Cancel` and the packet is dropped as if it had never arrived; nothing is rewritten and no decoded field is exposed, so a mod reads state through the host and uses the id for what it counts or filters. The packet is held at the head of the player's queue while the mods rule on it, in the same tick, and the player's later packets wait behind it. With no listener nothing is held; with one, every packet of every player costs one view and one pause of that player's turn. Not heard: a custom payload on a channel a mod registered (it goes to its handler) and the acknowledgements read while a player is frozen in a handover.
 
 `Hooks::serverbound_packet_body` is heard right after it, for the same packet, and only when a mod listens: a `ServerboundPacketBodyEvent` with the sender's `player` (UUID), the same `packet` view `serverbound_packet` gets and `body`, the packet's bytes after its id in the wire format of the version the server speaks. Return `Flow::Cancel` to drop the packet, or edit `body` and the server handles the changed packet under the same id (bytes that no longer decode as that packet drop it). A packet `serverbound_packet` cancelled never reaches it. It costs one copy of the body per packet.
 
-`Hooks::server_packet` is the same moment for what the server sends: a `ServerPacketEvent` with the receiver's `player` (UUID), the `packet_id`, the `packet` view and `body`, the bytes after the id, for each play packet sent to a player, in order. `Flow::Cancel` drops the packet; editing `body` sends the changed packet under the same id. A mod names the ids it wants with `watch_outgoing_packets`; other packets are sent at once. The first watched packet a player is sent holds that player's packets until the end of the tick, so order is kept, and they are ruled on then. With nothing watched a packet costs one flag read. Not heard: the connection's own packets (keep-alives, the configuration phase, disconnects) and packets a mod sends to the player while it rules.
+`Hooks::server_packet` is the same moment for what the server sends: a `ServerPacketEvent` with the receiver's `player` (UUID), the `packet_id`, the `packet` view and `body`, the bytes after the id, for each play packet sent to a player, in order. `Flow::Cancel` drops the packet; editing `body` sends the changed packet under the same id. A mod names the ids it wants with `watch_outgoing_packets`; other packets are sent at once. The first watched packet a player is sent holds that player's packets until the end of the tick, so order is kept, and they are ruled on then. With nothing watched a packet costs one flag read. Not heard: the connection's own packets (keep-alives, the configuration phase, disconnects), packets a mod sends to the player while it rules, and outbound packets captured directly by the dedicated server's console-only virtual operator (`[virtual_operator]`).
 

@@ -21,6 +21,7 @@ impl Game<'_> {
         &mut self,
         center: [f64; 3],
         radius: f32,
+        tnt_owner: Option<u128>,
         blocks: &mut Vec<[i32; 3]>,
     ) {
         // `ServerExplosion.hurtEntities` fires it only for a radius of at least 0.00001.
@@ -41,7 +42,7 @@ impl Game<'_> {
         entities.retain(|entity| Some(entity.id()) != source);
         self.append_blast_specials(&mut entities, source, min, max);
         let dimension = self.dim.id();
-        self.native_explosion_detonate(dimension, center, blocks, &mut entities);
+        self.native_explosion_detonate(dimension, center, tnt_owner, blocks, &mut entities);
         // The walks follow the list: one a listener added is walked as any
         // other, so a handle that names nothing real is refused here, and a
         // repeated id is taken once (`getEntities` lists an entity once).
@@ -52,10 +53,10 @@ impl Game<'_> {
         self.combat.blast_hit_list = Some(entities.iter().map(|entity| entity.id()).collect());
     }
 
-    /// The four entity kinds the entity-list walk misses: item frames,
-    /// paintings, cushions and end crystals. Appended after it, in their
-    /// storage order, those whose box meets the blast's box
-    /// (`Level.getEntities`), the exploding source excluded with the rest.
+    /// The two entity kinds `level_entities_in` still misses: cushions and
+    /// end crystals. Appended after it, in their storage order, those whose
+    /// box meets the blast's box (`Level.getEntities`), the exploding source
+    /// excluded with the rest.
     fn append_blast_specials(
         &self,
         entities: &mut Vec<EntityRef>,
@@ -72,14 +73,6 @@ impl Game<'_> {
                 entities.push(EntityRef::new(epoch, id));
             }
         };
-        for frame in self.item_frames.iter() {
-            let (lo, hi) = frame.bounds();
-            listed(frame.id, lo, hi, entities);
-        }
-        for painting in self.paintings.iter() {
-            let (lo, hi) = painting.bounds();
-            listed(painting.id, lo, hi, entities);
-        }
         for cushion in self.cushions.iter() {
             let (lo, hi) = cushion.bounds();
             listed(cushion.id, lo, hi, entities);
@@ -105,55 +98,12 @@ impl Game<'_> {
     /// the dragon and its parts, hooks, players) answer None: their own
     /// passes and the player walk read the list for them.
     pub(in crate::game) fn blast_handle(&self, id: u32) -> Option<EntityHandle> {
-        // The resident table names the list and the join search finds the place, so a blast that lists
-        // thousands of entities does not scan the storages for each of them. The table's answer is one the scan
-        // below would give (ids are unique), and a table that cannot say falls through to it.
-        if let Some(handle) = self.indexed_walk_entity(id) {
-            return Some(handle);
-        }
-        if let Some(i) = self.mobs.iter().position(|m| m.id == id) {
-            return Some(EntityHandle::Mob(i));
-        }
-        if let Some(i) = self.dropped.iter().position(|m| m.id == id) {
-            return Some(EntityHandle::Item(i));
-        }
-        if let Some(i) = self.boats.iter().position(|m| m.id == id) {
-            return Some(EntityHandle::Boat(i));
-        }
-        if let Some(i) = self.carts.iter().position(|m| m.id == id) {
-            return Some(EntityHandle::Cart(i));
-        }
-        if let Some(i) = self.armor_stands.iter().position(|m| m.id == id) {
-            return Some(EntityHandle::ArmorStand(i));
-        }
-        if let Some(i) = self.tnts.iter().position(|m| m.id == id) {
-            return Some(EntityHandle::Tnt(i));
-        }
-        if let Some(i) = self.falling.iter().position(|m| m.id == id) {
-            return Some(EntityHandle::Falling(i));
-        }
-        if let Some(i) = self.orbs.iter().position(|m| m.id == id) {
-            return Some(EntityHandle::Orb(i));
-        }
-        if let Some(i) = self.creatures.projectiles.iter().position(|m| m.id == id) {
-            return Some(EntityHandle::Projectile(i));
-        }
-        if let Some(i) = self.rockets.iter().position(|m| m.id == id) {
-            return Some(EntityHandle::Rocket(i));
-        }
-        if let Some(i) = self.tridents.iter().position(|m| m.id == id) {
-            return Some(EntityHandle::Trident(i));
-        }
-        if let Some(i) = self
-            .resident_entities
-            .general
-            .rows
-            .iter()
-            .position(|m| m.id == id)
-        {
-            return Some(EntityHandle::General(i));
-        }
-        None
+        self.indexed_walk_entity(id).or_else(|| {
+            super::resident_state::ResidentEntities::walk_handle(
+                super::entity::entity_lists_of!(self),
+                id,
+            )
+        })
     }
 }
 
@@ -210,6 +160,80 @@ mod tests {
 
     fn health_of(game: &crate::game::Game<'_>, id: u32) -> f32 {
         game.mobs.iter().find(|m| m.id == id).unwrap().health
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn only_player_primed_tnt_reports_a_player_uuid() {
+        use horizon_client::arrows::{ArrowEvent, BlockReaction};
+        use horizon_client::mobs::Who;
+        use horizon_core::position::BlockPos;
+
+        struct Owners(Arc<Mutex<Vec<Option<u128>>>>);
+        #[mod_api::__subscriptions]
+        impl Hooks for Owners {
+            fn explosion_detonate(
+                &self,
+                _: &mut dyn ServerHost,
+                event: &mut ExplosionDetonateEvent<'_>,
+            ) {
+                self.0.lock().unwrap().push(event.tnt_owner);
+            }
+        }
+
+        let owners = Arc::new(Mutex::new(Vec::new()));
+        let mods = vec![mod_api::ModEntry::new(
+            "owners",
+            Box::new(Owners(owners.clone())),
+        )];
+        mod_platform::testing::with_mods(mods.into(), || {
+            with_game(|game| {
+                game.level.player_uuid = Some([1, 2, 3, -1]);
+                game.lan_acting = Some(7);
+                game.lan_acting_uuid = Some(123);
+                game.arrow_event(
+                    Vec3::ZERO,
+                    ArrowEvent::Block {
+                        pos: BlockPos::new(0, 1, 0),
+                        reaction: BlockReaction::PrimeTnt,
+                        owner: Some(Who::Mob(900)),
+                        guest: Some(7),
+                    },
+                );
+                game.lan_acting = None;
+                game.lan_acting_uuid = None;
+                game.options.dedicated = Some(Vec::new());
+                let source = game.entity(game.tnts[0].id).unwrap();
+                let level = game.level("minecraft:overworld").unwrap();
+                game.level_explosion_destroy_blocks(
+                    level,
+                    &[],
+                    Some(source),
+                    [0.0, 1.0, 0.0],
+                    1.0,
+                    false,
+                    mod_api::ExplosionInteraction::Block,
+                )
+                .unwrap();
+                game.explode_primed_tnt(0).unwrap();
+                for owner in [Some(Who::Player), None, Some(Who::Mob(900))] {
+                    game.add_primed_tnt(BlockPos::new(0, 1, 0), 0.0, 1, owner, None);
+                    game.explode_primed_tnt(0).unwrap();
+                }
+                explode(game);
+            });
+        });
+        assert_eq!(
+            *owners.lock().unwrap(),
+            [
+                Some(123),
+                Some(123),
+                Some(0x00000001_00000002_00000003_ffffffff),
+                None,
+                None,
+                None
+            ]
+        );
     }
 
     #[test]
@@ -435,7 +459,7 @@ mod tests {
                 zombie(game, SPARED, -2.0);
                 // The outer blast lists its entities and spares the zombie.
                 let mut blocks = Vec::new();
-                game.explosion_detonate([0.0, 1.0, 0.0], 3.0, &mut blocks);
+                game.explosion_detonate([0.0, 1.0, 0.0], 3.0, None, &mut blocks);
                 assert!(
                     game.combat.blast_hit_list.is_some(),
                     "the outer list is set"
@@ -567,7 +591,7 @@ mod tests {
                         rotation: [0.0, 0.0],
                     });
                 }
-                game.explosion_detonate([0.0, 1.0, 0.0], 3.0, &mut Vec::new());
+                game.explosion_detonate([0.0, 1.0, 0.0], 3.0, None, &mut Vec::new());
                 let listed = game.combat.blast_hit_list.as_ref().unwrap();
                 assert!(!listed.contains(&940));
                 assert!(listed.contains(&941));
@@ -658,6 +682,7 @@ mod tests {
             check_interval: 0,
             custom_name: None,
             random: horizon_core::random::EntityRandom::own(LegacyRandom::new(1)),
+            size_answer: None,
         });
         game.paintings.push(Painting {
             attachment_lifetime: Default::default(),
@@ -669,6 +694,7 @@ mod tests {
             width: 1,
             height: 1,
             check_interval: 0,
+            size_answer: None,
         });
         game.cushions.push(Cushion {
             attachment_lifetime: Default::default(),
@@ -680,6 +706,7 @@ mod tests {
             color: 0,
             check_interval: 0,
             custom_name: None,
+            size_answer: None,
         });
         game.crystals.push(crate::game::dragon::Crystal {
             attachment_lifetime: Default::default(),

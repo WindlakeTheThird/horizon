@@ -209,26 +209,63 @@ impl Game<'_> {
                         continue;
                     }
                     let facts = self.res.facts();
-                    let Some(world) = self.remote.as_mut().and_then(|r| r.viewed.get_mut(level))
-                    else {
+                    let Some(remote) = self.remote.as_mut() else {
+                        return Ok(());
+                    };
+                    let builtin = &remote.builtin;
+                    let Some(world) = remote.viewed.get_mut(level) else {
                         return Ok(());
                     };
                     // The codec read each one exactly already.
                     let packet =
                         C::decode(id, body).map_err(|_| ViewedLevelsError::MalformedPacket(id))?;
+                    if let C::BlockEvent(p) = packet {
+                        let [x, y, z] = p.pos;
+                        let state = world.world.block(x, y, z);
+                        if p.b0 == 1
+                            && matches!(
+                                self.be_anims.ticker(state.0),
+                                Some(horizon_client::block_entity_anim::Ticker::Shulker { .. })
+                            )
+                            && builtin
+                                .get("minecraft:block")
+                                .and_then(|blocks| blocks.name(p.block))
+                                == Some(&*facts.get(state).name)
+                        {
+                            world
+                                .world
+                                .shulkers
+                                .entry(p.pos)
+                                .or_default()
+                                .trigger_event(1, i32::from(p.b1));
+                        }
+                        continue;
+                    }
                     if let C::BlockEntityData(p) = packet {
                         let [x, y, z] = p.pos;
-                        let entity_block = block_entity_block(facts, world.world.block(x, y, z));
-                        world.block_entity_data(p, entity_block);
+                        let state = world.world.block(x, y, z);
+                        let entity_block = block_entity_block(facts, state);
+                        let block_name = &facts.get(state).name;
+                        let kind_name = builtin
+                            .get("minecraft:block_entity_type")
+                            .and_then(|ids| ids.name(p.kind));
+                        world.block_entity_data(p, entity_block, block_name, kind_name);
                         continue;
                     }
                     for (pos, state) in other_blocks(facts, &world.world, &packet) {
                         world.forget_block_entity(pos);
                         if block_entity_block(facts, state) {
-                            world.placed_block_entity(pos);
+                            world.placed_block_entity(pos, &facts.get(state).name);
                         }
                     }
+                    let chunk_column = match &packet {
+                        C::LevelChunkWithLight(p) => Some((p.x, p.z)),
+                        _ => None,
+                    };
                     world.apply(packet)?;
+                    if let Some(column) = chunk_column {
+                        world.install_chunk_mod_block_entities(column, facts, builtin);
+                    }
                 }
                 Ok(())
             }
@@ -289,14 +326,14 @@ impl Game<'_> {
         if spawn.dimension == r.level {
             return Err(RouteError::OwnLevel(slot));
         }
-        let format = r.level_format(spawn, self.res.environment());
+        let format = r.terrain_format(spawn);
         let default_clock = default_clock(r, &format.dimension);
         let facts = format.facts.clone().unwrap_or_else(|| {
             let key = horizon_core::LevelKey::parse(&spawn.dimension)
                 .unwrap_or(horizon_core::LevelKey::OVERWORLD);
             std::sync::Arc::new(DimensionFacts::of_builtin_level(key).clone())
         });
-        let mut world = World::new(air, spawn.seed);
+        let mut world = World::new(air, r.session.biome_seed().unwrap_or(0));
         world.shape = format.shape;
         world.fast_lava = facts.fast_lava;
         world.infiniburn = Some(self.resolve_level_infiniburn(&facts));

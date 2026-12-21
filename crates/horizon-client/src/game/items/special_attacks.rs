@@ -29,6 +29,10 @@ impl Game<'_> {
         if !self.before_block(d) || self.mob_hit().is_some_and(|m| m.1 < d) {
             return false;
         }
+        self.strike_dragon(id)
+    }
+
+    pub(super) fn strike_dragon(&mut self, id: u32) -> bool {
         // A dragon part is no LivingEntity: `canCriticalAttack` is false.
         let ((amount, scale, _, _), admitted) = self.melee_damage_with_admission(
             "minecraft:ender_dragon",
@@ -56,10 +60,19 @@ impl Game<'_> {
                 .dragon
                 .as_ref()
                 .map(|d| [d.position.x, d.position.y, d.position.z]);
-            let (knockback, _) =
-                self.extra_knockback("minecraft:ender_dragon", origin, scale);
+            let (knockback, _) = self.extra_knockback("minecraft:ender_dragon", origin, scale);
             self.attack_effects(area, sweep, None, false, super::mace::Spared::Nothing, None);
+            self.set_player_hurt_target(None);
             self.post_attack_dragon_burst();
+            // `itemAttackInteraction` on the part's parent dragon: the
+            // post-attack effects run first, then `postHurtEnemy` wears the
+            // weapon. A crystal is no LivingEntity, so destroying one never
+            // wears it.
+            if id < super::dragon::CRYSTAL_IDS
+                && let Some(stack) = self.held().cloned()
+            {
+                self.weapon_wear(&stack);
+            }
             self.special_attack_slowdown(knockback);
             self.special_attack_exhaustion();
         }
@@ -74,6 +87,10 @@ impl Game<'_> {
         if !self.before_block(d) || self.mob_hit().is_some_and(|m| m.1 < d) {
             return false;
         }
+        self.strike_cart(i)
+    }
+
+    pub(super) fn strike_cart(&mut self, i: usize) -> bool {
         let burning = self
             .held()
             .is_some_and(|s| s.enchantment_level("minecraft:fire_aspect") > 0);
@@ -107,6 +124,7 @@ impl Game<'_> {
         ) && self.hurt_cart_result(i, damage, self.creative, burning, CartHit::player())
             && damage > 0.0
         {
+            self.set_player_hurt_target(None);
             let (knockback, _) = self.extra_knockback(
                 kind,
                 Some([victim.x, victim.y, victim.z]),

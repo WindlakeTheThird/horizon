@@ -1,6 +1,6 @@
 # Hosting a Horizon server: design
 
-Horizon's dedicated server should be the easiest and lightest Minecraft 26.3 server to host. It should be one
+Horizon's dedicated server should be the easiest and lightest Minecraft 26.4.1 server to host. It should be one
 small native program with no Java and no Python, one command to install it, one config file, and a CLI, a web
 panel and a control API to manage it. At the same view and simulation distance and with the same players, it
 should beat vanilla, Paper and Fabric + Lithium on TPS/MSPT, RAM, CPU, chunk generation and start time.
@@ -95,6 +95,7 @@ It includes native, wasm and content packages installed in that inventory, in in
 inventory is `{"mods":[]}`. The supervisor's `GET /api/v1/mods` uses this query, never a build-record fallback.
 `memory` answers what `horizon-ctl memory` shows for a game with a window: the resident set, the allocator's
 committed bytes, and the server's parts (chunks, entities, players, chunk send caches, generation).
+`view-center` moves an online player's chunk streaming center for privileged camera automation without moving the player.
 
 **A proxy moving a player between two servers** uses more requests on this endpoint (`lan/arrivals.rs`,
 `game/interface/dedicated/transfer.rs`). They are a built-in module, **off by default**, that the owner turns on in
@@ -130,6 +131,15 @@ run any console command.
 Answers are one JSON line, `{"ok": true, ...}` or `{"error": "..."}`, and a refused request changes nothing. A
 unique id is written as 32 hexadecimal digits with or without dashes in a request, and as lowercase text with
 dashes in an answer (`123e4567-e89b-12d3-a456-426614174000`). A hand-over id is 32 lowercase hexadecimal digits.
+
+`view-center <uuid>` answers that player's chunk streaming center as `{"ok":true,"uuid":"...","chunk":[x,z]}`, or with
+`"chunk": null` when streaming follows the player. `view-center <uuid> X Z` takes world block coordinates, converts them
+to the chunk containing that block, and answers the same object plus `"ok": true`; `view-center <uuid> off` clears it.
+The next server tick sends the client cache centre and streams or forgets chunks around the center as it does around a
+moving player. This changes only chunk tracking and loading: the player entity, entity tracking, mob spawning and
+nearby-player rules still follow the real player, and the center ends at respawn, level change or logout. It is the
+dedicated-control form of the mod API's `PlayerRef::set_view_center`, intended for a co-located privileged camera or
+automation relay; it is not a public browser endpoint.
 
 `transfer-status` is what a proxy reads before it sends players to a server. It names no player and changes nothing:
 
@@ -449,7 +459,7 @@ downloaded on the owner's behalf. `horizon-server` looks for prepared resources 
 
 1. `[engine] resources` in `server.toml`;
 2. `resources/` in the server folder;
-3. `.local/horizon-client/26.3` beside the engine or up to four folders above it: a release folder, the
+3. `.local/horizon-client/26.4.1` beside the engine or up to four folders above it: a release folder, the
    installer's `game-files` (below), or a checkout.
 
 If none is found, `init` says where it looked. Today the owner runs `horizon-prepare --prepare --server-jar
@@ -460,11 +470,11 @@ prepared on their own computer to the server (`scp -r`). Planned wrappers:
   server jar plus their launcher install.
 - **Prepared elsewhere:** `horizon-server import-resources DIR` copies a folder prepared on the owner's own
   computer, for example by the launcher, to a headless machine. It first checks the folder: `horizon-resources.json`
-  is there and names Minecraft 26.3, the derived files match their checksums, and the font and texture folders
+  is there and names Minecraft 26.4.1, the derived files match their checksums, and the font and texture folders
   aren't empty; otherwise it lists what is wrong and changes nothing. It copies next to the destination and
   renames the copy in, so a failure partway keeps the old copy. The destination is the first place the server
   reads: `[engine] resources` when set, else `resources/` in the server folder when it exists or the server
-  wasn't installed by `install.sh`, else the installer's `game-files/horizon-client/26.3` (where the release's
+  wasn't installed by `install.sh`, else the installer's `game-files/horizon-client/26.4.1` (where the release's
   `.local/horizon-client` points). It ends by saying to start or restart the server.
 
 A server-only `prepare` (from `server.jar` alone, without the client jar or a JDK) is the follow-up that
@@ -499,13 +509,13 @@ comes out of the headless-engine work.
 **Docker** (`packaging/server/Dockerfile`, built the same way as the relay's image): a multi-stage build that
 ends on `debian:bookworm-slim` as user `horizon`, with the server build as `horizon-engine`, so the image needs
 no ALSA or udev. It uses volume `/data` for the server folder, takes the owner's prepared game files as a read-only
-mount on `/opt/horizon/.local/horizon-client/26.3`, exposes port `25565/tcp`, and keeps the control API and
+mount on `/opt/horizon/.local/horizon-client/26.4.1`, exposes port `25565/tcp`, and keeps the control API and
 the panel on 127.0.0.1 inside the container: `docker exec <name> horizon-server status|cmd|backup`.
 On the first start, `HORIZON_EULA=true` and `HORIZON_WORLD`, `HORIZON_SEED`, `HORIZON_LEVEL_TYPE`,
 `HORIZON_GENERATOR_SETTINGS`, `HORIZON_PORT`,
 `HORIZON_WHITELIST`, `HORIZON_PLAYERS` and `HORIZON_OP` answer `init`'s questions; without the EULA answer
 the container exits and says why. `docker stop` sends SIGTERM, which saves and stops cleanly (give it
-`--stop-timeout 180`). The image is published only with Ludovic's OK (it's hosted infrastructure).
+`--stop-timeout 180`). The image is published only with the council's OK (it's hosted infrastructure).
 
 **Services.**
 
@@ -626,18 +636,22 @@ refuse. `level-type`, `generator-settings` and `generate-structures` were `[prop
 typed: a file that sets one there and not under `[world]` still starts, the value read as the typed key's. There is no `backups.before_update` setting: an update always backs up the world first (section 7).
 
 - **`[entities]`: villagers that cannot move.** Not vanilla, so off. `villager_lobotomize = true` makes the
-  engine skip the brain of a villager that is *stuck*, and `villager_lobotomize_check_interval = 100` (ticks)
-  is how often each villager is rechecked (staggered by id). The game reads the section itself, and
-  `init` leaves it out until it is set. A villager is stuck when it rides something, or when the cells it can walk to
-  (a free block at its height, down a fall of up to 3, or one block up with room above; beds and slabs count as
-  cells it can step onto) number at most 6 and no door villagers open leads out. So a 1×1 cell, a 1×2 cell with a bed, or a
-  pocket with a workstation are stuck whatever covers the head; a room of 3×3, open ground, or a cell with a door
-  are not; a sleeping villager never is. A stuck villager skips its brain (sensors,
-  behaviours, schedule, gossip spreading, sleep, farming, breeding, panic, point-of-interest searches) and
-  keeps gravity, damage, despawning, trading with its XP and level-ups, and its trades. Its job site
-  stays: while it would work (ticks 2000 to 9000 of the day) it restocks as `WorkAtPoi` does, every 300 ticks with a
-  workstation still there, at most twice a day. When the cell opens, the next recheck gives it its brain
-  back. A villager that was never free does not claim a job site or a bed.
+  engine skip the brain of a villager that is *stuck* and no longer needs it, and
+  `villager_lobotomize_check_interval = 100` (ticks) is how often each villager's movement space is rechecked
+  (staggered by id). The game reads the section itself, and `init` leaves it out until it is set. A villager
+  is stuck when it rides something, or when the cells it can walk to (a free block at its height, down a fall
+  of up to 3, or one block up with room above; beds and slabs count as cells it can step onto) number at most
+  6 and no door villagers open leads out. So a 1×1 cell, a 1×2 cell with a bed, or a pocket with a
+  workstation are stuck whatever covers the head; a room of 3×3, open ground, or a cell with a door are not;
+  a sleeping villager never is. Only an employed, trade-locked (`xp > 0` or level above 1), job-site-holding,
+  non-breeding adult villager has its brain skipped — babies, unemployed or untraded (re-rollable) villagers,
+  villagers with a pending or missing job site, and villagers that can breed or are actively breeding keep
+  their brain even in a small cell or vehicle, so trading-hall job assignment/re-rolling and breeders keep
+  working. A lobotomized villager skips its brain (sensors, behaviours, schedule, gossip spreading, sleep,
+  farming, panic, point-of-interest searches) and keeps gravity, damage, despawning, trading with its XP and
+  level-ups, and its trades. Its job site stays: while it would work (ticks 2000 to 9000 of the day) it
+  restocks as `WorkAtPoi` does, every 300 ticks with a workstation still there, at most twice a day. When the
+  cell opens, the next recheck gives it its brain back.
 - **Entity collision cap (`[entities] max_collisions`).** Off (0) is vanilla. In a crowded pen every mob pushes
   every mob it overlaps each tick, so the work grows with the square of the crowd (about 8 ms a tick on a
   79-player server with crowded chicken farms). `max_collisions = N` (not in the file until you add it) makes a
@@ -688,6 +702,42 @@ typed: a file that sets one there and not under `[world]` still starts, the valu
   [entities]
   despawn_range_hard = 80
   despawn_range_soft = 28
+  ```
+- **Chunk loading and duplication toggles (`[exploits]`).** Every key defaults to `false`. Restart the
+  server to apply changes.
+  - `disable_vanilla_chunk_loaders` keeps portal, End gateway and ender pearl destinations loaded for
+    travel without granting block or entity ticks. This applies to saved portal tickets too. Snowballs
+    expire at an inactive exit to prevent a backlog of golem shots. Players, forced chunks, mod tickets
+    and the dragon fight can still simulate the area.
+    During a rolling upgrade with an older supervisor, set the boolean in `[properties]` until the
+    upgraded supervisor starts. It moves the setting to `[exploits]`, where an explicit value takes precedence.
+  - `disable_rail_duplication = false` — when `true`, if a piston move breaks and drops a rail (`rail`,
+    `powered_rail`, `detector_rail`, `activator_rail`) mid-push, Horizon cancels the duplicate moving-piston copy so
+    total rail count stays conserved.
+  - `disable_carpet_duplication = false` — when `true`, if a piston move breaks and drops a carpet (wool, moss, or
+    pale moss carpet) mid-push, Horizon cancels the duplicate moving-piston copy so total carpet count stays
+    conserved.
+  - `disable_gravity_block_duplication = false` — when `true`, a falling block (sand, gravel, concrete powder,
+    anvil, dragon egg) that teleports through an End portal does not also run the source dimension's final
+    placement/drop branch (`FallingBlockEntity.forceTickAfterTeleportToDuplicate`), so it transfers once without
+    duplicating across dimensions.
+  - `disable_tnt_duplication = false` — when `true`, if a piston move primes and removes a BUD-powered TNT block
+    mid-push, Horizon cancels the duplicate moving-piston copy so the TNT block is not preserved alongside the primed
+    TNT entity. Normal TNT priming and pushing unprimed TNT remain unaffected.
+
+  (The legacy 1.21 tripwire string duper, MC-59471, was already patched by Mojang in 1.21.2 and does not exist in
+  26.3 or Horizon.)
+
+  SMP preset that disables item dupers while keeping TNT entity dupers enabled (add `disable_tnt_duplication = true`
+  to disable TNT dupers too):
+
+  ```toml
+  [exploits]
+  disable_rail_duplication = true
+  disable_carpet_duplication = true
+  disable_gravity_block_duplication = true
+  # disable_tnt_duplication = true
+  # disable_vanilla_chunk_loaders = true
   ```
 - **Import.** `horizon-server init` in a folder with a `server.properties`, or `horizon-server import
   server.properties`, reads it with vanilla's own parser (`ServerProperties`). Keys with typed fields go into

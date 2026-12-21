@@ -79,6 +79,15 @@ fn duration(seconds: f64) -> String {
 }
 
 impl Game<'_> {
+    /// The command source can be in a different level from the running task.
+    fn release_pregen_band(&mut self, dim: Dim) {
+        if self.dim == dim {
+            self.streaming.set_band(None);
+        } else if let Some(streaming) = self.levels.parked_streaming_of_mut(dim.id()) {
+            streaming.set_band(None);
+        }
+    }
+
     pub(super) fn cmd_pregen(&mut self, id: &str, ctx: &Context) -> R<i32> {
         match id {
             "pregen.start" => {
@@ -138,8 +147,8 @@ impl Game<'_> {
                     }
                 }
                 let (progress, dim) = (task.progress(), task.dim);
-                if pause && self.dim == dim {
-                    self.streaming.set_band(None);
+                if pause {
+                    self.release_pregen_band(dim);
                 }
                 self.feedback(
                     Text::literal(if pause { "Paused. " } else { "Continuing. " }).append(progress),
@@ -152,9 +161,7 @@ impl Game<'_> {
                     .pregen
                     .take()
                     .ok_or_else(|| failure("No pregeneration is running"))?;
-                if self.dim == task.dim {
-                    self.streaming.set_band(None);
-                }
+                self.release_pregen_band(task.dim);
                 self.feedback(Text::literal("Cancelled. ").append(task.progress()));
                 Ok(task.pregen.done as i32)
             }
@@ -251,10 +258,18 @@ impl Game<'_> {
         // (`MinecraftServer.waitUntilNextTick`): once a tick, a few jobs per
         // worker (`schedule_generation`) capped joining a world at about 120
         // columns a second with two workers, the workers idle most of the
-        // time. Not while a respawn search waits for a chunk: its area is
-        // only asked for by the tick's own `update_world`.
-        // A viewed area's chunks (arismoko/horizon#3716) as the forced ones.
-        let players = !paused && self.spawn_wait.is_empty();
+        // time. Keep the spawn search's requests in every pass, including
+        // the next tick's update. Otherwise the first pass consumes them
+        // and the second can evict chunks a joining player still needs.
+        let areas = self.streaming.extra.len();
+        let mut waiting = std::mem::take(&mut self.spawn_wait);
+        self.streaming.extra.extend(
+            waiting
+                .iter()
+                .filter(|(dim, _)| *dim == self.dim)
+                .map(|(_, chunk)| (*chunk, 0)),
+        );
+        let players = !paused;
         let viewed = self.viewed_level(self.dim).is_some();
         while self.pregen_runs_here()
             || ((players || viewed || !self.streaming.forced.is_empty()) && self.streaming.busy())
@@ -267,6 +282,9 @@ impl Game<'_> {
                 .wait((until - now).min(Duration::from_millis(5)));
             self.update_world();
         }
+        self.streaming.extra.truncate(areas);
+        waiting.append(&mut self.spawn_wait);
+        self.spawn_wait = waiting;
     }
 
     /// The console and the player who started the task get the progress.

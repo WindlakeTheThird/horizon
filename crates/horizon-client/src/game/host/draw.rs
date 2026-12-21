@@ -79,6 +79,11 @@ impl DrawContext for GameDrawContext<'_, '_> {
         self.game
             .native_fill_gradient(&mut *self.surface, rect, top, bottom)
     }
+    fn triangles(&mut self, triangles: &[[GuiVertex; 3]]) {
+        let translation = self.translation();
+        self.game
+            .native_triangles(&mut *self.surface, triangles, translation)
+    }
     fn sprite(&mut self, name: &str, src: [f32; 4], dst: [f32; 4], tint: Option<u32>) -> bool {
         let dst = self.translated_rect(dst);
         self.game
@@ -227,6 +232,19 @@ impl DrawContext for GameDrawContext<'_, '_> {
         let rect = self.translated_rect(rect);
         self.clips.push(self.surface, rect)
     }
+    fn request_cursor(&mut self, shape: CursorShape) {
+        use horizon_client::widgets::{Cursor, request_cursor};
+        request_cursor(match shape {
+            CursorShape::Ibeam => Cursor::Ibeam,
+            CursorShape::Crosshair => Cursor::Crosshair,
+            CursorShape::PointingHand => Cursor::PointingHand,
+            CursorShape::ResizeNs => Cursor::ResizeNs,
+            CursorShape::ResizeEw => Cursor::ResizeEw,
+            CursorShape::ResizeAll => Cursor::ResizeAll,
+            CursorShape::NotAllowed => Cursor::NotAllowed,
+            _ => Cursor::Arrow,
+        });
+    }
     fn pop_clip(&mut self) -> Result<(), GuiClipRefusal> {
         self.clips.pop(self.surface)
     }
@@ -275,6 +293,23 @@ impl DrawContext for GameDrawContext<'_, '_> {
         self.game
             .native_gui_draw_item_with(&mut *self.surface, &stack, at, text)
     }
+    fn gui_draw_item_tinted(
+        &mut self,
+        stack: &ItemStack,
+        at: [f32; 2],
+        text: Option<&str>,
+        argb: u32,
+    ) {
+        if argb >> 24 == 0 {
+            return;
+        }
+        let Ok(stack) = crate::game::api_values::stack_value(stack) else {
+            return;
+        };
+        let at = self.translated_at(at);
+        self.game
+            .native_gui_draw_item_tinted(&mut *self.surface, &stack, at, text, argb)
+    }
     fn widget_button(
         &mut self,
         rect: [f32; 4],
@@ -294,6 +329,9 @@ impl DrawContext for GameDrawContext<'_, '_> {
     ) -> Result<(), mod_api::text::TextFormError> {
         let label = label.try_into_engine(&())?;
         let rect = self.translated_rect(rect);
+        let [x, y, w, h] = rect;
+        let clipped = !self.clips.contains([x + w / 2.0, y + h / 2.0]);
+        let mark = clipped.then(horizon_client::widgets::frame_mark);
         self.game.native_widget_button(
             &mut *self.surface,
             rect,
@@ -302,13 +340,16 @@ impl DrawContext for GameDrawContext<'_, '_> {
             highlighted,
             sprites,
         );
+        // The scissor already clips the paint. Also remove the labelled
+        // button so a hidden row cannot reappear as a controller button.
+        if let Some(mark) = mark {
+            horizon_client::widgets::clip_frame(mark, 0.0, 0.0);
+        }
         Ok(())
     }
     fn widget_text_field(&mut self, field: &TextFieldView) -> TextFieldLayout {
         let rect = self.translated_rect(field.rect);
-        let inside_clip = self
-            .clips
-            .contains([self.game.cursor.0, self.game.cursor.1]);
+        let inside_clip = self.clips.contains(self.game.cursor.pixel().into());
         self.game
             .native_widget_text_field(&mut *self.surface, field, rect, inside_clip)
     }
@@ -363,6 +404,45 @@ impl DrawContext for GameDrawContext<'_, '_> {
         self.game
             .native_input_glyph_draw(&mut *self.surface, glyph, at, argb)
     }
+    fn focus_target(&mut self, rect: [f32; 4], kind: FocusKind) -> bool {
+        use horizon_client::widgets::{self, Kind};
+        let [dx, _] = self.translation();
+        let rect = self.translated_rect(rect);
+        let kind = match kind {
+            FocusKind::Slider { value, track } => FocusKind::Slider {
+                value,
+                track: [track[0] + dx, track[1]],
+            },
+            other => other,
+        };
+        let Some(kind) = mod_api::__private::game::checked_focus_target(rect, kind) else {
+            return false;
+        };
+        let [x, y, w, h] = rect;
+        if !self.clips.contains([x + w / 2.0, y + h / 2.0]) {
+            return false;
+        }
+        let kind = match kind {
+            FocusKind::Slider { value, track } => Kind::Slider { value, track },
+            FocusKind::Row => Kind::Row,
+            FocusKind::Tab { selected } => Kind::Tab(selected),
+            _ => return false,
+        };
+        let before = widgets::targets_mark();
+        widgets::target_as(rect, kind);
+        widgets::targets_mark() > before
+    }
+    fn scroll_area(&mut self, rect: [f32; 4], amount: f32, max: f32) -> bool {
+        let rect = self.translated_rect(rect);
+        let Some(amount) = mod_api::__private::game::checked_scroll_area(rect, amount, max) else {
+            return false;
+        };
+        let [x, y, w, h] = rect;
+        if !self.clips.contains([x + w / 2.0, y + h / 2.0]) {
+            return false;
+        }
+        horizon_client::widgets::try_scroll_area(rect, amount, max)
+    }
 }
 /// [`BlockEntityDrawContext`] on the game's `crate::game::native_block_entity_draw::BlockEntityDraw`.
 pub(crate) struct GameBlockEntityDrawContext<'a, 'g> {
@@ -400,6 +480,9 @@ impl BlockEntityDrawContext for GameBlockEntityDrawContext<'_, '_> {
     fn partial(&self) -> f32 {
         self.game.native_draw_partial(&*self.surface)
     }
+    fn entity_transform(&self) -> Option<mod_api::EntityTransform> {
+        self.game.native_draw_entity_transform(&*self.surface)
+    }
     fn game_time(&self) -> i64 {
         self.game.native_draw_game_time(&*self.surface)
     }
@@ -415,6 +498,9 @@ impl BlockEntityDrawContext for GameBlockEntityDrawContext<'_, '_> {
     fn set_glint(&mut self, glint: bool) {
         self.game.native_draw_set_glint(&mut *self.surface, glint)
     }
+    fn set_shade(&mut self, shade: bool) {
+        self.game.native_draw_set_shade(&mut *self.surface, shade)
+    }
     fn unlit(&mut self, on: bool) {
         self.game.native_draw_unlit(&mut *self.surface, on)
     }
@@ -424,6 +510,16 @@ impl BlockEntityDrawContext for GameBlockEntityDrawContext<'_, '_> {
     fn quad(&mut self, sprite: &str, corners: [[f32; 3]; 4], uv: [f32; 4], tint: u32) -> bool {
         self.game
             .native_draw_quad(&mut *self.surface, sprite, corners, uv, tint)
+    }
+    fn textured_quad(
+        &mut self,
+        render_type: RenderTypeRef,
+        corners: [[f32; 3]; 4],
+        uv: [[f32; 2]; 4],
+        tint: u32,
+    ) -> bool {
+        self.game
+            .native_draw_textured_quad(&mut *self.surface, render_type, corners, uv, tint)
     }
     fn cube(
         &mut self,
@@ -442,6 +538,10 @@ impl BlockEntityDrawContext for GameBlockEntityDrawContext<'_, '_> {
         self.game
             .native_draw_block(&mut *self.surface, block, properties)
     }
+    fn block_entity(&mut self, state: BlockState, entity: &SceneBlockEntity) -> bool {
+        self.game
+            .native_draw_block_entity(&mut *self.surface, state, entity)
+    }
     fn item(
         &mut self,
         stack: &ItemStack,
@@ -457,6 +557,29 @@ impl BlockEntityDrawContext for GameBlockEntityDrawContext<'_, '_> {
         };
         self.game
             .native_draw_item(&mut *self.surface, &stack, display, owner_yaw, seed)
+    }
+    fn item_tinted(
+        &mut self,
+        stack: &ItemStack,
+        display: ItemDisplayContext,
+        owner_yaw: Option<f32>,
+        seed: i32,
+        argb: u32,
+    ) -> bool {
+        let Ok(stack) = crate::game::api_values::stack_value(stack) else {
+            return false;
+        };
+        let Ok(display) = display.try_into_engine(self.game.items()) else {
+            return false;
+        };
+        self.game.native_draw_item_tinted(
+            &mut *self.surface,
+            &stack,
+            display,
+            owner_yaw,
+            seed,
+            argb,
+        )
     }
     fn spin(&mut self, axis: [f32; 3], pivot: [f32; 3], degrees_per_tick: f32, phase: f32) {
         self.game
@@ -486,8 +609,16 @@ impl BlockEntityDrawContext for GameBlockEntityDrawContext<'_, '_> {
         model: ModelRef,
         options: TerrainModelOptions<'_>,
     ) -> Result<(), TerrainModelError> {
+        self.terrain_model_colored(model, options, u32::MAX)
+    }
+    fn terrain_model_colored(
+        &mut self,
+        model: ModelRef,
+        options: TerrainModelOptions<'_>,
+        color: u32,
+    ) -> Result<(), TerrainModelError> {
         self.game
-            .native_draw_terrain_model(&mut *self.surface, model, options)
+            .native_draw_terrain_model(&mut *self.surface, model, options, color)
     }
     fn text_width(&self, text: &Text) -> Result<f32, mod_api::text::TextFormError> {
         let text = text.try_into_engine(&())?;
@@ -584,6 +715,25 @@ impl WorldDrawContext for GameWorldDrawContext<'_, '_> {
     ) -> Result<(), PipelineDrawError> {
         self.game
             .native_world_draw_pipeline_quads(&mut *self.surface, pipeline, quads)
+    }
+    fn pipeline_screen(&mut self, pipeline: RenderPipelineRef) -> Result<(), PipelineDrawError> {
+        self.game
+            .native_world_draw_pipeline_screen(&mut *self.surface, pipeline)
+    }
+    fn write_pipeline_buffer(
+        &mut self,
+        pipeline: RenderPipelineRef,
+        buffer: u32,
+        offset: u32,
+        bytes: &[u8],
+    ) -> Result<(), PipelineDrawError> {
+        self.game.native_world_draw_write_pipeline_buffer(
+            &mut *self.surface,
+            pipeline,
+            buffer,
+            offset,
+            bytes,
+        )
     }
     fn usage(&self) -> WorldDrawUsage {
         self.game.native_world_draw_usage(&*self.surface)

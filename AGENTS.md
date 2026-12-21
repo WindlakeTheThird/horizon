@@ -1,6 +1,6 @@
 # Horizon
 
-Minecraft: Java Edition 26.3 in Rust (wgpu). Vanilla is the spec; internal perf changes stay vanilla-compatible ([CONTRIBUTING.md](CONTRIBUTING.md#when-it-doesnt-have-to-be-11)).
+Minecraft: Java Edition 26.4.1 in Rust (wgpu). Vanilla is the spec; internal perf changes stay vanilla-compatible ([CONTRIBUTING.md](CONTRIBUTING.md#when-it-doesnt-have-to-be-11)).
 Crates, file map, `Game` layout, and server-thread details: [docs/architecture.md](docs/architecture.md).
 
 ## Rules
@@ -17,8 +17,8 @@ Crates, file map, `Game` layout, and server-thread details: [docs/architecture.m
 - **Machine translations stay unreviewed:** `tools/lang_review/` is human-verified only; never run `lang_coverage.py --mark-reviewed` on machine text ([docs/translations.md](docs/translations.md)).
 - **Controllers:** draw controls with registering helpers (`ui::button`, `settings_shell::foot_button`), never paint-only `graphics_style::button` or `screen_draw::button`; register the whole screen (partial registration ends crosshair).
 - **HDR passes:** passes reading, filtering, or redrawing the world image (upscaling, AA, sharpening, frame gen, post, captures) must follow [docs/hdr-passes.md](docs/hdr-passes.md).
-
 - **Tabular figures for live numbers.** In `launcher/`, apply `glass_ui::tabular` to updating percentages, timers and counts so surrounding text doesn't jitter ([docs/design-system.md](docs/design-system.md)).
+- **Governance ([GOVERNANCE.md](GOVERNANCE.md)):** Decisions on policy, licences, releases, and CODEOWNERS belong to the council of equals (`.github/council.txt`, `@horizon-rust/council`), not to any individual.
 
 ## Workflow
 
@@ -28,6 +28,7 @@ Crates, file map, `Game` layout, and server-thread details: [docs/architecture.m
 - **Don't poll:** background long commands or wait once; never use `sleep` or `until grep` loops on builds, harnesses, or CI.
 - **Don't take the person's screen:** agent runs use `--offscreen` (no window, no pointer grab) or a `--control` window, which stays unfocused until they click it; a visible pointer-grabbing window (`--show`) only when they asked to look.
 - **Unrelated CI failures:** if `verify` fails in a test your change cannot reach, note it in the PR and move on.
+- **Stay with your PR:** after opening or pushing, monitor it until CI passes and CodeRabbit's initial review comments are addressed (fixed, or answered and resolved); don't hand off a red or unreviewed PR.
 - **CodeRabbit reviews are advice:** fix valid findings, reply once with the reason and resolve wrong ones; missing/rate-limited reviews block nothing.
 - **Unsure about a rule?** Pick the reading that lets you finish, state it in the PR, and don't stop or reverse mid-task.
 
@@ -66,12 +67,12 @@ python3 tools/lang_coverage.py --summary --show-keys
 - Harness = `tools/test_<name>_parity.py` + `mods/horizon/src/test/java/dev/horizonlab/parity/Vanilla*Oracle.java` + `crates/<crate>/examples/<name>_{probe,fixture}.rs` (or game binary fixture env var).
 - Native mods: `horizon-launcher settings native-profile dev` (~6× faster mod rebuilds; use `performance` for play/releases: [docs/native-mods.md](docs/native-mods.md)).
 - Linux deps: `libasound2-dev libudev-dev`; `--no-default-features` drops audio, controllers, `discord`, `friends`, `heartbeat` (server build).
-- Drive the game ([docs/horizon-ctl-commands.md](docs/horizon-ctl-commands.md)): `target/fast/horizon-ctl --socket $PWD/ctl.sock launch --world W --creative --offscreen --wait --resources $PWD/.local/horizon-client/26.3`, then `horizon-ctl --socket … state|keys|turn|command|screenshot|quit`.
+- Drive the game ([docs/horizon-ctl-commands.md](docs/horizon-ctl-commands.md)): `target/fast/horizon-ctl --socket $PWD/ctl.sock launch --world W --creative --offscreen --wait --resources $PWD/.local/horizon-client/26.4.1`, then `horizon-ctl --socket … state|keys|turn|command|screenshot|quit`.
 
 ## Vanilla reference
 
 - Start parity work from `python3 tools/port_ledger.py issue N` (`where Class.method`, `what file:line`), and run `check --base origin/main` before the PR ([.claude/skills/vanilla-parity/SKILL.md](.claude/skills/vanilla-parity/SKILL.md), [docs/port-ledger.md](docs/port-ledger.md)).
-- Decompiled sources: `.local/minecraft/26.3/sources/{client,server}/` (`python3 tools/lab.py decompile`).
+- Decompiled sources: `.local/minecraft/26.4.1/sources/{client,server}/` (`python3 tools/lab.py decompile`).
 - Bytecode queries: `python3 tools/rea_vanilla.py method net.minecraft.world.level.block.DispenserBlock dispenseFrom` ([docs/parity-workflow.md](docs/parity-workflow.md#reading-vanilla)).
 - Oracle runs are cached by `tools/parity_shim.py`; pass `--fresh` to rerun.
 - Mirror vanilla `Math` with `horizon_core::jmath` and RNG with `horizon_core::random` in vanilla draw order (perf PRs may reorder only where unobservable and documented in PR: [CONTRIBUTING.md](CONTRIBUTING.md#when-it-doesnt-have-to-be-11)).

@@ -47,7 +47,9 @@ impl PlayerMotion {
         context: &LoopContext,
         rules: HealthRules,
     ) -> Result<()> {
-        if rules.difficulty != Difficulty::Peaceful || !rules.natural_regeneration {
+        if !crate::gameplay_knobs::peaceful_regeneration_applies(rules.difficulty)
+            || !rules.natural_regeneration
+        {
             return Ok(());
         }
         if self.health.tick_count % 20 == 0 {
@@ -89,8 +91,9 @@ impl PlayerMotion {
     /// Whether `FoodData.tick` would do nothing but `timer = 0` this tick: no exhaustion to pay (at most 4),
     /// food left (the starvation branch is for food at 0 or below), and no healing to count (natural
     /// regeneration off, or the health not below a maximum that is current: its attribute instance is not
-    /// dirty, so `is_hurt`'s read recomputes nothing, or the health at 0 or below or NaN, which `is_hurt`
-    /// answers false before it reads the maximum). False whenever the full tick has anything to do or to read.
+    /// dirty, so `can_heal_naturally`'s read recomputes nothing, or the health at 0 or below or NaN, which
+    /// `can_heal_naturally` answers false before it reads the maximum). False whenever the full tick has
+    /// anything to do or to read.
     fn food_tick_idle(&self, rules: HealthRules) -> bool {
         let food = &self.health.food;
         // `exhaustion > 4.0` is false for NaN too, as in `FoodData::tick`.
@@ -109,7 +112,7 @@ impl PlayerMotion {
         self.attributes
             .clean_value_of("minecraft:max_health")
             .is_some_and(|max| {
-                // Incomparable (a NaN maximum) is not Less, as `is_hurt`'s `<` answers false there.
+                // Incomparable (a NaN maximum) is not Less, as `can_heal_naturally`'s `<` answers false there.
                 health.partial_cmp(&(max as f32)) != Some(std::cmp::Ordering::Less)
             })
     }
@@ -164,8 +167,18 @@ impl PlayerMotion {
             events: &mut self.events,
             status: &self.status,
             random: &mut self.random,
+            shoulders_to_remove: false,
         };
-        h.food.tick(&mut world)
+        let result = h.food.tick(&mut world);
+        // `FoodData.tick`'s starvation `hurtServer` reached offset 48:
+        // record it on the body for the game's shoulder step this tick
+        // (the food tick runs after that tick's shoulder poll).
+        let shoulders = world.shoulders_to_remove;
+        result?;
+        if shoulders {
+            self.shoulder_removal_pending = true;
+        }
+        Ok(())
     }
 }
 struct TickWorld<'a> {
@@ -202,6 +215,8 @@ struct TickWorld<'a> {
     /// a starvation hurt needs its own copy.
     status: &'a crate::effects::StatusFlags,
     random: &'a mut horizon_core::random::EntityRandom,
+    /// A starvation hurt reached `removeEntitiesOnShoulder` (offset 48).
+    shoulders_to_remove: bool,
 }
 impl FoodWorld for TickWorld<'_> {
     type Error = Box<dyn std::error::Error>;
@@ -210,12 +225,14 @@ impl FoodWorld for TickWorld<'_> {
         Ok(())
     }
     fn difficulty(&mut self, _: (), _: &mut FoodData) -> Result<Difficulty> {
-        Ok(self.rules.difficulty)
+        Ok(crate::gameplay_knobs::food_difficulty(
+            self.rules.difficulty,
+        ))
     }
     fn natural_regeneration(&mut self, _: (), _: &mut FoodData) -> Result<bool> {
         Ok(self.rules.natural_regeneration)
     }
-    fn is_hurt(&mut self, _: &mut FoodData) -> Result<bool> {
+    fn can_heal_naturally(&mut self, _: &mut FoodData) -> Result<bool> {
         let health = self
             .data
             .get(self.ids.health)
@@ -233,7 +250,7 @@ impl FoodWorld for TickWorld<'_> {
             as f32;
         Ok(health < max_health)
     }
-    fn heal(&mut self, _: &mut FoodData, mut amount: f32) -> Result<()> {
+    fn heal_naturally(&mut self, _: &mut FoodData, mut amount: f32) -> Result<()> {
         let mut cancel = false;
         native_living_heal(self.context, self.entity as u32, &mut amount, &mut cancel);
         if cancel {
@@ -247,7 +264,7 @@ impl FoodWorld for TickWorld<'_> {
             *self.dead,
             &mut observer,
         )?
-        .heal(amount)?;
+        .heal_naturally(amount)?;
         native_living_heal_cause(self.context, self.entity as u32, "satiated", amount);
         Ok(())
     }
@@ -303,10 +320,18 @@ impl FoodWorld for TickWorld<'_> {
             totem_item: None,
             canceled: false,
             dealt: 0.0,
+            shoulders_to_remove: false,
         };
-        if ServerPlayerCombat::new(self.attributes, self.data, food, self.ids, &mut environment)?
-            .hurt(self.hurt, amount)?
-        {
+        let hurt =
+            ServerPlayerCombat::new(self.attributes, self.data, food, self.ids, &mut environment)?
+                .hurt(self.hurt, amount)?;
+        // Offset 48 precedes the refusal inside `super.hurtServer`, so the
+        // record stands whether or not this hurt landed.
+        let shoulders = environment.shoulders_to_remove;
+        if shoulders {
+            self.shoulders_to_remove = true;
+        }
+        if hurt {
             environment
                 .events
                 .push(MotionEvent::Health(HealthEvent::StarvationDamage(amount)));

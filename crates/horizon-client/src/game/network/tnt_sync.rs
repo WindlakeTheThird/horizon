@@ -135,6 +135,8 @@ mod tests {
         .unwrap();
 
         let mut tnt = super::super::tnt::PrimedTnt {
+            size_answer: None,
+            ticks: 0,
             attachment_lifetime: Default::default(),
             rotation: [0.0, 0.0],
             join: Default::default(),
@@ -144,11 +146,13 @@ mod tests {
             velocity: Vec3::ZERO,
             fuse: 80,
             on_ground: false,
+            support: Default::default(),
             fall_distance: 0.0,
             stuck: Vec3::ZERO,
             in_water: false,
             owner: None,
             guest: None,
+            primer: None,
             no_gravity: false,
             power: 4.0,
             used_portal: false,

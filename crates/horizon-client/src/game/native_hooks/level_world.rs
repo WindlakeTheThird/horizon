@@ -1,17 +1,14 @@
 use super::*;
 
-/// Server-level helpers for native mods.
-#[allow(dead_code)]
 impl GameLevel<'_> {
-    /// This level's own random (vanilla's `Level.random`): the stream
-    /// `native_level_random(dimension)` hands a server hook, for a world hook
-    /// that draws as a vanilla block does (`isBonemealSuccess`), so the mod's
-    /// draws shift vanilla's as a Java mod's would. `None` where this level
-    /// isn't the server's copy.
-    pub(in crate::game) fn native_level_random(
-        &mut self,
-    ) -> Option<&mut horizon_core::random::LegacyRandom> {
-        self.native_authoritative.then_some(&mut self.world.random)
+    /// `Level.getRandom`: a hook and the blocks around it share the same
+    /// stream. A client's predictions never advance the server's random.
+    pub(in crate::game) fn native_level_random(&mut self) -> &mut LegacyRandom {
+        if self.client_side || !self.native_authoritative {
+            self.client_random
+        } else {
+            &mut self.world.random
+        }
     }
 }
 
@@ -27,8 +24,7 @@ impl Game<'_> {
     /// stands: draw with `LevelRef::with_random`, which stores the stream
     /// back, so the draws move the level's own. `None` on a client of a
     /// server, for a stale handle and for a level not open: the Nether and
-    /// the End open when someone first goes there and close after 300 ticks
-    /// with nobody in them (`close_idle_levels`).
+    /// the End open on first use and stay open when their chunks unload.
     pub(in crate::game) fn level_random(&self, level: LevelRef) -> Option<LegacyRandom> {
         self.native_level_world(level)?;
         if level.dimension() == self.dim.key() {

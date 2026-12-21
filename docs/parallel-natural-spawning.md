@@ -51,14 +51,14 @@ and the state it proposes against do not depend on the lane that takes it, and t
 - the parallel tick is off, or there is one lane (one core);
 - fewer than 512 candidate chunks (about two players' worth, a player's square is 289): a pass over fewer costs about
   half a millisecond, which handing out the work and building a level for each part is close to;
-- a native mod listens to spawns (its hooks run on the server thread only; the mob islands do the same);
+- a native mod listens to a natural-spawning hook (`potential_spawns`, `mob_spawn_placement_check`, `mob_spawn_position_check`, `finalize_spawn`) or attaches an `EntityPart` (their callbacks run on the server thread only; mods that only listen to unrelated or post-commit hooks such as `entity_join_level` stay parallel);
 - `HORIZON_TEST_SEEDS` replays a seed sequence per thread (`random_source::repeating_per_thread`).
 
 `verify` (`HORIZON_PARALLEL_TICK=verify`) cannot check this phase against the serial one: the draws differ by design.
 
 ## The level a lane reads
 
-`GameLevel` (`game/natural_spawning.rs`) is `Level<'g, H>`: `H` is the `&Game` of the serial pass (it answers the mods
+`GameLevel` (`game/mobs/natural_spawning.rs`) is `Level<'g, H>`: `H` is the `&Game` of the serial pass (it answers the mods
 and the scan of the mobs) or `NoGame` in a lane. What a level reads of the game besides its `MobWorld` is in
 `SpawnHost`, plain shared borrows. A lane's level has its own `pending` boxes and lazy caches; the grid of the mobs
 and of the players is built once for all lanes. The `MobWorld` of a lane comes from the same recipe the mob islands use

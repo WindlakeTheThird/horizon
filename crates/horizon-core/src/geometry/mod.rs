@@ -18,7 +18,10 @@ pub use movement::{
 pub use shape::{ShapeError, ShapeOp, ShapeRotation, VoxelShape};
 pub use summed_volume::SummedVolume;
 pub use sweep::sweep_intersected_blocks;
-pub use traversal::{TraversalError, traverse_blocks, traverse_blocks_in_height};
+pub use traversal::{
+    TraversalError, TraversalStep, traverse_blocks, traverse_blocks_in_height,
+    traverse_blocks_skipping,
+};
 
 pub const COLLISION_EPSILON: f64 = 1.0e-7;
 
@@ -81,7 +84,7 @@ impl Direction {
     }
     pub fn approximate_nearest(vector: Vec3) -> Self {
         let [x, y, z] = vector.components().map(|v| v as f32);
-        let mut best = f32::from_bits(1);
+        let mut best = f32::NEG_INFINITY;
         let mut result = Self::North;
         for direction in Self::ALL {
             let [nx, ny, nz] = direction.normal().map(|v| v as f32);
@@ -323,6 +326,12 @@ impl Aabb {
                 java_max(min.z, max.z),
             ),
         }
+    }
+    /// An `Aabb` from corners already ordered (`min` no greater than `max` on
+    /// every axis): stored as given, without `new`'s per-axis Java min/max.
+    #[inline]
+    pub const fn new_ordered(min: Vec3, max: Vec3) -> Self {
+        Self { min, max }
     }
     #[inline]
     pub fn block(pos: BlockPos) -> Self {
@@ -658,6 +667,12 @@ pub(crate) fn clamp(value: f64, min: f64, max: f64) -> f64 {
     } else {
         java_min(value, max)
     }
+}
+/// `java.lang.Math.clamp` (26.4): `min(max(value, lo), hi)`, so clamping -0.0
+/// into a range starting at +0.0 yields +0.0, unlike `Mth.clamp` above.
+#[inline]
+pub(crate) fn math_clamp(value: f64, min: f64, max: f64) -> f64 {
+    java_min(java_max(value, min), max)
 }
 /// `Mth.floor`, which is `(int) Math.floor(v)`: [`crate::jmath::floor_i32`], where `f64::floor` is
 /// a libm call on baseline x86-64.

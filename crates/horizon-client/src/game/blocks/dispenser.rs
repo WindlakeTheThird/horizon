@@ -23,7 +23,7 @@ use horizon_core::{
 };
 use horizon_world::{
     fluid::FluidKind,
-    level::{ItemKind, PlaceContext, PlaceOutcome},
+    level::{ItemKind, PlaceContext, PlaceOutcome, PlacementSource},
     registry::BlockStateId,
 };
 use std::sync::Arc;
@@ -33,7 +33,6 @@ pub(super) type Pos = (i32, i32, i32);
 /// The sound event of a plain click, a failed dispense and a launched projectile.
 pub(super) const CLICK: i32 = 1000;
 pub(super) const FAIL: i32 = 1001;
-const LAUNCH: i32 = 1002;
 
 fn step(d: Direction) -> [i32; 3] {
     match d {
@@ -70,15 +69,6 @@ fn y_rot(d: Direction) -> f32 {
         _ => 270.0,
     }
 }
-/// `DirectionalPlaceContext.getRotation`: `get2DDataValue() * 90`, so a
-/// vertical direction (`data2d = -1`) gives -90 where `toYRot` gives 270: the
-/// same horizontal facing, but the raw value a mod's placement hook reads.
-fn place_rotation(d: Direction) -> f32 {
-    match d {
-        Direction::Up | Direction::Down => -90.0,
-        _ => y_rot(d),
-    }
-}
 fn block_box(p: Pos) -> Aabb {
     Aabb::new(
         Vec3::new(f64::from(p.0), f64::from(p.1), f64::from(p.2)),
@@ -99,6 +89,13 @@ fn shrink(mut stack: ItemStack) -> Option<ItemStack> {
     stack.count = stack.count.saturating_sub(1);
     (stack.count > 0).then_some(stack)
 }
+/// `TrapezoidFloat.sample`: two level-random floats, plateau-wide middle.
+fn trapezoid_float(r: &mut impl RandomSource, min: f32, max: f32, plateau: f32) -> f32 {
+    let range = max - min;
+    let half = (range - plateau) / 2.0;
+    min + r.next_float() * (range - half) + r.next_float() * half
+}
+
 /// A dispenser's answer: the slot's new content and the level event played.
 pub(super) type Dispensed = (Option<ItemStack>, i32);
 
@@ -106,26 +103,6 @@ pub(super) type Dispensed = (Option<ItemStack>, i32);
 fn mod_dispensed(answer: Option<mod_api::Dispensed>, items: &Items) -> Option<Dispensed> {
     use super::api_values::TryIntoEngine;
     answer.and_then(|(stack, event)| Some((stack.try_into_engine(items).ok()?, event)))
-}
-
-thread_local! {
-    /// `OptionalDispenseItemBehavior.success` of the registered behaviours
-    /// that leave it unset on some paths (brush, TNT, honeycomb, chest).
-    /// Vanilla keeps one behaviour instance per item for the whole run, so
-    /// there the flag carries over from that item's previous dispense.
-    static SUCCESS: std::cell::RefCell<std::collections::HashMap<&'static str, bool>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
-}
-fn set_success(behaviour: &'static str, success: bool) {
-    SUCCESS.with(|s| s.borrow_mut().insert(behaviour, success));
-}
-/// The level event `OptionalDispenseItemBehavior.playSound` plays for the flag.
-fn optional_event(behaviour: &'static str) -> i32 {
-    if SUCCESS.with(|s| s.borrow().get(behaviour).copied().unwrap_or(true)) {
-        CLICK
-    } else {
-        FAIL
-    }
 }
 
 /// Entities `getEntitiesOfClass(.., AABB(pos))` can find.
@@ -484,7 +461,7 @@ impl Game<'_> {
         self.spawn_item_thrown(stack, at, v);
     }
     /// `DefaultDispenseItemBehavior.execute`: drop one item.
-    fn default_execute(
+    pub(super) fn default_execute(
         &mut self,
         pos: Pos,
         facing: Direction,
@@ -771,7 +748,12 @@ impl Game<'_> {
         if event == FAIL {
             self.native_block_failed_dispense(self.dim.id(), [pos.0, pos.1, pos.2], &item);
         }
-        self.dispenser_event(event, pos, 0);
+        // 26.4's chain runner always plays the animation; a behaviour whose
+        // playSuccessSound is its own direct sound (projectiles, ignite, fill
+        // bottle) returns event 0 here, having already played it.
+        if event != 0 {
+            self.dispenser_event(event, pos, 0);
+        }
         self.dispenser_event(2000, pos, data_value(facing));
         Ok(left)
     }
@@ -803,12 +785,13 @@ impl Game<'_> {
             }
             return Ok((self.default_execute(pos, facing, stack), CLICK));
         }
-        // DispenserBlock.getDefaultDispenseMethod: an egg without ENTITY_DATA drops as an item.
-        if stack.item.ends_with("_spawn_egg")
-            && stack
-                .data()
-                .is_none_or(|data| data.other("!minecraft:entity_data").is_none())
-        {
+        // 26.4: a spawn egg's dispense_behavior list is [spawn_mob]; with
+        // ENTITY_DATA removed its type is null and the behavior chain fails
+        // with the stack unchanged (no drop). A mod's egg is one by its template.
+        if horizon_client::block_entity_item::is_spawn_egg(
+            &stack,
+            world_items!(self).get(&stack.item),
+        ) {
             return self.dispense_spawn_egg(pos, facing, stack);
         }
         Ok((self.default_execute(pos, facing, stack), CLICK))
@@ -1289,13 +1272,18 @@ impl Game<'_> {
         facing: Direction,
         stack: ItemStack,
     ) -> Result<Dispensed> {
-        // `SpawnEggItem.getType` null (`[!entity_data]`): the stack stays.
-        let Some(kind) = horizon_client::block_entity_item::spawn_egg_type(&stack) else {
-            return Ok((Some(stack), CLICK));
+        // `TypedEntityData.getType` null (`[!entity_data]`): SpawnMobDispenseBehavior
+        // fails, the chain ends and the stack stays with the failure event. Disallowed in
+        // Peaceful, the stack stays too.
+        let Some(kind) = self.spawn_egg_type(&stack) else {
+            return Ok((Some(stack), FAIL));
         };
+        if self.ui.difficulty == 0 && !self.entity_allowed_in_peaceful(&kind) {
+            return Ok((Some(stack), CLICK));
+        }
         let front = offset(pos, facing);
         let Some(id) = self.spawn_mob_at(&kind, front, facing != Direction::Up) else {
-            return Ok((Some(stack), CLICK));
+            return Ok((Some(stack), FAIL));
         };
         // EntityType.create: `finalizeSpawn` first, the egg's components after.
         if let Some(m) = self.mobs.iter_mut().find(|m| m.id == id) {
@@ -1321,25 +1309,18 @@ impl Game<'_> {
         let item = stack.item.to_string();
         let s = step(facing);
         let dir = [f64::from(s[0]), f64::from(s[1]), f64::from(s[2])];
-        // ProjectileItem.DispenseConfig per item: position, uncertainty, power, event.
-        let (at, uncertainty, power, event) = match item.as_str() {
+        // The 26.4 `shoot_projectile` registry entries: position scale/offset,
+        // uncertainty and power per item (ProjectileItem.DispenseConfig).
+        let (at, uncertainty, power) = match item.as_str() {
             "minecraft:firework_rocket" => (
                 Self::dispense_position(pos, facing, 0.500_009_999_999_747_4, [0.0; 3]),
                 1.0,
                 0.5,
-                1004,
             ),
-            "minecraft:fire_charge" => (
+            "minecraft:fire_charge" | "minecraft:wind_charge" => (
                 Self::dispense_position(pos, facing, 1.0, [0.0; 3]),
                 6.666_666_5,
                 1.0,
-                1018,
-            ),
-            "minecraft:wind_charge" => (
-                Self::dispense_position(pos, facing, 1.0, [0.0; 3]),
-                6.666_666_5,
-                1.0,
-                1051,
             ),
             "minecraft:experience_bottle"
             | "minecraft:splash_potion"
@@ -1347,17 +1328,46 @@ impl Game<'_> {
                 Self::dispense_position(pos, facing, 0.7, [0.0, 0.1, 0.0]),
                 3.0,
                 1.375,
-                LAUNCH,
             ),
             _ => (
                 Self::dispense_position(pos, facing, 0.7, [0.0, 0.1, 0.0]),
                 6.0,
                 1.1,
-                LAUNCH,
             ),
         };
         self.shoot_projectile_item(at, dir, &stack, power, uncertainty);
-        (shrink(stack), event)
+        // `ShootProjectileDispenseBehavior.playSuccessSound`: the configured
+        // sound played directly (no level event) half a block out of the
+        // front, volume then pitch sampled from the level random.
+        let (sound, volume, pitch) = match item.as_str() {
+            "minecraft:firework_rocket" => ("minecraft:entity.firework_rocket.shoot", 1.0, 1.2),
+            "minecraft:fire_charge" => {
+                let r = &mut self.world.random;
+                (
+                    "minecraft:entity.blaze.shoot",
+                    2.0,
+                    trapezoid_float(r, 0.8, 1.2, 0.0),
+                )
+            }
+            "minecraft:wind_charge" => {
+                let r = &mut self.world.random;
+                let pitch = 0.333_333_34 + r.next_float() * (0.5 - 0.333_333_34);
+                ("minecraft:entity.wind_charge.throw", 0.5, pitch)
+            }
+            _ => ("minecraft:block.dispenser.launch", 1.0, 1.2),
+        };
+        let c = Self::center(pos);
+        self.audio.play(
+            sound,
+            Some([
+                c[0] + 0.5 * dir[0],
+                c[1] + 0.5 * dir[1],
+                c[2] + 0.5 * dir[2],
+            ]),
+            volume,
+            pitch,
+        );
+        (shrink(stack), 0)
     }
 
     /// `ProjectileItem.asProjectile` and `Projectile.spawnProjectileUsingShoot`:
@@ -1434,20 +1444,15 @@ impl Game<'_> {
                     "minecraft:egg" | "minecraft:blue_egg" | "minecraft:brown_egg" => {
                         ProjectileKind::Egg
                     }
+                    "minecraft:ice_ball" => ProjectileKind::IceBall,
                     _ => ProjectileKind::Snowball,
                 };
                 let mut shot = Projectile::new(kind, at, None);
                 shot.set_thrown_stack(&one);
                 // ArrowItem/SpectralArrowItem.asProjectile: dispensed arrows
                 // may be picked up.
-                if shot.arrow.is_some() {
-                    // AbstractArrow's pickup constructor: the dispensed
-                    // stack's CAN_BREAK component becomes the predicate.
-                    // Thrown items and fireballs take none at spawn.
-                    shot.apply_can_break_from_stack(&one);
-                }
+                shot.set_arrow_item(&one);
                 if let Some(a) = shot.arrow.as_mut() {
-                    a.set_item(&one);
                     a.pickup = horizon_client::arrows::Pickup::Allowed;
                 }
                 shot.shoot_own(dir, power, uncertainty);
@@ -1470,8 +1475,12 @@ impl Game<'_> {
         self.next_entity += 1;
         let (_, uuid) = horizon_client::mobs::living_random();
         self.persist.uuids.insert(self.next_entity, uuid);
-        let stand =
+        let mut stand =
             horizon_client::entities::ArmorStand::new(self.next_entity, foot, y_rot(facing));
+        // EntityType.create / DispenserBlock sets yaw without writing yBodyRot;
+        // body_yaw stays 0.0 until the stand's first tickHeadTurn.
+        stand.body_yaw = 0.0;
+        stand.previous_body_yaw = 0.0;
         self.world.mark_dirty((front.0 >> 4, front.2 >> 4));
         self.armor_stands.push(stand);
         // EntityType.appendDefaultStackConfig: the dispenser's yaw first, then
@@ -1482,37 +1491,55 @@ impl Game<'_> {
             &stack,
             false,
         );
+        // `ArmorStandItem.playSound` after the spawn.
+        self.audio.play(
+            "minecraft:entity.armor_stand.place",
+            Some([foot.x, foot.y, foot.z]),
+            0.75,
+            0.8,
+        );
         (shrink(stack), CLICK)
     }
-    /// A tame donkey, mule or llama in front without a chest gets it.
+    /// `EquipChestBehavior`: a tame, alive, chestless chested horse in front
+    /// gets the chest, with its equip sound pitched by two level-random floats.
     fn dispense_chest(&mut self, pos: Pos, facing: Direction, stack: ItemStack) -> Dispensed {
         let front = offset(pos, facing);
         for target in self.targets_at(front) {
             let Target::Mob(i) = target else { continue };
-            let m = &mut self.mobs[i];
+            let species = self.mobs[i].species();
             if matches!(
-                m.species(),
+                species,
                 Species::Donkey | Species::Mule | Species::Llama | Species::TraderLlama
-            ) && m.alive()
-                && m.extra.tame
-                && !m.extra.chested
+            ) && self.mobs[i].alive()
+                && self.mobs[i].extra.tame
+                && !self.mobs[i].extra.chested
             {
-                m.extra.chested = true;
-                set_success("chest", true);
+                self.mobs[i].extra.chested = true;
+                let sound = match species {
+                    Species::Donkey => "minecraft:entity.donkey.chest",
+                    Species::Mule => "minecraft:entity.mule.chest",
+                    _ => "minecraft:entity.llama.chest",
+                };
+                let r = &mut self.world.random;
+                let pitch = (r.next_float() - r.next_float()) * 0.2 + 1.0;
+                self.audio.play(
+                    sound,
+                    Some([f64::from(front.0), f64::from(front.1), f64::from(front.2)]),
+                    1.0,
+                    pitch,
+                );
                 return (shrink(stack), CLICK);
             }
         }
-        (
-            self.default_execute(pos, facing, stack),
-            optional_event("chest"),
-        )
+        // The chain's next behaviour is drop_item.
+        (self.default_execute(pos, facing, stack), CLICK)
     }
     /// `BoatDispenseItemBehavior`.
     fn dispense_boat(&mut self, pos: Pos, facing: Direction, stack: ItemStack) -> Dispensed {
         let Some((wood, chest)) =
             super::boats::any_boat_wood(&stack.item).map(|(w, c)| (w.to_owned(), c))
         else {
-            return (self.dispense_default_in_level(pos, facing, stack), CLICK);
+            return (self.default_execute(pos, facing, stack), CLICK);
         };
         let front = offset(pos, facing);
         let s = step(facing);
@@ -1530,10 +1557,10 @@ impl Game<'_> {
         } else if self.res.facts().is_air(self.block_at(front)) && self.water_at(below) {
             0.0
         } else {
-            return (self.dispense_default_in_level(pos, facing, stack), CLICK);
+            return (self.default_execute(pos, facing, stack), CLICK);
         };
         if !self.boat_models.has(&wood, chest) {
-            return (self.dispense_default_in_level(pos, facing, stack), CLICK);
+            return (self.default_execute(pos, facing, stack), CLICK);
         }
         self.next_entity += 1;
         let mut boat = super::boats::Boat::new(
@@ -1564,7 +1591,7 @@ impl Game<'_> {
     /// `MinecartDispenseItemBehavior`.
     fn dispense_minecart(&mut self, pos: Pos, facing: Direction, stack: ItemStack) -> Dispensed {
         let Some(kind) = super::minecarts::CartKind::from_id(&stack.item) else {
-            return (self.dispense_default_in_level(pos, facing, stack), CLICK);
+            return (self.default_execute(pos, facing, stack), CLICK);
         };
         let s = step(facing);
         let c = Self::center(pos);
@@ -1578,11 +1605,11 @@ impl Game<'_> {
             if rail.shape.is_slope() { 0.6 } else { 0.1 }
         } else {
             if !self.res.facts().is_air(self.block_at(front)) {
-                return (self.dispense_default_in_level(pos, facing, stack), CLICK);
+                return (self.default_execute(pos, facing, stack), CLICK);
             }
             let below = (front.0, front.1 - 1, front.2);
             let Some(rail) = self.rail(None, below.0, below.1, below.2) else {
-                return (self.dispense_default_in_level(pos, facing, stack), CLICK);
+                return (self.default_execute(pos, facing, stack), CLICK);
             };
             if facing != Direction::Down && rail.shape.is_slope() {
                 -0.4
@@ -1626,6 +1653,27 @@ impl Game<'_> {
         self.process_level_events()?;
         match picked {
             Some(filled) => {
+                // `BucketPickup.getPickupSound`, played at the front block.
+                let sound = match filled {
+                    "minecraft:water_bucket" => "minecraft:item.bucket.fill",
+                    "minecraft:lava_bucket" => "minecraft:item.bucket.fill_lava",
+                    "minecraft:powder_snow_bucket" => "minecraft:item.bucket.fill_powder_snow",
+                    other => horizon_world::level::fluid_pickup_sound(
+                        horizon_world::fluid::mod_fluid_of_bucket(other)
+                            .map_or(FluidKind::Water, FluidKind::Mod),
+                    )
+                    .unwrap_or("minecraft:item.bucket.fill"),
+                };
+                self.audio.play(
+                    sound,
+                    Some([
+                        f64::from(target.x),
+                        f64::from(target.y),
+                        f64::from(target.z),
+                    ]),
+                    1.0,
+                    1.0,
+                );
                 self.post_block_game_event(
                     "minecraft:fluid_pickup",
                     [target.x, target.y, target.z],
@@ -1644,6 +1692,21 @@ impl Game<'_> {
 
     // ---- fire, bone meal and TNT ----
 
+    /// `IgniteDispenseBehavior.playSuccessSound`, via
+    /// `FlintAndSteelItem.playSound`: pitch from one level-random float.
+    fn flint_sound(&mut self, target: Pos) {
+        let pitch = self.world.random.next_float() * 0.4 + 0.8;
+        self.audio.play(
+            "minecraft:item.flintandsteel.use",
+            Some([
+                f64::from(target.0),
+                f64::from(target.1),
+                f64::from(target.2),
+            ]),
+            1.0,
+            pitch,
+        );
+    }
     fn dispense_flint_and_steel(
         &mut self,
         pos: Pos,
@@ -1652,37 +1715,42 @@ impl Game<'_> {
     ) -> Result<Dispensed> {
         let target = offset(pos, facing);
         let target_pos = Self::pos_of(target);
-        let state = self.block_at(target);
         let name = self.dispenser_block_name(target);
-        let mut success = true;
-        // tryIgniteExplosiveEntities: the first sulfur cube that can explode is primed.
+        let mut success = false;
+        // tryIgniteExplosiveEntities: `canExplode` reads the cached
+        // `explosionData` (the adopted body's), and its result is
+        // `primeTime(false)`'s: with `tnt_explodes` off that is false and
+        // the ignite falls through to fire, canLight and priming TNT.
         let cube = self.targets_at(target).into_iter().find_map(|t| match t {
             Target::Mob(i) => {
                 let m = &self.mobs[i];
-                (m.species() == Species::SulfurCube
-                    && m.alive()
-                    && !sulfur_cube::primed(m)
-                    && sulfur_cube::archetype(m).is_some_and(|a| a.explosion.is_some()))
-                .then_some(i)
+                (m.species() == Species::SulfurCube && m.alive() && !sulfur_cube::primed(m))
+                    .then_some(i)
+                    .and_then(|i| {
+                        // The cached `explosionData` when equipment changes were
+                        // collected; a body not yet collected has the live one's.
+                        sulfur_cube::adopted_explosion(m)
+                            .or_else(|| sulfur_cube::archetype(m).and_then(|a| a.explosion))
+                            .map(|e| (i, e.0))
+                    })
             }
             _ => None,
         });
-        if let Some(i) = cube {
-            // primeTime(false): the fuse is lit only while TNT explodes; the
-            // ignition counts either way.
-            if self
+        if let Some((i, fuse)) = cube
+            && self
                 .ui
                 .rules
                 .bool_at(horizon_client::gamerules::vanilla::TNT_EXPLODES)
-                && sulfur_cube::prime(&mut self.mobs[i], false)
-            {
-                // `primeTime` queued its primed sound and `PRIME_FUSE` in
-                // the cube's outbox; run them now, as the dispense lights
-                // the fuse. No second emission of either here.
-                let events = std::mem::take(&mut self.mobs[i].outbox);
-                self.handle_mob_events(events)?;
-            }
-            return Ok((self.hurt_and_break(stack, 1), CLICK));
+            && sulfur_cube::prime_with_fuse(&mut self.mobs[i], false, fuse)
+        {
+            // `primeTime` queued its primed sound and `PRIME_FUSE` in
+            // the cube's outbox; run them now, as the dispense lights
+            // the fuse. No second emission of either here.
+            let events = std::mem::take(&mut self.mobs[i].outbox);
+            self.handle_mob_events(events)?;
+            let left = self.hurt_and_break(stack, 1);
+            self.flint_sound(target);
+            return Ok((left, 0));
         }
         if self
             .with_level(|b, level, ticks| b.fire_can_be_placed_at(level, ticks, target_pos, facing))
@@ -1699,35 +1767,45 @@ impl Game<'_> {
                 None,
                 None,
             );
-        } else if self.can_light(state, &name) {
-            if let Some(lit) = self.with_props(state, &[("lit", "true")]) {
-                self.level_set([target.0, target.1, target.2], lit)?;
-            }
+            success = true;
+        } else if let Some(lit) = self.fire_starter_lit(
+            [target.0, target.1, target.2],
+            step(facing.opposite()),
+            [
+                f64::from(target.0) + 0.5,
+                f64::from(target.1) + 0.5,
+                f64::from(target.2) + 0.5,
+            ],
+            None,
+            horizon_client::first_person::Hand::Main,
+            &stack,
+        ) {
+            self.level_set([target.0, target.1, target.2], lit)?;
             self.post_block_game_event(
                 "minecraft:block_change",
                 [target.0, target.1, target.2],
                 None,
                 None,
             );
-        } else if &*name == "minecraft:tnt" {
-            if self
+            success = true;
+        } else if &*name == "minecraft:tnt"
+            && self
                 .ui
                 .rules
                 .bool_at(horizon_client::gamerules::vanilla::TNT_EXPLODES)
-                && self.tnt_prime_allowed(target_pos)
-            {
-                self.spawn_primed_tnt(target_pos, false, None, None);
-                self.with_level(|b, level, ticks| b.remove_block(level, ticks, target_pos, false));
-                self.process_level_events()?;
-            } else {
-                success = false;
-            }
+            && self.tnt_prime_allowed(target_pos)
+        {
+            self.spawn_primed_tnt(target_pos, false, None, None);
+            self.with_level(|b, level, ticks| b.remove_block(level, ticks, target_pos, false));
+            self.process_level_events()?;
+            success = true;
         }
-        let event = if success { CLICK } else { FAIL };
         if success {
-            return Ok((self.hurt_and_break(stack, 1), event));
+            let left = self.hurt_and_break(stack, 1);
+            self.flint_sound(target);
+            return Ok((left, 0));
         }
-        Ok((Some(stack), event))
+        Ok((Some(stack), FAIL))
     }
     /// `CampfireBlock.canLight || CandleBlock.canLight || CandleCakeBlock.canLight`.
     pub(super) fn can_light(&self, state: BlockStateId, name: &str) -> bool {
@@ -1773,24 +1851,17 @@ impl Game<'_> {
         Ok((left, if grown { CLICK } else { FAIL }))
     }
     fn dispense_tnt(&mut self, pos: Pos, facing: Direction, stack: ItemStack) -> Dispensed {
-        if !self
-            .ui
-            .rules
-            .bool_at(horizon_client::gamerules::vanilla::TNT_EXPLODES)
-        {
-            set_success("tnt", false);
-            return (Some(stack), FAIL);
-        }
+        // The chain is equip-sulfur-cube before spawn-TNT: `tnt_explodes`
+        // gates only the priming (`tnt_prime_allowed` below), so a cube in
+        // front still swallows the block with the rule off.
         let front = offset(pos, facing);
         if self.sulfur_cube_swallow(front, &stack) {
-            return (shrink(stack), optional_event("tnt"));
+            return (shrink(stack), CLICK);
         }
         let target = Self::pos_of(front);
         if !self.tnt_prime_allowed(target) {
-            set_success("tnt", false);
             return (Some(stack), FAIL);
         }
-        set_success("tnt", true);
         // new PrimedTnt(level, x + 0.5, y, z + 0.5, null), its sound and ENTITY_PLACE.
         let rot = self.world.random.next_double() * f64::from(std::f32::consts::TAU);
         self.add_primed_tnt(target, rot, 80, None, None);
@@ -1928,16 +1999,10 @@ impl Game<'_> {
                 f64::from(front.2) + 0.5,
             ),
             inside: false,
-            yaw: place_rotation(facing),
-            pitch: 0.0,
-            sneaking: false,
+            source: PlacementSource::Directional { direction: facing },
             item: stack.item.to_string(),
             can_use_game_master_blocks: false,
         };
-        // DirectionalPlaceContext places at the front block or nowhere.
-        if !self.with_level(|b, level, ticks| b.directional_can_place(level, ticks, &ctx)) {
-            return Ok((Some(stack), FAIL));
-        }
         if mod_api::__private::listened(mod_api::HookId::EntityPlace)
             && let Some(preview) =
                 self.with_level(|b, level, ticks| b.placement_preview(level, ticks, &ctx))
@@ -1970,6 +2035,7 @@ impl Game<'_> {
             self.world.block_entities.insert(target, entity);
         }
         self.apply_placed_item([target.0, target.1, target.2], &stack, false);
+        self.block_set_placed_by_at(placed, None, Some(&stack));
         self.block_item_placed(&stack, None, placed, &ctx);
         self.process_level_events()?;
         if stack.count == 1
@@ -1996,6 +2062,22 @@ impl Game<'_> {
 
     // ---- bottles, glowstone, shears, brush, honeycomb ----
 
+    /// `FillBottleDispenseBehavior.playSuccessSound`: the fill sound half a
+    /// block out of the front, in place of the click.
+    fn bottle_fill_sound(&mut self, pos: Pos, facing: Direction) {
+        let s = step(facing);
+        let c = Self::center(pos);
+        self.audio.play(
+            "minecraft:item.bottle.fill",
+            Some([
+                c[0] + 0.5 * f64::from(s[0]),
+                c[1] + 0.5 * f64::from(s[1]),
+                c[2] + 0.5 * f64::from(s[2]),
+            ]),
+            1.0,
+            1.0,
+        );
+    }
     fn dispense_glass_bottle(
         &mut self,
         pos: Pos,
@@ -2019,20 +2101,19 @@ impl Game<'_> {
             self.dispenser_empty_hive(target, state);
             let bottle = ItemStack::new("minecraft:honey_bottle", 1);
             self.post_block_game_event("minecraft:fluid_pickup", [pos.0, pos.1, pos.2], None, None);
-            return Ok((
-                self.consume_with_remainder(pos, facing, stack, bottle),
-                CLICK,
-            ));
+            let left = self.consume_with_remainder(pos, facing, stack, bottle);
+            self.bottle_fill_sound(pos, facing);
+            return Ok((left, 0));
         }
         if self.water_at(target) {
             let water = ItemStack::new("minecraft:potion", 1).with_potion("minecraft:water");
             self.post_block_game_event("minecraft:fluid_pickup", [pos.0, pos.1, pos.2], None, None);
-            return Ok((
-                self.consume_with_remainder(pos, facing, stack, water),
-                CLICK,
-            ));
+            let left = self.consume_with_remainder(pos, facing, stack, water);
+            self.bottle_fill_sound(pos, facing);
+            return Ok((left, 0));
         }
-        Ok((self.default_execute(pos, facing, stack), FAIL))
+        // The chain's next behaviour is drop_item.
+        Ok((self.default_execute(pos, facing, stack), CLICK))
     }
     fn dispense_glowstone(
         &mut self,
@@ -2142,6 +2223,44 @@ impl Game<'_> {
                 world_items!(self).loot_table_from(table, false, held, random)
             }
             None => world_items!(self).loot_table(table, false, held, &mut self.world.random),
+        }
+    }
+    /// `sequence_loot` at a clicked block: `Block.dropFromBlockInteractLootTable`
+    /// binds the pre-change block state, so a `block_interact` table's
+    /// `block_state_property`/`match_block` conditions match the clicked block
+    /// instead of an empty one.
+    pub(super) fn sequence_loot_block(
+        &mut self,
+        parent: &str,
+        table: &str,
+        held: Option<&ItemStack>,
+        state: BlockStateId,
+    ) -> Vec<ItemStack> {
+        let block = self.pack.assets.registry.state(state).cloned();
+        let (name, properties) = match block {
+            Some(block) => (block.name, block.properties),
+            None => (String::new(), Default::default()),
+        };
+        match world_items!(self).loot_sequence(parent) {
+            Some(sequence) => {
+                let random = self.rand_sequences.get(&sequence, self.level.seed);
+                world_items!(self).loot_table_from_block(
+                    table,
+                    false,
+                    held,
+                    &name,
+                    &properties,
+                    random,
+                )
+            }
+            None => world_items!(self).loot_table_from_block(
+                table,
+                false,
+                held,
+                &name,
+                &properties,
+                &mut self.world.random,
+            ),
         }
     }
     /// `LivingEntity.dropFromEntityInteractLootTable`:
@@ -2541,9 +2660,8 @@ impl Game<'_> {
             let who = horizon_client::mobs::Who::Mob(self.mobs[i].id);
             let ctx = self.who_context(Some(who), None);
             self.post_game_event("minecraft:entity_interact", [at.x, at.y, at.z], ctx);
-            return (self.hurt_and_break(stack, 16), optional_event("brush"));
+            return (self.hurt_and_break(stack, 16), CLICK);
         }
-        set_success("brush", false);
         (Some(stack), FAIL)
     }
     /// `SulfurCubeBlockDispenseItemBehavior.dispenseBlock`: the first sulfur
@@ -2559,7 +2677,9 @@ impl Game<'_> {
             .collect();
         for i in cubes {
             let m = &self.mobs[i];
-            if m.is_baby() || m.extra.body_id() == Some(&*stack.item) {
+            // `SulfurCube.equipItem`: a baby or a primed cube declines, and
+            // so does one already carrying this item.
+            if m.is_baby() || sulfur_cube::primed(m) || m.extra.body_id() == Some(&*stack.item) {
                 continue;
             }
             let (at, height) = (m.position, f64::from(m.height()));
@@ -2574,7 +2694,9 @@ impl Game<'_> {
             }));
             m.persistent = true;
             let (at, id) = (m.position, m.id);
-            // setItemSlot: a body item without `equippable` posts UNEQUIP.
+            // setItemSlot(BODY, stack): a body item without `equippable`
+            // posts UNEQUIP on every swallow, first or replacing (the
+            // dispenser parity oracle records it for an empty-bodied cube).
             let ctx = self.who_context(Some(horizon_client::mobs::Who::Mob(id)), None);
             self.post_game_event("minecraft:unequip", [at.x, at.y, at.z], ctx);
             self.audio.play(
@@ -2597,13 +2719,16 @@ impl Game<'_> {
         let state = self.block_at(target);
         // HoneycombItem.getWaxed, as the player's honeycomb waxes.
         let Some(waxed) = self.honeycomb_waxed(state) else {
-            return Ok((
-                self.default_execute(pos, facing, stack),
-                optional_event("honeycomb"),
-            ));
+            // The chain's next behaviour is drop_item.
+            return Ok((self.default_execute(pos, facing, stack), CLICK));
         };
-        set_success("honeycomb", true);
         self.level_set([target.0, target.1, target.2], waxed)?;
+        self.post_block_game_event(
+            "minecraft:block_change",
+            [target.0, target.1, target.2],
+            None,
+            Some(waxed),
+        );
         self.level_events
             .push(horizon_world::level::LevelEvent::LevelEvent {
                 id: 3003,
@@ -2630,9 +2755,8 @@ impl Game<'_> {
         let water = stack.potion() == Some("minecraft:water");
         let name = self.dispenser_block_name(target);
         if !water || !self.in_block_tag("minecraft:convertible_to_mud", &name) {
-            // The inner default behaviour dispenses, then the potion's own
-            // events play on top.
-            return Ok((self.dispense_default_in_level(pos, facing, stack), CLICK));
+            // The chain's next behaviour is drop_item.
+            return Ok((self.default_execute(pos, facing, stack), CLICK));
         }
         // The server picks the splash positions with the level random.
         for _ in 0..5 {
@@ -2837,6 +2961,58 @@ mod tests {
                     "minecraft:block.dispenser.dispense"
                 );
             });
+        });
+    }
+
+    /// `AbstractArrow`'s constructor is the only projectile constructor that
+    /// applies a stack's implicit components: a dispensed snowball from a
+    /// `can_break` stack saves no predicate, a dispensed arrow saves its
+    /// stack's.
+    #[test]
+    #[ignore = "daily"]
+    fn a_dispensed_snowball_gains_no_can_break_but_a_dispensed_arrow_keeps_its_stacks() {
+        use horizon_client::chunk::Chunk;
+        use std::sync::Arc;
+
+        super::super::native_entity_refs::tests::with_game(|game| {
+            game.options.dedicated = Some(Vec::new());
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+            let predicate = horizon_core::nbt::parse_snbt("{blocks:\"minecraft:chorus_flower\"}")
+                .unwrap()
+                .0;
+            let stack_with = |item: &str| {
+                let mut stack = ItemStack::new(item, 1);
+                stack
+                    .data_mut()
+                    .set_other("minecraft:can_break", Some(predicate.clone()));
+                stack
+            };
+            let dispensed = |game: &mut Game<'_>, item: &str| {
+                let before = game.creatures.projectiles.iter().count();
+                game.dispense_item((5, 64, 5), Direction::East, stack_with(item))
+                    .unwrap();
+                game.creatures.projectiles[before].clone()
+            };
+            let snowball = dispensed(game, "minecraft:snowball");
+            assert!(matches!(snowball.kind, ProjectileKind::Snowball));
+            assert!(snowball.can_break.is_none());
+            assert!(
+                horizon_client::entity_nbt::throwable_to_nbt(&snowball, [1; 4], None, None)
+                    .unwrap()
+                    .get("can_break")
+                    .is_none()
+            );
+            let arrow = dispensed(game, "minecraft:arrow");
+            assert!(matches!(arrow.kind, ProjectileKind::Arrow { .. }));
+            assert_eq!(arrow.can_break.as_ref(), Some(&predicate));
+            assert_eq!(
+                horizon_client::entity_nbt::arrow_to_nbt(&arrow, [1; 4], None, None, None)
+                    .unwrap()
+                    .get("can_break"),
+                Some(&predicate)
+            );
         });
     }
 
@@ -3278,6 +3454,51 @@ mod tests {
         });
     }
 
+    /// `setItemSlot(BODY, stack)` on a body item without `equippable` posts
+    /// UNEQUIP on every swallow: the dispenser parity oracle records exactly
+    /// one for a first swallow into an empty body and one for the swallow
+    /// that replaces it.
+    #[test]
+    #[ignore = "daily"]
+    fn a_sulfur_cubes_swallow_posts_an_unequip_each_time() {
+        super::super::native_entity_refs::tests::with_game(|game| {
+            let kind = game
+                .res
+                .mob_types()
+                .get("minecraft:sulfur_cube")
+                .unwrap()
+                .clone();
+            game.mobs
+                .push(Mob::new(12, kind, Vec3::new(0.5, 0.0, 0.5), 0.0));
+            crate::game::dispense_fixture::start_recording();
+            assert!(game.sulfur_cube_swallow((0, 0, 0), &ItemStack::new("minecraft:dirt", 1)));
+            assert_eq!(
+                game.mobs[0].equipment_stacks()[6],
+                Some(ItemStack::new("minecraft:dirt", 1))
+            );
+            let first = crate::game::dispense_fixture::stop_recording();
+            assert_eq!(
+                first
+                    .iter()
+                    .filter(|e| e.ends_with("minecraft:unequip"))
+                    .count(),
+                1,
+                "the first swallow posted one unequip: {first:?}"
+            );
+            crate::game::dispense_fixture::start_recording();
+            assert!(game.sulfur_cube_swallow((0, 0, 0), &ItemStack::new("minecraft:stone", 1)));
+            let events = crate::game::dispense_fixture::stop_recording();
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| e.ends_with("minecraft:unequip"))
+                    .count(),
+                1,
+                "the replacing swallow posted one unequip: {events:?}"
+            );
+        });
+    }
+
     /// `tryIgniteExplosiveEntities`: a flint-and-steel dispenser lights the
     /// cube in front of it, and the primed sound plays exactly once — the
     /// shared `primeTime` emission, with nothing left queued to sound again.
@@ -3313,7 +3534,8 @@ mod tests {
                     ItemStack::new("minecraft:flint_and_steel", 1),
                 )
                 .unwrap();
-            assert_eq!(event, CLICK);
+            // 26.4: ignite success plays the flint sound directly, no click event.
+            assert_eq!(event, 0);
             assert_eq!(left.map(|s| s.damage), Some(1), "the steel took the wear");
             let cube = &game.mobs[0];
             assert!(sulfur_cube::primed(cube), "the fuse is lit");
@@ -3331,6 +3553,60 @@ mod tests {
                 "nothing queued to sound a second time: {:?}",
                 cube.outbox
             );
+        });
+    }
+
+    /// With `tnt_explodes` off, `primeTime` fails: flint and steel does not
+    /// light the cube (and falls through to a plain failure here), while a
+    /// TNT dispenser still feeds the cube in front of it.
+    #[test]
+    #[ignore = "daily"]
+    fn tnt_explodes_off_gates_priming_but_not_swallowing() {
+        super::super::native_entity_refs::tests::with_game(|game| {
+            game.world.chunks.insert(
+                (0, 0),
+                std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+            );
+            assert!(game.ui.rules.set(
+                "tnt_explodes",
+                horizon_client::gamerules::Value::Bool(false)
+            ));
+            let kind = game
+                .res
+                .mob_types()
+                .get("minecraft:sulfur_cube")
+                .unwrap()
+                .clone();
+            let mut mob = Mob::new(
+                12,
+                kind,
+                horizon_core::geometry::Vec3::new(1.5, 0.0, 0.5),
+                0.0,
+            );
+            mob.extra.set_body(Some("minecraft:tnt".into()));
+            mob.extra.armor_attributes = game.motion.attributes.create(&mob.kind.id).map(Box::new);
+            sulfur_cube::adopt_body(&mut mob);
+            game.mobs.push(mob);
+            let (left, event) = game
+                .dispense_flint_and_steel(
+                    (0, 0, 0),
+                    Direction::East,
+                    ItemStack::new("minecraft:flint_and_steel", 1),
+                )
+                .unwrap();
+            assert_eq!(event, FAIL, "no priming with the rule off");
+            assert_eq!(left.map(|s| s.damage), Some(0), "the steel is unworn");
+            assert!(!sulfur_cube::primed(&game.mobs[0]), "the fuse stays unlit");
+            // The TNT chain's equip runs before the rule-gated prime.
+            game.mobs[0].extra.set_body_stack(None);
+            let (left, event) = game.dispense_tnt(
+                (0, 0, 0),
+                Direction::East,
+                ItemStack::new("minecraft:tnt", 2),
+            );
+            assert_eq!(event, CLICK, "the cube swallows with the rule off");
+            assert_eq!(left.map(|s| s.count), Some(1));
+            assert_eq!(game.mobs[0].extra.body_id(), Some("minecraft:tnt"));
         });
     }
 

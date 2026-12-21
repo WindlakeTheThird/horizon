@@ -4,6 +4,13 @@ use super::*;
 use crate::Error;
 
 pub(super) fn read(kind: i32, r: &mut Reader) -> Result<Option<Vec<u8>>> {
+    if matches!(kind, component::CONSUMABLE | component::DEATH_PROTECTION)
+        && matches!(ids::active(), Some((_, ids::Way::Up)))
+    {
+        // An older client writes the sounds and mob effects of its own registries and a teleport_randomly
+        // effect without the directional_particles flag that 26.3 added.
+        return consume_rewrite(kind, r, true).map(Some);
+    }
     if matches!(
         kind,
         component::ENTITY_DATA
@@ -16,50 +23,255 @@ pub(super) fn read(kind: i32, r: &mut Reader) -> Result<Option<Vec<u8>>> {
         // An older sender's embedded sign lines and custom names are JSON strings;
         // stored raw values are pinned, so they become components here (the mirror
         // of the down conversion, which would otherwise encode the string again).
-        return entity_data_up(kind, r).map(Some);
+        // Then 26.3's entity and block entity type ids, which this early return would skip.
+        let up = entity_data_up(kind, r)?;
+        return Ok(Some(
+            super::v26_3::read(kind, &mut Reader::new(&up))?.unwrap_or(up),
+        ));
     }
     if ids::quirks().components_before_1_21_6 {
         rewrite(kind, r, true)
+    } else if kind == component::ATTRIBUTE_MODIFIERS && renumbers_attributes(ids::quirks()) {
+        attribute_ids(r, true).map(Some)
     } else {
         Ok(None)
     }
 }
 
-pub(super) fn write(kind: i32, bytes: &[u8]) -> Option<Vec<u8>> {
+pub(super) fn write(kind: i32, bytes: &[u8]) -> Result<Option<Vec<u8>>> {
     if kind == component::BLOCKS_ATTACKS
         && matches!(ids::active(), Some((ids, ids::Way::Down)) if ids.quirks.blocks_attacks_bypass_is_tag)
     {
-        return super::skip::blocks_attacks_bypass(bytes, false).ok();
+        return super::skip::blocks_attacks_bypass(bytes, false).map(Some);
+    }
+    if kind == component::DAMAGE_RESISTANT
+        && matches!(ids::active(), Some((ids, ids::Way::Down)) if !ids.quirks.either_holders_and_tag_resistance)
+    {
+        return renumber_damage_holder_set(&mut Reader::new(bytes)).map(Some);
+    }
+    if super::client_before_26_3()
+        && matches!(kind, component::CONSUMABLE | component::DEATH_PROTECTION)
+    {
+        return consume_rewrite(kind, &mut Reader::new(bytes), false).map(Some);
     }
     if kind == component::REPAIRABLE && matches!(ids::active(), Some((_, ids::Way::Down))) {
-        return renumber_item_holder_set(&mut Reader::new(bytes)).ok();
+        return renumber_item_holder_set(&mut Reader::new(bytes)).map(Some);
+    }
+    if matches!(ids::active(), Some((_, ids::Way::Down)))
+        && matches!(
+            kind,
+            component::ENTITY_DATA
+                | component::BLOCK_ENTITY_DATA
+                | component::BEES
+                | component::MOB_VISIBILITY
+        )
+    {
+        return typed_entity_down(kind, &mut Reader::new(bytes)).map(Some);
     }
     if matches!(ids::active(), Some((_, ids::Way::Down)))
         && ids::quirks_written().components_before_1_21_5
     {
-        // Entity-data compounds carry text (CustomName, sign lines) that a pre-1.21.5
-        // client reads as JSON strings, like the block-entity packets' tags.
+        // Bucket entity data carries no type id: only its text takes the
+        // JSON-string form a pre-1.21.5 client reads. Sign text and
+        // map-decoration names likewise take the older event spelling.
         let converted = match kind {
-            component::ENTITY_DATA | component::BLOCK_ENTITY_DATA => {
-                entity_data_down(bytes, true).ok()
-            }
-            component::BUCKET_ENTITY_DATA => entity_data_down(bytes, false).ok(),
-            component::BEES => bees_down(bytes).ok(),
-            // Sign text and map-decoration names are raw components: their text takes the
-            // older event spelling like every other component written down.
+            component::BUCKET_ENTITY_DATA => entity_data_down(bytes, kind).ok(),
             component::SIGN_TEXT_FRONT | component::SIGN_TEXT_BACK => sign_text_down(bytes).ok(),
             component::MAP_DECORATIONS => map_decorations_down(bytes).ok(),
             _ => None,
         };
         if let Some(converted) = converted {
-            return Some(converted);
+            return Ok(Some(converted));
         }
     }
     if matches!(ids::active(), Some((ids, ids::Way::Down)) if ids.quirks.components_before_1_21_6) {
-        rewrite(kind, &mut Reader::new(bytes), false).ok().flatten()
+        rewrite(kind, &mut Reader::new(bytes), false)
+    } else if kind == component::ATTRIBUTE_MODIFIERS
+        && matches!(ids::active(), Some((ids, ids::Way::Down)) if renumbers_attributes(ids.quirks))
+    {
+        attribute_ids(&mut Reader::new(bytes), false).map(Some)
     } else {
-        None
+        Ok(None)
     }
+}
+
+/// Whether the release numbers attributes differently from the pinned registry: 1.21.6 to 1.21.11 and 26.1.x.
+/// (Before 1.21.6 the components are rewritten whole, so those releases never reach this.)
+fn renumbers_attributes(quirks: ids::Quirks) -> bool {
+    quirks.either_holders_and_tag_resistance || quirks.attribute_ids_renumbered
+}
+
+/// Attribute modifiers in the pinned layout, each attribute's id renumbered the way the active direction says
+/// (read from the 1.21.6 to 1.21.11 releases, which keep the pinned layout but number attributes their own way).
+/// Everything after the id is the same on both sides, so it is copied as it is.
+fn attribute_ids(r: &mut Reader, up: bool) -> Result<Vec<u8>> {
+    let n = r.count(65536)?;
+    let mut kept = 0;
+    let mut body = Writer::new();
+    for _ in 0..n {
+        let attribute = ids::attribute(r.varint()?);
+        let start = r.position();
+        r.string(32767)?;
+        r.f64()?;
+        r.varint()?;
+        r.varint()?;
+        match r.varint()? {
+            0 | 1 => {}
+            2 => {
+                r.nbt()?;
+            }
+            _ => return Err(Error::new("unknown attribute modifier display")),
+        }
+        if attribute < 0 {
+            // An attribute the older client lacks: its id would lie past that client's registry and kick it, so the
+            // modifier is left out. A client cannot send one it does not have.
+            if up {
+                return Err(Error::new("attribute absent from target registry"));
+            }
+            continue;
+        }
+        kept += 1;
+        body.varint(attribute);
+        body.bytes(r.since(start));
+    }
+    let mut w = Writer::new();
+    w.varint(kept);
+    w.bytes(&body.data);
+    Ok(w.data)
+}
+
+/// TypedEntityData and the bee/mob-visibility holder sets written for an
+/// older client: their entity (or block entity) type ids in its numbering,
+/// compounds and tick counts as stored. An occupant or type it lacks is
+/// left out; a typed datum whose type it lacks refuses the whole value
+/// (written as stored, as before).
+fn typed_entity_down(kind: i32, r: &mut Reader) -> Result<Vec<u8>> {
+    let mut w = Writer::new();
+    match kind {
+        component::ENTITY_DATA | component::BLOCK_ENTITY_DATA => {
+            let ty = r.varint()?;
+            let mapped = if kind == component::BLOCK_ENTITY_DATA {
+                ids::block_entity_type(ty)
+            } else {
+                ids::entity_type(ty)
+            };
+            if mapped < 0 {
+                return Err(Error::new("entity type absent from the client's registry"));
+            }
+            w.varint(mapped);
+            let start = r.position();
+            let mut tag = r.nbt()?;
+            if ids::quirks_written().components_before_1_21_5 {
+                // Pre-1.21.5 reads the embedded text as JSON strings.
+                crate::adapter::client_session::text_down::block_entity_text_down(&mut tag);
+                if !writable(&tag) {
+                    return Err(Error::new("entity data too deep to write"));
+                }
+                w.nbt(&tag);
+            } else {
+                w.bytes(r.since(start));
+            }
+        }
+        component::BEES => {
+            let text_legacy = ids::quirks_written().components_before_1_21_5;
+            let n = r.count(r.remaining())?;
+            let mut entries: Vec<Vec<u8>> = r.vec_for(n)?;
+            for _ in 0..n {
+                let ty = ids::entity_type(r.varint()?);
+                let start = r.position();
+                let mut tag = r.nbt()?;
+                let ticks1 = r.varint()?;
+                let ticks2 = r.varint()?;
+                if ty >= 0 {
+                    let mut entry = Writer::new();
+                    entry.varint(ty);
+                    if text_legacy {
+                        crate::adapter::client_session::text_down::block_entity_text_down(&mut tag);
+                        if !writable(&tag) {
+                            return Err(Error::new("bee entity data too deep to write"));
+                        }
+                        entry.nbt(&tag);
+                        entry.varint(ticks1);
+                        entry.varint(ticks2);
+                    } else {
+                        entry.bytes(r.since(start));
+                    }
+                    Reader::grow_charged(&mut entries, n);
+                    r.charge(entry.data.len())?;
+                    entries.push(entry.data);
+                }
+            }
+            w.varint(entries.len() as i32);
+            for entry in entries {
+                w.bytes(&entry);
+            }
+        }
+        component::MOB_VISIBILITY => {
+            match r.varint()? {
+                0 => {
+                    w.varint(0);
+                    w.string(&r.string(32767)?);
+                }
+                first => {
+                    let n = usize::try_from(first)
+                        .map_err(|_| Error::new("negative holder set size"))?
+                        - 1;
+                    if n > r.remaining() {
+                        return Err(Error::new("holder set past the end"));
+                    }
+                    let types: Vec<i32> = (0..n)
+                        .map(|_| r.varint().map(ids::entity_type))
+                        .collect::<Result<Vec<_>>>()?
+                        .into_iter()
+                        .filter(|&ty| ty >= 0)
+                        .collect();
+                    w.varint(types.len() as i32 + 1);
+                    for ty in types {
+                        w.varint(ty);
+                    }
+                }
+            }
+            w.f32(r.f32()?);
+        }
+        _ => return Err(Error::new("not a typed entity datum")),
+    }
+    Ok(w.data)
+}
+
+/// A `HolderSet<DamageType>` value renumbered for this thread's direction:
+/// its entries are damage types, a synchronised registry, read in the
+/// sender's synced numbering, written in the pinned version's on the way
+/// up and the older client's on the way down. A named tag passes through;
+/// a type the client lacks becomes its generic stand-in, as `synced_down`
+/// maps it.
+fn renumber_damage_holder_set(r: &mut Reader) -> Result<Vec<u8>> {
+    let mut w = Writer::new();
+    match r.varint()? {
+        0 => {
+            w.varint(0);
+            w.string(&r.string(32767)?);
+        }
+        first => {
+            let n = usize::try_from(first).map_err(|_| Error::new("negative holder set size"))? - 1;
+            if n > r.remaining() {
+                return Err(Error::new("holder set past the end"));
+            }
+            let types: Vec<i32> = (0..n)
+                .map(|_| {
+                    r.varint()
+                        .map(|id| ids::synced_down("minecraft:damage_type", id))
+                })
+                .collect::<Result<Vec<_>>>()?
+                .into_iter()
+                .flatten()
+                .collect();
+            w.varint(types.len() as i32 + 1);
+            for dtype in types {
+                w.varint(dtype);
+            }
+        }
+    }
+    Ok(w.data)
 }
 
 /// A `HolderSet<Item>` value renumbered for this thread's direction: read
@@ -140,11 +352,20 @@ fn writable(tag: &Tag) -> bool {
 
 /// An entity-data value for an older client: the embedded compound's text in the JSON-string
 /// form it reads (with its type id copied, where the component carries one).
-fn entity_data_down(bytes: &[u8], typed: bool) -> Result<Vec<u8>> {
+fn entity_data_down(bytes: &[u8], kind: i32) -> Result<Vec<u8>> {
     let mut r = Reader::new(bytes);
     let mut w = Writer::new();
-    if typed {
-        w.varint(r.varint()?);
+    if kind != component::BUCKET_ENTITY_DATA {
+        let ty = r.varint()?;
+        let mapped = if kind == component::BLOCK_ENTITY_DATA {
+            ids::block_entity_type(ty)
+        } else {
+            ids::entity_type(ty)
+        };
+        if mapped < 0 {
+            return Err(Error::new("entity type absent from the client's registry"));
+        }
+        w.varint(mapped);
     }
     let mut tag = r.nbt()?;
     crate::adapter::client_session::text_down::block_entity_text_down(&mut tag);
@@ -158,29 +379,184 @@ fn entity_data_down(bytes: &[u8], typed: bool) -> Result<Vec<u8>> {
     Ok(w.data)
 }
 
-/// A bees value for an older client: each occupant's entity-data text in the JSON-string form.
-fn bees_down(bytes: &[u8]) -> Result<Vec<u8>> {
-    let mut r = Reader::new(bytes);
-    let mut w = Writer::new();
-    let n = r.count(r.remaining())?;
-    w.varint(n as i32);
-    for _ in 0..n {
-        w.varint(r.varint()?);
-        let mut tag = r.nbt()?;
-        crate::adapter::client_session::text_down::block_entity_text_down(&mut tag);
-        if !writable(&tag) {
-            return Err(Error::new("bee entity data too deep to write"));
+/// A consumable or death-protection value renumbered for the other side:
+/// mob effects it lacks drop out of apply/remove lists; other effect
+/// kinds pass through with their fields restated, and sounds are
+/// renumbered (a sound written down that the client lacks stands in as
+/// its first sound event instead of losing the whole component).
+/// A consumable's sound holder: like `sound`, but a sound the older
+/// client lacks stands in as its first sound event (down only), so the
+/// component's filtered effects are not lost with the sound.
+fn consume_sound(r: &mut Reader, w: &mut Writer, stand_in: bool) -> Result<()> {
+    let holder = r.varint()?;
+    if holder == 0 {
+        w.varint(0);
+        w.string(&r.string(32767)?);
+        let fixed = r.bool()?;
+        w.bool(fixed);
+        if fixed {
+            w.f32(r.f32()?);
         }
-        w.nbt(&tag);
-        w.varint(r.varint()?);
-        w.varint(r.varint()?);
+    } else {
+        // 0 would say a direct sound follows: an event the other side lacks is refused
+        // instead, except where `stand_in` (a consumable's sounds): there the other
+        // side's first sound event stands in, so the rest of the component (its
+        // filtered effects) is not lost with the sound.
+        let mapped = match ids::active() {
+            None => holder.checked_sub(1),
+            Some((ids, ids::Way::Down)) => holder.checked_sub(1).and_then(|id| {
+                ids::down_or_substitute(ids.sound_event, ids.substitutes.sound_event, id)
+            }),
+            Some((ids, ids::Way::Up)) => {
+                holder.checked_sub(1).and_then(|id| ids.sound_event.up(id))
+            }
+        };
+        match mapped {
+            Some(id) => w.varint(id + 1),
+            None if stand_in && matches!(ids::active(), Some((_, ids::Way::Down))) => {
+                w.varint(1);
+            }
+            None => {
+                return Err(Error::new(
+                    "equip sound absent from the other side's registry",
+                ));
+            }
+        }
     }
-    if r.remaining() != 0 {
-        return Err(Error::new("trailing bees bytes"));
+    Ok(())
+}
+fn consume_rewrite(kind: i32, r: &mut Reader, up: bool) -> Result<Vec<u8>> {
+    let mut w = Writer::new();
+    if kind == component::CONSUMABLE {
+        w.f32(r.f32()?);
+        w.varint(r.varint()?);
+        // The pinned 26.4 sound is optional (absent: the default eating sound); an older
+        // client writes it directly, so reading one writes the flag as present.
+        if up {
+            w.bool(true);
+            consume_sound(r, &mut w, true)?;
+        } else if r.bool()? {
+            consume_sound(r, &mut w, true)?;
+        } else {
+            w.varint(0);
+            w.string("minecraft:entity.generic.eat");
+            w.bool(false);
+        }
+        w.bool(r.bool()?);
+    }
+    let n = r.count(r.remaining())?;
+    let mut effects: Vec<Vec<u8>> = r.vec_for(n)?;
+    for _ in 0..n {
+        Reader::grow_charged(&mut effects, n);
+        let effect = consume_effect_rewrite(r, up)?;
+        r.charge(effect.len())?;
+        effects.push(effect);
+    }
+    w.varint(effects.len() as i32);
+    for effect in effects {
+        w.bytes(&effect);
     }
     Ok(w.data)
 }
-
+fn remap_effect(id: i32, up: bool) -> Option<i32> {
+    let (ids, _) = ids::active()?;
+    if up {
+        ids.mob_effect.up(id)
+    } else {
+        ids.mob_effect.down(id)
+    }
+}
+fn consume_effect_rewrite(r: &mut Reader, up: bool) -> Result<Vec<u8>> {
+    let mut w = Writer::new();
+    match r.varint()? {
+        // apply_effects: effects, probability.
+        0 => {
+            w.varint(0);
+            let n = r.count(r.remaining())?;
+            let mut entries: Vec<Vec<u8>> = r.vec_for(n)?;
+            for _ in 0..n {
+                Reader::grow_charged(&mut entries, n);
+                let effect = r.varint()?;
+                let start = r.position();
+                effect_details_down(r)?;
+                if let Some(mapped) = remap_effect(effect, up) {
+                    let mut entry = Writer::new();
+                    entry.varint(mapped);
+                    entry.bytes(r.since(start));
+                    r.charge(entry.data.len())?;
+                    entries.push(entry.data);
+                }
+            }
+            w.varint(entries.len() as i32);
+            for entry in entries {
+                w.bytes(&entry);
+            }
+            w.f32(r.f32()?);
+        }
+        // remove_effects: a mob effect holder set.
+        1 => {
+            w.varint(1);
+            match r.varint()? {
+                0 => {
+                    w.varint(0);
+                    w.string(&r.string(32767)?);
+                }
+                first => {
+                    let n = usize::try_from(first)
+                        .map_err(|_| Error::new("negative holder set size"))?
+                        - 1;
+                    if n > r.remaining() {
+                        return Err(Error::new("holder set past the end"));
+                    }
+                    let types: Vec<i32> = (0..n)
+                        .map(|_| r.varint().map(|id| remap_effect(id, up)))
+                        .collect::<Result<Vec<_>>>()?
+                        .into_iter()
+                        .flatten()
+                        .collect();
+                    w.varint(types.len() as i32 + 1);
+                    for ty in types {
+                        w.varint(ty);
+                    }
+                }
+            }
+        }
+        // clear_all_effects.
+        2 => {
+            w.varint(2);
+        }
+        // teleport_randomly: diameter, and directionalParticles from 26.3 on. Every older version lacks the
+        // flag: it is left out when written for one, and comes back as true (the default) when read from one.
+        3 => {
+            w.varint(3);
+            w.f32(r.f32()?);
+            if up {
+                w.bool(true);
+            } else {
+                r.bool()?;
+            }
+        }
+        // play_sound.
+        4 => {
+            w.varint(4);
+            consume_sound(r, &mut w, true)?;
+        }
+        other => return Err(Error::new(format!("unknown consume effect type {other}"))),
+    }
+    Ok(w.data)
+}
+fn effect_details_down(r: &mut Reader) -> Result<()> {
+    let _nested = Nested::enter()?;
+    r.varint()?;
+    r.varint()?;
+    r.bool()?;
+    r.bool()?;
+    r.bool()?;
+    if r.bool()? {
+        effect_details_down(r)?;
+    }
+    Ok(())
+}
 /// A sign text value for an older client: its message and filtered-message components in
 /// 1.21.4's event spelling, the colour and glowing flag copied.
 fn sign_text_down(bytes: &[u8]) -> Result<Vec<u8>> {
@@ -247,22 +623,22 @@ fn rewrite(kind: i32, r: &mut Reader, up: bool) -> Result<Option<Vec<u8>>> {
     match kind {
         component::ATTRIBUTE_MODIFIERS => {
             let n = r.count(65536)?;
-            w.varint(n as i32);
+            let mut kept = 0;
+            let mut body = Writer::new();
             for _ in 0..n {
                 let attribute = r.varint()?;
                 let mapped = match ids::active() {
                     Some((ids, ids::Way::Up)) => ids.attribute.up(attribute),
                     Some((ids, ids::Way::Down)) => ids.attribute.down(attribute),
                     None => Some(attribute),
-                }
-                .ok_or_else(|| Error::new("attribute absent from target registry"))?;
-                w.varint(mapped);
-                w.string(&r.string(32767)?);
-                w.f64(r.f64()?);
-                w.varint(r.varint()?);
-                w.varint(r.varint()?);
+                };
+                let mut entry = Writer::new();
+                entry.string(&r.string(32767)?);
+                entry.f64(r.f64()?);
+                entry.varint(r.varint()?);
+                entry.varint(r.varint()?);
                 if up {
-                    w.varint(0); // Display.Default, added in 1.21.6.
+                    entry.varint(0); // Display.Default, added in 1.21.6.
                 } else {
                     match r.varint()? {
                         0 | 1 => {}
@@ -272,11 +648,31 @@ fn rewrite(kind: i32, r: &mut Reader, up: bool) -> Result<Option<Vec<u8>>> {
                         _ => return Err(Error::new("unknown attribute modifier display")),
                     }
                 }
+                match mapped {
+                    Some(mapped) => {
+                        kept += 1;
+                        body.varint(mapped);
+                        body.bytes(&entry.data);
+                    }
+                    // An attribute the older client lacks: its id would lie past that client's registry and kick it,
+                    // so the modifier is left out. A client cannot send one it does not have.
+                    None if !up => {}
+                    None => return Err(Error::new("attribute absent from target registry")),
+                }
             }
+            w.varint(kept);
+            w.bytes(&body.data);
         }
         component::EQUIPPABLE => {
             w.varint(r.varint()?);
-            sound(r, &mut w)?;
+            if up {
+                w.bool(true);
+                sound(r, &mut w)?;
+            } else if r.bool()? {
+                sound(r, &mut w)?;
+            } else {
+                direct_sound(&mut w, "minecraft:item.armor.equip_generic");
+            }
             for _ in 0..2 {
                 let present = r.bool()?;
                 w.bool(present);
@@ -324,15 +720,25 @@ fn rewrite(kind: i32, r: &mut Reader, up: bool) -> Result<Option<Vec<u8>>> {
             }
             if up {
                 w.bool(false); // Equippable's default canBeSheared.
-                w.varint(1448); // Pinned item.shears.snip (1447) as a sound holder.
+                w.bool(true);
+                w.varint(1000); // Pinned item.shears.snip (999) as a sound holder.
             } else {
                 r.bool()?;
-                skip_sound(r)?;
+                // Older clients have no shearing fields: drop the sound, present or not.
+                if r.bool()? {
+                    skip_sound(r)?;
+                }
             }
         }
         _ => return Ok(None),
     }
     Ok(Some(w.data))
+}
+
+fn direct_sound(w: &mut Writer, id: &str) {
+    w.varint(0);
+    w.string(id);
+    w.bool(false);
 }
 
 /// A sound holder that isn't written on: read past, whatever the other side has.
@@ -391,6 +797,115 @@ mod tests {
             Reader::new(&out.data).varint().unwrap(),
             ids::sound_event(known) + 1
         );
+    }
+
+    #[test]
+    fn an_unavailable_equip_sound_drops_the_component_from_the_wire() {
+        let _down = ids::renumbering(ServerVersion::V1_21_5.ids().unwrap(), Way::Down);
+        let mut stack = Stack::new(1, 1);
+        // Chest, present sound holder 261 + 1, no asset, overlay or entity set.
+        stack.added.push((
+            component::EQUIPPABLE,
+            Component::Raw(bytes("04018602000000010101000000")),
+        ));
+        let mut w = Writer::new();
+        Slot::write(&Some(stack), &mut w);
+        assert_eq!(w.data, [1, 1, 0, 0]);
+    }
+
+    /// From 1.21.6 the pinned layout is kept, but attribute ids are the older release's: attack damage is 3 in
+    /// 26.3 and 2 in 1.21.11, where 3 is attack knockback. Only that id changes; the rest is copied both ways.
+    #[test]
+    fn attribute_ids_are_renumbered_from_1_21_6_and_the_rest_is_copied() {
+        // One modifier: attack damage, id "minecraft:test", amount 2.5, add_value, any slot, default display.
+        let pinned = bytes(concat!(
+            "01",
+            "03",
+            "0e",
+            "6d696e6563726166743a74657374",
+            "4004000000000000",
+            "000000"
+        ));
+        let old = bytes(concat!(
+            "01",
+            "02",
+            "0e",
+            "6d696e6563726166743a74657374",
+            "4004000000000000",
+            "000000"
+        ));
+        {
+            let _down = ids::renumbering(ServerVersion::V1_21_11.ids().unwrap(), Way::Down);
+            assert_eq!(
+                write(component::ATTRIBUTE_MODIFIERS, &pinned).unwrap(),
+                Some(old.clone())
+            );
+        }
+        {
+            let _up = ids::renumbering(ServerVersion::V1_21_11.ids().unwrap(), Way::Up);
+            let read_back = read(component::ATTRIBUTE_MODIFIERS, &mut Reader::new(&old)).unwrap();
+            assert_eq!(read_back, Some(pinned));
+        }
+    }
+
+    /// 26.1 numbers attributes as 1.21.11 does (attack damage 2, pinned 3), so its modifiers are renumbered the same
+    /// way both ways. 26.2 has the pinned numbering, so its bytes are left as they are.
+    #[test]
+    fn attribute_ids_are_renumbered_for_26_1_and_not_for_26_2() {
+        // The same one modifier as above: attack damage (pinned 3), id "minecraft:test", amount 2.5, add_value.
+        let pinned = bytes(concat!(
+            "01",
+            "03",
+            "0e",
+            "6d696e6563726166743a74657374",
+            "4004000000000000",
+            "000000"
+        ));
+        let old = bytes(concat!(
+            "01",
+            "02",
+            "0e",
+            "6d696e6563726166743a74657374",
+            "4004000000000000",
+            "000000"
+        ));
+        {
+            let _down = ids::renumbering(ServerVersion::V26_1.ids().unwrap(), Way::Down);
+            assert_eq!(
+                write(component::ATTRIBUTE_MODIFIERS, &pinned).unwrap(),
+                Some(old.clone())
+            );
+        }
+        {
+            let _up = ids::renumbering(ServerVersion::V26_1.ids().unwrap(), Way::Up);
+            let read_back = read(component::ATTRIBUTE_MODIFIERS, &mut Reader::new(&old)).unwrap();
+            assert_eq!(read_back, Some(pinned.clone()));
+        }
+        {
+            let _down = ids::renumbering(ServerVersion::V26_2.ids().unwrap(), Way::Down);
+            assert_eq!(
+                write(component::ATTRIBUTE_MODIFIERS, &pinned).unwrap(),
+                None
+            );
+        }
+    }
+
+    /// An attribute the older client lacks (pinned 0, `air_drag_modifier`, is in no release before 26.2) is left out
+    /// of the list, and the modifiers around it keep their renumbered ids; the count shrinks with it.
+    #[test]
+    fn modifiers_of_attributes_the_client_lacks_are_left_out_from_1_21_6() {
+        let entry = |attribute: &str| {
+            format!("{attribute}0e6d696e6563726166743a746573744004000000000000000000")
+        };
+        let pinned = bytes(&format!("02{}{}", entry("00"), entry("03")));
+        let old = bytes(&format!("01{}", entry("02")));
+        for version in [ServerVersion::V1_21_11, ServerVersion::V26_1] {
+            let _down = ids::renumbering(version.ids().unwrap(), Way::Down);
+            assert_eq!(
+                write(component::ATTRIBUTE_MODIFIERS, &pinned).unwrap(),
+                Some(old.clone())
+            );
+        }
     }
 
     fn styled_click() -> Tag {
@@ -481,7 +996,12 @@ mod tests {
         ] {
             let mut raw = Writer::new();
             if typed {
-                raw.varint(54);
+                // 26.4's block entity 54 has no 1.21.4 counterpart; 7 has one.
+                raw.varint(if kind == component::BLOCK_ENTITY_DATA {
+                    7
+                } else {
+                    54
+                });
             }
             raw.nbt(&Tag::compound([("CustomName", styled_click())]));
             let mut w = Writer::new();
@@ -490,9 +1010,6 @@ mod tests {
                 Component::Raw(raw.data).write(kind, &mut w);
             }
             let mut r = Reader::new(&w.data);
-            if typed {
-                assert_eq!(r.varint().unwrap(), 54, "kind {kind}");
-            }
             let tag = r.nbt().unwrap();
             let Tag::String(json) = tag.get("CustomName").unwrap() else {
                 panic!("a JSON string CustomName for kind {kind}: {tag:?}");
@@ -521,7 +1038,7 @@ mod tests {
         }
         let mut r = Reader::new(&w.data);
         assert_eq!(r.varint().unwrap(), 1);
-        assert_eq!(r.varint().unwrap(), 9);
+        // Before 1.21.9 the occupant's entity type VarInt (9 here) is not written.
         let tag = r.nbt().unwrap();
         let Tag::String(json) = tag.get("CustomName").unwrap() else {
             panic!("a JSON string CustomName: {tag:?}");
@@ -537,39 +1054,52 @@ mod tests {
     #[test]
     fn a_legacy_custom_name_is_normalized_on_read_not_double_encoded_on_write() {
         let mut legacy = Writer::new();
-        legacy.varint(54);
+        legacy.varint(1);
         legacy.nbt(&Tag::compound([(
             "CustomName",
             Tag::String("{\"text\":\"Bob\"}".into()),
         )]));
+        legacy.varint(600);
+        legacy.varint(0);
         let pinned = {
             let _up = ids::renumbering(ServerVersion::V1_21_4.ids().unwrap(), Way::Up);
-            match Component::read(component::ENTITY_DATA, &mut Reader::new(&legacy.data)).unwrap() {
+            match Component::read(component::BEES, &mut Reader::new(&legacy.data)).unwrap() {
                 Component::Raw(bytes) => bytes,
-                _ => panic!("entity data reads raw"),
+                _ => panic!("bees read raw"),
             }
         };
         let mut r = Reader::new(&pinned);
-        assert_eq!(r.varint().unwrap(), 54);
+        assert_eq!(r.varint().unwrap(), 1);
+        assert_eq!(
+            r.varint().unwrap(),
+            crate::adapter::pinned_ids::entity_type::BEE,
+            "the bee type a pre-1.21.9 sender does not send is put back"
+        );
         let tag = r.nbt().unwrap();
         assert_eq!(
             tag.get("CustomName"),
             Some(&Tag::String("Bob".into())),
             "normalized to the pinned component form: {tag:?}"
         );
+        assert_eq!(r.varint().unwrap(), 600);
+        assert_eq!(r.varint().unwrap(), 0);
+        assert_eq!(r.remaining(), 0);
         let mut w = Writer::new();
         {
             let _down = ids::renumbering(ServerVersion::V1_21_4.ids().unwrap(), Way::Down);
-            Component::Raw(pinned).write(component::ENTITY_DATA, &mut w);
+            Component::Raw(pinned).write(component::BEES, &mut w);
         }
         let mut r = Reader::new(&w.data);
-        assert_eq!(r.varint().unwrap(), 54);
+        assert_eq!(r.varint().unwrap(), 1);
         let tag = r.nbt().unwrap();
         assert_eq!(
             tag.get("CustomName"),
             Some(&Tag::String("\"Bob\"".into())),
             "encoded once, as a JSON string: {tag:?}"
         );
+        assert_eq!(r.varint().unwrap(), 600);
+        assert_eq!(r.varint().unwrap(), 0);
+        assert_eq!(r.remaining(), 0);
     }
 
     /// From 1.21.5 the embedded text is a component already: a literal name that merely
@@ -577,24 +1107,33 @@ mod tests {
     #[test]
     fn a_1_21_5_literal_quoted_name_is_not_parsed_as_json() {
         let mut sender = Writer::new();
-        sender.varint(54);
+        sender.varint(1);
         sender.nbt(&Tag::compound([(
             "CustomName",
             Tag::String("\"Bob\"".into()),
         )]));
+        sender.varint(600);
+        sender.varint(0);
         let read = {
             let _up = ids::renumbering(ServerVersion::V1_21_5.ids().unwrap(), Way::Up);
-            Component::read(component::ENTITY_DATA, &mut Reader::new(&sender.data)).unwrap()
+            Component::read(component::BEES, &mut Reader::new(&sender.data)).unwrap()
         };
         let Component::Raw(bytes) = read else {
-            panic!("entity data reads raw");
+            panic!("bees read raw");
         };
         let mut r = Reader::new(&bytes);
-        assert_eq!(r.varint().unwrap(), 54);
+        assert_eq!(r.varint().unwrap(), 1);
+        assert_eq!(
+            r.varint().unwrap(),
+            crate::adapter::pinned_ids::entity_type::BEE
+        );
         assert_eq!(
             r.nbt().unwrap().get("CustomName"),
             Some(&Tag::String("\"Bob\"".into()))
         );
+        assert_eq!(r.varint().unwrap(), 600);
+        assert_eq!(r.varint().unwrap(), 0);
+        assert_eq!(r.remaining(), 0);
     }
 
     fn bytes(hex: &str) -> Vec<u8> {
@@ -602,6 +1141,36 @@ mod tests {
             .step_by(2)
             .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn mob_visibility_down_takes_the_clients_entity_ids() {
+        use crate::adapter::{
+            ServerVersion,
+            ids::{self, Way},
+        };
+        let _down = ids::renumbering(ServerVersion::V26_2.ids().unwrap(), Way::Down);
+        // Holder [zombie 156 pinned] + visibility 0.5 -> [151] for the 26.2 client.
+        let mut stored = Writer::new();
+        stored.varint(2);
+        stored.varint(156);
+        stored.f32(0.5);
+        let down =
+            typed_entity_down(component::MOB_VISIBILITY, &mut Reader::new(&stored.data)).unwrap();
+        let mut want = Writer::new();
+        want.varint(2);
+        want.varint(151);
+        want.f32(0.5);
+        assert_eq!(down, want.data);
+        // Tag form passes through.
+        let mut tagged = Writer::new();
+        tagged.varint(0);
+        tagged.string("minecraft:bypasses_armor");
+        tagged.f32(0.25);
+        assert_eq!(
+            typed_entity_down(component::MOB_VISIBILITY, &mut Reader::new(&tagged.data)).unwrap(),
+            tagged.data
+        );
     }
 
     #[test]
@@ -689,7 +1258,10 @@ mod tests {
                 Slot::read(&mut r).unwrap()
             };
             assert_eq!(r.remaining(), 0, "{label}");
-            let mut expected = Slot::read(&mut Reader::new(&pinned)).unwrap();
+            let mut expected = {
+                let _up = ids::renumbering(ServerVersion::V26_3.ids().unwrap(), Way::Up);
+                Slot::read(&mut Reader::new(&pinned)).unwrap()
+            };
             let mut actual = stack.clone();
             actual
                 .as_mut()
@@ -714,5 +1286,19 @@ mod tests {
             let read_back = DelimitedSlot::read(&mut Reader::new(&w.data)).unwrap();
             assert_eq!(read_back, stack, "{label}");
         }
+    }
+
+    /// A modifier naming an attribute the older client lacks is left out (1.21.4 has no air_drag_modifier, pinned 0);
+    /// the others are renumbered (attack damage: pinned 3, 2 there) and lose the display VarInt 1.21.6 added.
+    #[test]
+    fn modifiers_of_attributes_the_client_lacks_are_left_out_before_1_21_6() {
+        let entry = "0e6d696e6563726166743a746573744004000000000000";
+        let pinned = bytes(&format!("0200{entry}00000003{entry}000000"));
+        let expected = bytes(&format!("0102{entry}0000"));
+        let _down = ids::renumbering(ServerVersion::V1_21_4.ids().unwrap(), Way::Down);
+        assert_eq!(
+            write(component::ATTRIBUTE_MODIFIERS, &pinned).unwrap(),
+            Some(expected)
+        );
     }
 }

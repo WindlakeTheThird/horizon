@@ -10,7 +10,7 @@
 //! by `post_glsl` and bound as vanilla binds it (`SamplerInfo`, `Globals`, the pass's
 //! own uniform blocks, a sampler per input: a target's colour or depth, or a
 //! `textures/effect/` image). Horizon's own WGSL stand-ins (`post_chain.wgsl`) for the
-//! vanilla `core/screenquad`, `post/rotscale`, `post/invert`, `post/blit`, `post/bits`,
+//! vanilla `core/screentriangle`, `post/rotscale`, `post/invert`, `post/blit`, `post/bits`,
 //! `post/color_convolve`, `post/box_blur` and `post/spiderclip` are only the fallback
 //! for a pass whose GLSL is missing or does not translate. A chain that cannot load
 //! (an unknown shader without a stand-in, a target the frame has no equivalent of)
@@ -23,6 +23,7 @@ use horizon_assets::resource_source::ResourceSource;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::mpsc;
+use wgpu::util::DeviceExt;
 
 /// `PostChain.MAIN_TARGET_ID`.
 const MAIN: &str = "minecraft:main";
@@ -334,8 +335,9 @@ impl Config {
 }
 
 /// A stand-in for a vanilla vertex shader: its entry point and uniform block.
-const VERTEX: [(&str, &str, &str); 2] = [
+const VERTEX: [(&str, &str, &str); 3] = [
     ("minecraft:core/screenquad", "vs_quad_gl", ""),
+    ("minecraft:core/screentriangle", "vs_quad_gl", ""),
     ("minecraft:post/rotscale", "vs_rotscale", "RotScaleConfig"),
 ];
 // The stand-ins are the fallback for a pass whose GLSL is missing or does not translate.
@@ -388,6 +390,7 @@ enum Block {
     Custom(wgpu::Buffer),
     /// A block the request sets every frame (`Extras::blocks`), by name.
     Dynamic(String, wgpu::Buffer),
+    ModEffect(wgpu::Buffer),
 }
 
 /// A pass running the resources' own GLSL, translated by `post_glsl`.
@@ -485,6 +488,8 @@ pub struct Request<'a> {
 /// declared targets (`post_targets`), kept between frames, and uniform blocks set every frame.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Extras {
+    /// Private per-chain values for the reserved HorizonModEffect uniform.
+    pub mod_effects: BTreeMap<String, [f32; 4]>,
     pub targets: BTreeMap<String, InternalTarget>,
     /// Each block's std140 bytes, by its name (`PolyGlobals`, an expression uniform's).
     pub blocks: BTreeMap<String, Vec<u8>>,
@@ -964,7 +969,6 @@ impl PostEffects {
     }
 
     /// A pass over the resources' own GLSL (`PostChain.createPass`).
-    #[allow(clippy::too_many_arguments)]
     fn translated_pass(
         root: &ResourceSource,
         device: &wgpu::Device,
@@ -1007,6 +1011,31 @@ impl PostEffects {
             let block = match name.as_str() {
                 "SamplerInfo" => Block::Info,
                 "Globals" => Block::Globals,
+                "HorizonModEffect" => {
+                    for module in [&program.vertex, &program.fragment] {
+                        for (_, var) in module.global_variables.iter() {
+                            if var
+                                .binding
+                                .as_ref()
+                                .is_some_and(|b| b.group == 0 && b.binding == *binding)
+                                && !matches!(
+                                    &module.types[var.ty].inner,
+                                    naga::TypeInner::Struct { span: 16, .. }
+                                )
+                            {
+                                return Err(format!(
+                                    "pass {n}: HorizonModEffect must be one std140 vec4"
+                                ));
+                            }
+                        }
+                    }
+                    Block::ModEffect(device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("Mod post effect parameters"),
+                        size: 16,
+                        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    }))
+                }
                 other if !p.uniforms.contains_key(other) && extras.blocks.contains_key(other) => {
                     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
                         label: Some("Post effect pack uniforms"),
@@ -1205,6 +1234,7 @@ impl PostEffects {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         queue.write_texture(
             texture.as_image_copy(),
@@ -1244,6 +1274,7 @@ impl PostEffects {
                 | wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = texture.create_view(&Default::default());
         (texture, view)
@@ -1255,7 +1286,6 @@ impl PostEffects {
     /// depth buffer, for a pass that reads the depth of `minecraft:main` (it must
     /// allow `TEXTURE_BINDING`; without it that depth reads as 1). Returns whether
     /// any chain ran.
-    #[allow(clippy::too_many_arguments)]
     pub fn apply(
         &mut self,
         device: &wgpu::Device,
@@ -1358,6 +1388,31 @@ impl PostEffects {
         let depth = depth.and(gl_depth.as_ref().map(|(_, v)| v));
         for id in &applied {
             let mut chain = self.chains.remove(id).flatten().expect("loaded above");
+            let params = req
+                .extras
+                .and_then(|e| e.mod_effects.get(id))
+                .copied()
+                .unwrap_or_default();
+            // Encode the upload before the draw. Two views can use different
+            // values for the same chain within a single queue submission.
+            let mut upload = None;
+            for (_, block) in chain
+                .passes
+                .iter()
+                .filter_map(|p| p.translated.as_ref())
+                .flat_map(|t| &t.blocks)
+            {
+                if let Block::ModEffect(buffer) = block {
+                    let source = upload.get_or_insert_with(|| {
+                        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("Mod effect frame values"),
+                            contents: bytemuck::bytes_of(&params),
+                            usage: wgpu::BufferUsages::COPY_SRC,
+                        })
+                    });
+                    encoder.copy_buffer_to_buffer(source, 0, buffer, 0, 16);
+                }
+            }
             self.run_chain(
                 device,
                 queue,
@@ -1463,6 +1518,7 @@ impl PostEffects {
                 usage: wgpu::TextureUsages::TEXTURE_BINDING
                     | wgpu::TextureUsages::RENDER_ATTACHMENT,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             let view = texture.create_view(&Default::default());
             self.gl_depth_target = Some((texture, view));
@@ -1497,7 +1553,6 @@ impl PostEffects {
         pass.draw(0..3, 0..1);
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn run_chain(
         &mut self,
         device: &wgpu::Device,
@@ -1523,7 +1578,12 @@ impl PostEffects {
             .collect();
         // PostChain.addToFrame: internal targets at their size, cleared to their
         // colour; a persistent one only when it is made.
-        let remade = chain.size != size || chain.textures.len() + 1 != chain.targets.len();
+        let remade = chain.size != size
+            || chain.textures.len() + 1 != chain.targets.len()
+            || chain
+                .textures
+                .first()
+                .is_some_and(|(texture, _)| texture.format() != format);
         if remade {
             chain.size = size;
             chain.textures = sizes[1..]
@@ -1555,6 +1615,7 @@ impl PostEffects {
                             usage: wgpu::TextureUsages::TEXTURE_BINDING
                                 | wgpu::TextureUsages::RENDER_ATTACHMENT,
                             view_formats: &[],
+                            texture_binding_view_dimension: None,
                         });
                         let view = texture.create_view(&Default::default());
                         (texture, view)
@@ -1662,7 +1723,6 @@ impl PostEffects {
     }
 
     /// `PostPass.addToFrame`'s execution for a translated pass.
-    #[allow(clippy::too_many_arguments)]
     fn draw_translated(
         &self,
         device: &wgpu::Device,
@@ -1694,7 +1754,7 @@ impl PostEffects {
             let buffer = match block {
                 Block::Info => &pass.info,
                 Block::Globals => &self.globals,
-                Block::Custom(buffer) => buffer,
+                Block::Custom(buffer) | Block::ModEffect(buffer) => buffer,
                 Block::Dynamic(name, buffer) => {
                     if let Some(bytes) = self.extra_blocks.get(name) {
                         let n = bytes.len().min(UNIFORM_BYTES as usize) & !3;
@@ -1749,7 +1809,6 @@ impl PostEffects {
     }
 
     /// `PostPass.addToFrame`'s execution: one fullscreen triangle.
-    #[allow(clippy::too_many_arguments)]
     fn run_pass(
         &mut self,
         device: &wgpu::Device,
@@ -1877,12 +1936,12 @@ mod tests {
     const INVERT_THEN_BLIT: &str = r#"{
         "targets": { "swap": {} },
         "passes": [
-            { "vertex_shader": "minecraft:core/screenquad",
+            { "vertex_shader": "minecraft:core/screentriangle",
               "fragment_shader": "minecraft:post/invert",
               "inputs": [ { "sampler_name": "In", "target": "minecraft:main" } ],
               "output": "swap",
               "uniforms": { "InvertConfig": [ { "name": "InverseAmount", "type": "float", "value": 1.0 } ] } },
-            { "vertex_shader": "minecraft:core/screenquad",
+            { "vertex_shader": "minecraft:core/screentriangle",
               "fragment_shader": "minecraft:post/blit",
               "inputs": [ { "sampler_name": "In", "target": "swap", "bilinear": true } ],
               "output": "minecraft:main",
@@ -2028,31 +2087,34 @@ mod tests {
     }
 
     fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
-        device_where(|_| true)
+        device_where(|_| true, "")
     }
 
     /// A device for a chain that reads the frame's depth. On GL the depth is copied into an
     /// `R32Float` target first, which an adapter without `EXT_color_buffer_float` (Mesa's llvmpipe)
     /// cannot render to: skip there, as the other GPU tests skip a missing capability.
     fn depth_device() -> Option<(wgpu::Device, wgpu::Queue)> {
-        device_where(|adapter| {
-            crate::gfx::test_gpu::supports_texture_usage(
-                adapter,
-                wgpu::TextureFormat::R32Float,
-                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            )
-        })
+        device_where(
+            |adapter| {
+                crate::gfx::test_gpu::supports_texture_usage(
+                    adapter,
+                    wgpu::TextureFormat::R32Float,
+                    wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                )
+            },
+            "adapter lacks R32Float RENDER_ATTACHMENT | TEXTURE_BINDING",
+        )
     }
 
     fn device_where(
         supported: impl Fn(&wgpu::Adapter) -> bool,
+        missing_reason: &str,
     ) -> Option<(wgpu::Device, wgpu::Queue)> {
-        let instance = crate::gfx::test_gpu::instance();
-        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
-        if !supported(&adapter) {
+        let adapter = crate::gfx::test_gpu::adapter()?;
+        if !crate::gfx::test_gpu::require_support(supported(&adapter), missing_reason) {
             return None;
         }
-        let pair = pollster::block_on(adapter.request_device(&Default::default())).ok()?;
+        let pair = crate::gfx::test_gpu::request_device(&adapter, &Default::default())?;
         eprintln!("post-effect GPU: {:?}", adapter.get_info());
         Some(pair)
     }
@@ -2073,6 +2135,17 @@ mod tests {
         root: &ResourceSource,
         names: &[String],
     ) -> (bool, [u8; 4]) {
+        run_with_params(device, queue, effects, root, names, None)
+    }
+
+    fn run_with_params(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        effects: &mut PostEffects,
+        root: &ResourceSource,
+        names: &[String],
+        extras: Option<&Extras>,
+    ) -> (bool, [u8; 4]) {
         let frame = device.create_texture(&wgpu::TextureDescriptor {
             label: None,
             size: wgpu::Extent3d {
@@ -2086,6 +2159,7 @@ mod tests {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = frame.create_view(&Default::default());
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -2122,7 +2196,7 @@ mod tests {
                 root,
                 menu_blur_radius: 5.0,
                 globals: Globals::default(),
-                extras: None,
+                extras,
             },
             None,
         );
@@ -2184,7 +2258,7 @@ mod tests {
         };
         let root = scratch(
             "unknown",
-            r#"{"passes":[{"vertex_shader":"minecraft:core/screenquad","fragment_shader":"minecraft:post/nope",
+            r#"{"passes":[{"vertex_shader":"minecraft:core/screentriangle","fragment_shader":"minecraft:post/nope",
                 "inputs":[{"sampler_name":"In","target":"minecraft:main"}],"output":"minecraft:main"}]}"#,
         );
         let source = ResourceSource::directory(root.clone());
@@ -2221,6 +2295,7 @@ mod tests {
                 | wgpu::TextureUsages::COPY_SRC
                 | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let mut pixels = Vec::new();
         for y in 0..4 {
@@ -2287,10 +2362,10 @@ mod tests {
         let root = scratch(
             "upright",
             r#"{"targets":{"swap":{}},"passes":[
-            {"vertex_shader":"minecraft:core/screenquad","fragment_shader":"minecraft:post/blit",
+            {"vertex_shader":"minecraft:core/screentriangle","fragment_shader":"minecraft:post/blit",
              "inputs":[{"sampler_name":"In","target":"minecraft:main"}],"output":"swap",
              "uniforms":{"BlitConfig":[{"name":"ColorModulate","type":"vec4","value":[1.0,1.0,1.0,1.0]}]}},
-            {"vertex_shader":"minecraft:core/screenquad","fragment_shader":"minecraft:post/blit",
+            {"vertex_shader":"minecraft:core/screentriangle","fragment_shader":"minecraft:post/blit",
              "inputs":[{"sampler_name":"In","target":"swap"}],"output":"minecraft:main",
              "uniforms":{"BlitConfig":[{"name":"ColorModulate","type":"vec4","value":[1.0,1.0,1.0,1.0]}]}}]}"#,
         );
@@ -2388,6 +2463,7 @@ mod tests {
                 format,
                 usage,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         };
         let frame = texture(
@@ -2479,6 +2555,62 @@ mod tests {
         std::fs::write(effect.join("tint.png"), png_bytes).unwrap();
     }
 
+    /// Two instances of the same shader use separate parameters and see the
+    /// preceding chain's output. A later frame can omit either request.
+    #[test]
+    fn mod_chains_have_private_frame_parameters() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some((device, queue)) = device() else {
+            return;
+        };
+        let json = INVERT_THEN_BLIT
+            .replacen("minecraft:core/screenquad", "minecraft:core/quad", 1)
+            .replace("minecraft:post/invert", "minecraft:post/mod_tint")
+            .replace("[1.0, 0.0, 0.5, 1.0]", "[1, 1, 1, 1]");
+        let root = scratch("mod_first", &json);
+        own_glsl(&root);
+        let assets = root.join("assets/minecraft");
+        // The second chain declares a conflicting constant. Its rendered pixels
+        // must still follow the values requested by the mod for this frame.
+        let mut second: serde_json::Value = serde_json::from_str(&json).unwrap();
+        second["passes"][0]["uniforms"] = serde_json::json!({
+            "HorizonModEffect": [{"name": "Cue", "type": "vec4", "value": [0, 0, 0, 0]}]
+        });
+        std::fs::write(
+            assets.join("post_effect/mod_second.json"),
+            second.to_string(),
+        )
+        .unwrap();
+        std::fs::write(assets.join("shaders/post/mod_tint.fsh"),
+            "#version 330\nuniform sampler2D InSampler;\nlayout(std140) uniform HorizonModEffect { vec4 Cue; };\nlayout(location=0) in vec2 texCoord;\nlayout(location=0) out vec4 fragColor;\nvoid main(){ vec4 c=texture(InSampler, texCoord); fragColor=vec4(c.rgb*Cue.x+Cue.y, c.a); }").unwrap();
+        let source = ResourceSource::directory(root.clone());
+        let mut post = PostEffects::new(&device);
+        let ids = [
+            "minecraft:mod_first".to_owned(),
+            "minecraft:mod_second".to_owned(),
+        ];
+        let mut extras = Extras::default();
+        extras
+            .mod_effects
+            .insert(ids[0].clone(), [0.5, 0.0, 0.0, 0.0]);
+        extras
+            .mod_effects
+            .insert(ids[1].clone(), [1.0, 0.2, 0.0, 0.0]);
+        for (ids, expected) in [
+            (&ids[..], [77u8, 102, 128, 255]),
+            (&ids[1..], [102, 153, 204, 255]),
+        ] {
+            let (ran, px) =
+                run_with_params(&device, &queue, &mut post, &source, ids, Some(&extras));
+            assert!(
+                ran && px.iter().zip(expected).all(|(p, e)| p.abs_diff(e) <= 2),
+                "{px:?}"
+            );
+        }
+        assert!(!run_with_params(&device, &queue, &mut post, &source, &[], Some(&extras)).0);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// A chain `preload` loaded arrives with its pipelines compiled on the loading
     /// thread, and runs as one loaded in its frame does.
     #[test]
@@ -2563,7 +2695,7 @@ mod tests {
         let Some((device, queue)) = device() else {
             return;
         };
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.3");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.4.1");
         let source = ResourceSource::directory(root.clone());
         if !root
             .join("assets/minecraft/post_effect/invert.json")
@@ -2598,7 +2730,7 @@ mod tests {
         let Some((device, queue)) = device() else {
             return;
         };
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.3");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.4.1");
         let source = ResourceSource::directory(root.clone());
         if !root
             .join("assets/minecraft/post_effect/invert.json")

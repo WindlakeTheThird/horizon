@@ -42,7 +42,17 @@ fn a_client_queries_tracked_display_entities_without_picking_them() {
         game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 151.0, 0.5)).unwrap());
         game.yaw = 0.0;
         game.pitch = 0.0;
-        game.entity_reach = 6.0;
+        game.player
+            .as_mut()
+            .unwrap()
+            .set_modifier(
+                "minecraft:entity_interaction_range",
+                "test:display_reach",
+                3.0,
+                "add_value",
+                true,
+            )
+            .unwrap();
 
         let add = |id, kind: &str, position| {
             C::AddEntity(AddEntity {
@@ -112,6 +122,7 @@ fn a_client_queries_tracked_display_entities_without_picking_them() {
             path: PositionPath::Linear([10.5, 152.0, 4.0]),
             yaw: 0.0,
             pitch: 0.0,
+            head_yaw: 0.0,
             on_ground: false,
         }))
         .unwrap();

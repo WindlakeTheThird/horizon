@@ -36,6 +36,7 @@ fn item(id: u32, at: Vec3) -> ItemEntity {
         previous: at,
         velocity: Vec3::ZERO,
         on_ground: false,
+        support: Default::default(),
         vertical_collision: false,
         horizontal_collision: false,
         age: 97,
@@ -45,6 +46,7 @@ fn item(id: u32, at: Vec3) -> ItemEntity {
         needs_sync: false,
         stuck: Vec3::ZERO,
         was_touching_water: false,
+        size_answer: None,
     }
 }
 
@@ -74,6 +76,14 @@ fn items_past_the_simulation_distance_enter_no_end_gateway() {
             .insert((cx, 0), Arc::new(Chunk::empty(cx, 0)));
         game.load_ticking_neighbourhood(cx, 0);
         game.world.set(x, 64, 8, gateway).unwrap();
+        // Every placement path makes the gateway's block entity beside its block
+        // (`EndGatewayFeature.place`, the block edits); the per-tick sweep skips
+        // entities in a level with none.
+        game.world
+            .block_entities
+            .get_or_insert_with((x, 64, 8), || {
+                horizon_client::containers::BlockEntity::EndGateway(Default::default())
+            });
         game.dropped
             .push(item(id, Vec3::new(f64::from(x) + 0.5, 64.2, 8.5)));
     }
@@ -124,6 +134,12 @@ fn a_fast_item_crosses_an_end_gateway_with_no_other_portal_loaded() {
         .insert((2, 0), Arc::new(Chunk::empty(2, 0)));
     game.load_ticking_neighbourhood(2, 0);
     game.world.set(40, 64, 8, gateway).unwrap();
+    // The block entity every placement path makes beside the gateway block.
+    game.world
+        .block_entities
+        .get_or_insert_with((40, 64, 8), || {
+            horizon_client::containers::BlockEntity::EndGateway(Default::default())
+        });
     game.dropped
         .push(item(1, Vec3::new(38.5, 64.2, 8.5)));
     game.update_chunk_tickets();
@@ -168,7 +184,7 @@ fn a_ticking_gateway_counts_its_age_in_its_block_entity() {
         game.as_console(|game| game.run_command("setblock 40 64 8 minecraft:end_gateway{Age:0L}"))
     );
     game.update_chunk_tickets();
-    assert!(game.block_ticking_area()(40, 8));
+    assert!(game.block_ticking_at(40, 8));
     // What `/data get block` and the chunk save encode (`TheEndGatewayBlockEntity.saveAdditional`).
     let age = |game: &super::super::Game<'_>| match game.world.block_entities.get(&(40, 64, 8)) {
         Some(BlockEntity::EndGateway(g)) => Some(g.age),

@@ -871,8 +871,11 @@ pub(crate) mod test_scene {
             sprinting: bool,
         ) -> crate::Result<()> {
             let f = self.f;
-            body.nudge =
-                crate::motion::closest_space::closest_space_nudge(body, &self.world, &f.facts);
+            body.nudge = crate::motion::closest_space::closest_space_nudge(
+                body,
+                &self.world,
+                &f.suffocation,
+            );
             MotionWorld {
                 entities: &[],
                 player: body,

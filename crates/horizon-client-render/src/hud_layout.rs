@@ -6,7 +6,10 @@
 //! drawing so the parity fixture can compare them with the vanilla client.
 use crate::{font::Font, text::Text};
 use horizon_core::random::{LegacyRandom, RandomSource};
-pub use mod_api::client::hud_layout::{Blend, HealthInputs, HeartKind, PoseOp};
+pub use mod_api::client::hud_layout::{
+    Blend, ContextualBar, GuiVertex, HealthInputs, HeartKind, HudStatusFacts, HudStatusLayout,
+    PoseOp,
+};
 use smallvec::{SmallVec, smallvec};
 use std::borrow::Cow;
 
@@ -105,6 +108,21 @@ pub enum GuiDraw {
     Push(Vec<PoseOp>),
     /// `pose().popMatrix()`.
     Pop,
+    /// `PlayerFaceExtractor.extractRenderState`: a player's skin face by UUID,
+    /// with optional hat layer, vertical flip, and ARGB tint.
+    PlayerFace {
+        uuid: u128,
+        x: i32,
+        y: i32,
+        size: i32,
+        hat: bool,
+        flip: bool,
+        color: u32,
+    },
+    /// Untextured triangles with a straight-alpha ARGB colour per corner, in the current pose
+    /// and clip. Either winding draws. If any corner is non-finite (before or after the pose),
+    /// nothing from this command is drawn.
+    Triangles(Vec<[GuiVertex; 3]>),
 }
 
 /// A JOML `Matrix3x2f` as `[m00, m01, m10, m11, m20, m21]`.
@@ -142,14 +160,30 @@ pub const WHITE: u32 = 0xFFFF_FFFF;
 pub fn draws_top(draws: &[GuiDraw]) -> Option<i32> {
     draws
         .iter()
-        .filter_map(|d| match *d {
+        .filter_map(|d| match d {
             GuiDraw::Sprite { y, .. }
             | GuiDraw::AtlasSprite { y, .. }
             | GuiDraw::Blit { y, .. }
             | GuiDraw::Texture { y, .. }
             | GuiDraw::Text { y, .. }
-            | GuiDraw::Item { y, .. } => Some(y),
-            GuiDraw::Fill { y0, .. } | GuiDraw::FillGradient { y0, .. } => Some(y0),
+            | GuiDraw::Item { y, .. }
+            | GuiDraw::PlayerFace { y, .. } => Some(*y),
+            GuiDraw::Fill { y0, .. } | GuiDraw::FillGradient { y0, .. } => Some(*y0),
+            GuiDraw::Triangles(tris) => {
+                let mut min_y: Option<f32> = None;
+                for tri in tris {
+                    for v in tri {
+                        if !v.pos[0].is_finite() || !v.pos[1].is_finite() {
+                            return None;
+                        }
+                        min_y = Some(match min_y {
+                            Some(cur) => cur.min(v.pos[1]),
+                            None => v.pos[1],
+                        });
+                    }
+                }
+                min_y.map(|y| y.floor() as i32)
+            }
             GuiDraw::Push(_) | GuiDraw::Pop => None,
         })
         .min()
@@ -500,6 +534,7 @@ pub fn experience_colored(
 }
 
 /// Appends [`experience_colored`] draws to `out` without allocating a new buffer.
+/// The level number is included whenever `level` is positive.
 pub fn experience_colored_into(
     [number, outline]: [Option<u32>; 2],
     w: i32,
@@ -507,6 +542,31 @@ pub fn experience_colored_into(
     progress: f32,
     level: i32,
     bar: bool,
+    width: &dyn Fn(&str) -> i32,
+    out: &mut Vec<GuiDraw>,
+) {
+    experience_colored_into_with_level(
+        [number, outline],
+        w,
+        h,
+        progress,
+        level,
+        bar,
+        true,
+        width,
+        out,
+    );
+}
+
+/// [`experience_colored_into`] with an independent gate for the numeric level.
+pub fn experience_colored_into_with_level(
+    [number, outline]: [Option<u32>; 2],
+    w: i32,
+    h: i32,
+    progress: f32,
+    level: i32,
+    bar: bool,
+    show_level: bool,
     width: &dyn Fn(&str) -> i32,
     out: &mut Vec<GuiDraw>,
 ) {
@@ -525,7 +585,7 @@ pub fn experience_colored_into(
             ));
         }
     }
-    if level > 0 {
+    if show_level && level > 0 {
         let text = level.to_string();
         let x = (w - width(&text)) / 2;
         let y = h - 24 - 9 - 2;
@@ -566,16 +626,39 @@ pub fn vehicle_max_hearts(max_health: f32) -> i32 {
 
 /// `Hud.extractVehicleHealth`.
 pub fn vehicle_health(w: i32, h: i32, hearts: i32, health: f32) -> Vec<GuiDraw> {
+    vehicle_health_with_offset(w, h, hearts, health, 0)
+}
+
+/// [`vehicle_health`] with a pixel offset applied to every vehicle-health row.
+pub fn vehicle_health_with_offset(
+    w: i32,
+    h: i32,
+    hearts: i32,
+    health: f32,
+    offset: i32,
+) -> Vec<GuiDraw> {
     let mut out = Vec::new();
-    vehicle_health_into(w, h, hearts, health, &mut out);
+    vehicle_health_into_with_offset(w, h, hearts, health, offset, &mut out);
     out
 }
 
 /// Appends [`vehicle_health`] draws to `out` without allocating a new buffer.
 pub fn vehicle_health_into(w: i32, h: i32, hearts: i32, health: f32, out: &mut Vec<GuiDraw>) {
+    vehicle_health_into_with_offset(w, h, hearts, health, 0, out);
+}
+
+/// [`vehicle_health_into`] with a pixel offset applied to every vehicle-health row.
+pub fn vehicle_health_into_with_offset(
+    w: i32,
+    h: i32,
+    hearts: i32,
+    health: f32,
+    offset: i32,
+    out: &mut Vec<GuiDraw>,
+) {
     let current = f64::from(health).ceil() as i32;
     let x_right = w / 2 + 91;
-    let mut yo = h - 39;
+    let mut yo = h.saturating_sub(39).saturating_add(offset);
     let mut hearts = hearts;
     let mut base = 0;
     while hearts > 0 {
@@ -708,6 +791,33 @@ impl HealthHud {
         blink: bool,
         out: &mut Vec<GuiDraw>,
     ) {
+        let layout = HudStatusLayout {
+            vehicle_health_offset: 0,
+            show_food_while_riding: false,
+            air_vehicle_health_hearts: i.vehicle_hearts,
+            contextual_bar: ContextualBar::Empty,
+            show_experience_level: true,
+        };
+        self.layout_into_with_heart_blink_and_status(i, w, h, blink, &layout, out);
+    }
+
+    /// Appends the player status rows with the supplied shared HUD layout decisions.
+    pub fn layout_into_with_heart_blink_and_status(
+        &mut self,
+        i: &HealthInputs,
+        w: i32,
+        h: i32,
+        blink: bool,
+        layout: &HudStatusLayout,
+        out: &mut Vec<GuiDraw>,
+    ) {
+        self.tick_health(i);
+        self.extract_into_with_status(i, w, h, blink, layout, out);
+    }
+
+    /// `Hud.tickPlayerHealth`: the display-health and blink bookkeeping
+    /// `layout_into_with_heart_blink` runs before extracting.
+    fn tick_health(&mut self, i: &HealthInputs) {
         let tick = i64::from(i.tick);
         let current = ceil(i.health);
         if current < self.last_health && i.damage_cooldown {
@@ -722,6 +832,39 @@ impl HealthHud {
             self.last_health_time = i.millis;
         }
         self.last_health = current;
+    }
+
+    /// `Hud.extractPlayerHealth` on the state as it stands (no tick):
+    /// 26.4 folds `displayHealth` into the max health, so a caller that
+    /// presets the tick state extracts with exactly that state.
+    pub fn extract_into_with_heart_blink(
+        &mut self,
+        i: &HealthInputs,
+        w: i32,
+        h: i32,
+        blink: bool,
+        out: &mut Vec<GuiDraw>,
+    ) {
+        let layout = HudStatusLayout {
+            vehicle_health_offset: 0,
+            show_food_while_riding: false,
+            air_vehicle_health_hearts: i.vehicle_hearts,
+            contextual_bar: ContextualBar::Empty,
+            show_experience_level: true,
+        };
+        self.extract_into_with_status(i, w, h, blink, &layout, out);
+    }
+
+    fn extract_into_with_status(
+        &mut self,
+        i: &HealthInputs,
+        w: i32,
+        h: i32,
+        blink: bool,
+        layout: &HudStatusLayout,
+        out: &mut Vec<GuiDraw>,
+    ) {
+        let current = ceil(i.health);
         let old = self.display_health;
         let mut random = LegacyRandom::new(i64::from(i.tick.wrapping_mul(312_871)));
         let mut next = |bound: i32| random.next_int_bound(bound).unwrap_or(0);
@@ -800,7 +943,8 @@ impl HealthHud {
                 out.push(sprite(name, x, y, 9, 9));
             }
         }
-        if i.vehicle_hearts == 0 {
+        let show_food = i.vehicle_hearts == 0 || layout.show_food_while_riding;
+        if show_food {
             let (empty, half, full) = if i.hunger {
                 (
                     "hud/food_empty_hunger",
@@ -830,8 +974,8 @@ impl HealthHud {
         let max_air = i.max_air.max(1);
         let air = i.air.clamp(0, max_air);
         if i.under_water || air < max_air {
-            let rows = (f64::from(i.vehicle_hearts) / 10.0).ceil() as i32;
-            let y = y_air - (rows - 1) * 10;
+            let rows = (f64::from(layout.air_vehicle_health_hearts.max(0)) / 10.0).ceil() as i32;
+            let y = y_air.saturating_sub((rows - 1).saturating_mul(10));
             let bubble = |offset: i32| ceil(((air + offset) * 10) as f32 / max_air as f32);
             let full = bubble(-2);
             let popping = bubble(0);
@@ -880,7 +1024,13 @@ pub fn paint_with_scratch(
     draws: &[GuiDraw],
     scratch: &mut crate::hud::HudGlyphScratch,
 ) {
-    paint_translated_with_scratch(batch, atlas, draws, [0.0; 2], scratch);
+    paint_translated_with_scratch(batch, atlas, draws, [0.0; 2], scratch, None);
+}
+
+/// Skin texture lookup for [`GuiDraw::PlayerFace`] calls.
+pub trait GuiFaces {
+    /// Atlas sprite key for `uuid`'s skin (downloaded skin once resident, else default skin).
+    fn face_skin(&mut self, uuid: u128) -> String;
 }
 
 /// Paints the same calls starting at `translation` instead of the origin.
@@ -894,7 +1044,53 @@ pub fn paint_translated(
         return;
     }
     let mut scratch = crate::hud::HudGlyphScratch::new();
-    paint_translated_with_scratch(batch, atlas, draws, translation, &mut scratch);
+    paint_translated_with_scratch(batch, atlas, draws, translation, &mut scratch, None);
+}
+
+/// Paints the same calls starting at `translation`, resolving [`GuiDraw::PlayerFace`] through
+/// `faces`.
+pub fn paint_translated_with_faces(
+    batch: &mut crate::hud::HudBatch,
+    atlas: &crate::hud::HudAtlas,
+    draws: &[GuiDraw],
+    translation: [f32; 2],
+    faces: &mut dyn GuiFaces,
+) {
+    if draws.is_empty() {
+        return;
+    }
+    let mut scratch = crate::hud::HudGlyphScratch::new();
+    paint_translated_with_scratch(batch, atlas, draws, translation, &mut scratch, Some(faces));
+}
+
+fn blit_textured(
+    batch: &mut crate::hud::HudBatch,
+    atlas: &crate::hud::HudAtlas,
+    texture: &str,
+    rect: [i32; 4],
+    uv: [f32; 2],
+    src: [i32; 2],
+    tex: [i32; 2],
+    color: u32,
+) {
+    let Some(mut r) = atlas.sprites.get(texture).copied() else {
+        return;
+    };
+    let (du, dv) = (r.u1 - r.u0, r.v1 - r.v0);
+    let u0 = r.u0 + du * uv[0] / tex[0] as f32;
+    let v0 = r.v0 + dv * uv[1] / tex[1] as f32;
+    r.u1 = r.u0 + du * (uv[0] + src[0] as f32) / tex[0] as f32;
+    r.v1 = r.v0 + dv * (uv[1] + src[1] as f32) / tex[1] as f32;
+    r.u0 = u0;
+    r.v0 = v0;
+    batch.rect_uv(
+        rect[0] as f32,
+        rect[1] as f32,
+        rect[2] as f32,
+        rect[3] as f32,
+        r,
+        abgr(color),
+    );
 }
 
 /// [`paint_translated`], reusing `scratch` for staged glyphs.
@@ -904,6 +1100,7 @@ fn paint_translated_with_scratch(
     draws: &[GuiDraw],
     [dx, dy]: [f32; 2],
     scratch: &mut crate::hud::HudGlyphScratch,
+    mut faces: Option<&mut dyn GuiFaces>,
 ) {
     if draws.is_empty() {
         return;
@@ -1027,17 +1224,16 @@ fn paint_translated_with_scratch(
                 tex,
                 color,
             } => {
-                let Some(mut r) = atlas.sprites.get(texture.as_ref()).copied() else {
-                    continue;
-                };
-                let (du, dv) = (r.u1 - r.u0, r.v1 - r.v0);
-                let u0 = r.u0 + du * uv[0] / tex[0] as f32;
-                let v0 = r.v0 + dv * uv[1] / tex[1] as f32;
-                r.u1 = r.u0 + du * (uv[0] + src[0] as f32) / tex[0] as f32;
-                r.v1 = r.v0 + dv * (uv[1] + src[1] as f32) / tex[1] as f32;
-                r.u0 = u0;
-                r.v0 = v0;
-                batch.rect_uv(*x as f32, *y as f32, *w as f32, *h as f32, r, abgr(*color));
+                blit_textured(
+                    batch,
+                    atlas,
+                    texture.as_ref(),
+                    [*x, *y, *w, *h],
+                    *uv,
+                    *src,
+                    *tex,
+                    *color,
+                );
             }
             GuiDraw::Blit { .. } | GuiDraw::Item { .. } => {}
             GuiDraw::Texture {
@@ -1125,6 +1321,72 @@ fn paint_translated_with_scratch(
                     stack.pop();
                 }
             }
+            GuiDraw::PlayerFace {
+                uuid,
+                x,
+                y,
+                size,
+                hat,
+                flip,
+                color,
+            } => {
+                let Some(faces) = faces.as_deref_mut() else {
+                    continue;
+                };
+                let skin = faces.face_skin(*uuid);
+                let mut blits = Vec::with_capacity(if *hat { 2 } else { 1 });
+                crate::tab_list::face(&mut blits, &skin, *x, *y, *size, *hat, *flip, *color);
+                for blit in blits {
+                    if let GuiDraw::Blit {
+                        texture,
+                        x,
+                        y,
+                        w,
+                        h,
+                        uv,
+                        src,
+                        tex,
+                        color,
+                        ..
+                    } = blit
+                    {
+                        blit_textured(
+                            batch,
+                            atlas,
+                            texture.as_ref(),
+                            [x, y, w, h],
+                            uv,
+                            src,
+                            tex,
+                            color,
+                        );
+                    }
+                }
+            }
+            GuiDraw::Triangles(tris) => {
+                let all_finite = tris.iter().all(|tri| {
+                    tri.iter().all(|v| {
+                        let [x, y] = v.pos;
+                        if !x.is_finite() || !y.is_finite() {
+                            return false;
+                        }
+                        if pose != IDENTITY {
+                            let px = pose[0] * x + pose[2] * y + pose[4];
+                            let py = pose[1] * x + pose[3] * y + pose[5];
+                            px.is_finite() && py.is_finite()
+                        } else {
+                            true
+                        }
+                    })
+                });
+                if all_finite {
+                    for tri in tris {
+                        let corners = [tri[0].pos, tri[1].pos, tri[2].pos];
+                        let colors = [abgr(tri[0].argb), abgr(tri[1].argb), abgr(tri[2].argb)];
+                        batch.fill_triangle_shaded(atlas, corners, colors);
+                    }
+                }
+            }
         }
         if pose != IDENTITY {
             for v in &mut batch.vertices[start..] {
@@ -1158,750 +1420,18 @@ fn opaque(color: u32) -> u32 {
 mod gradient_tests;
 
 #[cfg(test)]
-mod pose_tests {
-    use super::*;
-
-    /// A quarter turn about a pivot (`translate`, then `rotate`, as a mod's compass needle
-    /// would push it) lays a fill's corners clockwise round that pivot on the screen.
-    #[test]
-    fn a_rotated_fill_turns_about_the_pivot() {
-        let atlas =
-            crate::hud::HudAtlas::build(&crate::resource_source::ResourceSource::directory(
-                "/nonexistent/horizon-test-assets".into(),
-            ))
-            .unwrap();
-        let mut batch = crate::hud::HudBatch::scratch([854, 480]);
-        let draws = [
-            GuiDraw::Push(vec![
-                PoseOp::Translate(100.0, 50.0),
-                PoseOp::Rotate(std::f32::consts::FRAC_PI_2),
-            ]),
-            GuiDraw::Fill {
-                x0: 0,
-                y0: 0,
-                x1: 10,
-                y1: 4,
-                color: WHITE,
-            },
-            GuiDraw::Pop,
-        ];
-        paint(&mut batch, &atlas, &draws);
-        let mut corners: Vec<[i32; 2]> = batch
-            .vertices
-            .iter()
-            .map(|v| [v.pos[0].round() as i32, v.pos[1].round() as i32])
-            .collect();
-        corners.sort();
-        corners.dedup();
-        // (0,0) stays at the pivot, (10,0) goes 10 down, (0,4) 4 to the left.
-        assert_eq!(corners, [[96, 50], [96, 60], [100, 50], [100, 60]]);
-    }
-}
+#[path = "hud_layout_face_tests.rs"]
+mod face_tests;
 
 #[cfg(test)]
-mod heart_blink_tests {
-    use super::*;
-
-    #[test]
-    fn overriding_blink_changes_only_heart_sprites_and_keeps_damage_history() {
-        let mut vanilla = HealthHud {
-            last_health: 20,
-            display_health: 20,
-            last_health_time: 1_950,
-            health_blink_time: 19,
-            ..HealthHud::default()
-        };
-        let mut suppressed = vanilla.clone();
-        let inputs = HealthInputs {
-            tick: 10,
-            millis: 2_000,
-            health: 15.0,
-            max_health: 20.0,
-            absorption: 0.0,
-            armor: 6,
-            food: 18,
-            saturation: 5.0,
-            kind: HeartKind::Normal,
-            regeneration: false,
-            hunger: false,
-            hardcore: false,
-            damage_cooldown: true,
-            air: 300,
-            max_air: 300,
-            under_water: false,
-            vehicle_hearts: 0,
-        };
-        // A new hit updates the timer, but the frame uses the blink from before the update.
-        assert!(vanilla.heart_blink(inputs.tick));
-        let expected = vanilla.layout(&inputs, 320, 240);
-        let actual = suppressed.layout_with_heart_blink(&inputs, 320, 240, false);
-
-        let is_heart = |draw: &&GuiDraw| matches!(draw, GuiDraw::Sprite { sprite, .. } if sprite.starts_with("hud/heart/"));
-        let is_blink = |draw: &GuiDraw| matches!(draw, GuiDraw::Sprite { sprite, .. } if sprite.starts_with("hud/heart/") && sprite.ends_with("_blinking"));
-        assert!(expected.iter().any(is_blink));
-        assert!(!actual.iter().any(is_blink));
-        assert!(
-            expected
-                .iter()
-                .filter(|draw| !is_heart(draw))
-                .eq(actual.iter().filter(|draw| !is_heart(draw)))
-        );
-        assert_eq!(suppressed.last_health, 15);
-        assert_eq!(suppressed.display_health, 20);
-        assert_eq!(suppressed.last_health_time, 2_000);
-        assert_eq!(suppressed.health_blink_time, 30);
-        assert!(suppressed.heart_blink(15));
-    }
-}
+#[path = "hud_layout_triangle_tests.rs"]
+mod triangle_tests;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::hud::{HudAtlas, HudBatch, HudVertex};
+mod pose_tests;
 
-    fn test_atlas() -> HudAtlas {
-        HudAtlas::build(&crate::resource_source::ResourceSource::directory(
-            "/nonexistent/horizon-test-assets".into(),
-        ))
-        .unwrap()
-    }
+#[cfg(test)]
+mod heart_blink_tests;
 
-    #[test]
-    fn into_helpers_match_vec_constructors_and_reuse_capacity() {
-        let sentinel = GuiDraw::Fill {
-            x0: 1,
-            y0: 2,
-            x1: 3,
-            y1: 4,
-            color: 0xDEAD_BEEF,
-        };
-        let expect_sprite =
-            |name: &'static str, x: i32, y: i32, w: i32, h: i32, blend: Blend| GuiDraw::Sprite {
-                sprite: Cow::Borrowed(name),
-                x,
-                y,
-                w,
-                h,
-                region: None,
-                color: 0xFFFF_FFFF,
-                blend,
-            };
-        let expect_region =
-            |name: &'static str, region: [i32; 4], x: i32, y: i32, w: i32, h: i32, blend: Blend| {
-                GuiDraw::Sprite {
-                    sprite: Cow::Borrowed(name),
-                    x,
-                    y,
-                    w,
-                    h,
-                    region: Some(region),
-                    color: 0xFFFF_FFFF,
-                    blend,
-                }
-            };
-        let expect_text = |value: &str, x: i32, y: i32, color: u32| GuiDraw::Text {
-            text: Text::literal(value),
-            x,
-            y,
-            color,
-            shadow: false,
-        };
-
-        let mut buf = Vec::new();
-
-        // 1. hotbar_into (w = 427, h = 240 -> center = 213)
-        let hotbar_in = HotbarInputs {
-            selected: 3,
-            right_handed: true,
-            offhand: true,
-            slots: [
-                Some(0.0),
-                Some(5.0),
-                None,
-                Some(15.0),
-                None,
-                None,
-                None,
-                None,
-                Some(0.0),
-            ],
-            offhand_pop: 5.0,
-            attack: Some(0.5),
-        };
-        let expected_hotbar = [
-            expect_sprite("hud/hotbar", 122, 218, 182, 22, Blend::Textured),
-            expect_sprite("hud/hotbar_selection", 181, 217, 24, 23, Blend::Textured),
-            expect_sprite("hud/hotbar_offhand_left", 93, 217, 29, 24, Blend::Textured),
-            GuiDraw::Item {
-                slot: 0,
-                x: 125,
-                y: 221,
-                seed: 1,
-                scale: [1.0, 1.0],
-                pivot: [0.0, 0.0],
-            },
-            GuiDraw::Item {
-                slot: 1,
-                x: 145,
-                y: 221,
-                seed: 2,
-                scale: [0.5, 1.5],
-                pivot: [153.0, 233.0],
-            },
-            GuiDraw::Item {
-                slot: 3,
-                x: 185,
-                y: 221,
-                seed: 4,
-                scale: [0.25, 2.5],
-                pivot: [193.0, 233.0],
-            },
-            GuiDraw::Item {
-                slot: 8,
-                x: 285,
-                y: 221,
-                seed: 9,
-                scale: [1.0, 1.0],
-                pivot: [0.0, 0.0],
-            },
-            GuiDraw::Item {
-                slot: 40,
-                x: 96,
-                y: 221,
-                seed: 10,
-                scale: [0.5, 1.5],
-                pivot: [104.0, 233.0],
-            },
-            expect_sprite(
-                "hud/hotbar_attack_indicator_background",
-                310,
-                220,
-                18,
-                18,
-                Blend::Textured,
-            ),
-            expect_region(
-                "hud/hotbar_attack_indicator_progress",
-                [18, 18, 0, 9],
-                310,
-                229,
-                18,
-                9,
-                Blend::Textured,
-            ),
-        ];
-        buf.push(sentinel.clone());
-        hotbar_into(427, 240, &hotbar_in, &mut buf);
-        assert_eq!(buf[0], sentinel);
-        assert_eq!(&buf[1..], &expected_hotbar[..]);
-        assert_eq!(
-            hotbar(427, 240, &hotbar_in).as_slice(),
-            &expected_hotbar[..]
-        );
-        let cap_after_hotbar = buf.capacity();
-        assert!(cap_after_hotbar >= buf.len());
-
-        // 2. crosshair_into (every sprite must use Blend::Crosshair)
-        let crosshair_plain = [expect_sprite(
-            "hud/crosshair",
-            206,
-            112,
-            15,
-            15,
-            Blend::Crosshair,
-        )];
-        let crosshair_charging = [
-            expect_sprite("hud/crosshair", 206, 112, 15, 15, Blend::Crosshair),
-            expect_sprite(
-                "hud/crosshair_attack_indicator_background",
-                205,
-                129,
-                16,
-                4,
-                Blend::Crosshair,
-            ),
-            expect_region(
-                "hud/crosshair_attack_indicator_progress",
-                [16, 4, 0, 0],
-                205,
-                129,
-                6,
-                4,
-                Blend::Crosshair,
-            ),
-        ];
-        let crosshair_full = [
-            expect_sprite("hud/crosshair", 206, 112, 15, 15, Blend::Crosshair),
-            expect_sprite(
-                "hud/crosshair_attack_indicator_full",
-                205,
-                129,
-                16,
-                16,
-                Blend::Crosshair,
-            ),
-        ];
-        for (attack, full, expected) in [
-            (None, false, crosshair_plain.as_slice()),
-            (Some(0.4), false, crosshair_charging.as_slice()),
-            (Some(1.0), true, crosshair_full.as_slice()),
-        ] {
-            buf.clear();
-            buf.push(sentinel.clone());
-            crosshair_into(427, 240, attack, full, &mut buf);
-            assert_eq!(buf[0], sentinel);
-            assert_eq!(&buf[1..], expected);
-            assert_eq!(crosshair(427, 240, attack, full).as_slice(), expected);
-            assert!(buf.capacity() >= cap_after_hotbar);
-        }
-
-        // 3. experience_into (w = 427, h = 240 -> left = 122, top = 211; text "17" at x = 207, y = 205)
-        let width = |s: &str| (s.len() as i32) * 6;
-        let expected_exp = [
-            expect_sprite(
-                "hud/experience_bar_background",
-                122,
-                211,
-                182,
-                5,
-                Blend::Textured,
-            ),
-            expect_region(
-                "hud/experience_bar_progress",
-                [182, 5, 0, 0],
-                122,
-                211,
-                118,
-                5,
-                Blend::Textured,
-            ),
-            expect_text("17", 208, 205, 0xFF00_0000),
-            expect_text("17", 206, 205, 0xFF00_0000),
-            expect_text("17", 207, 206, 0xFF00_0000),
-            expect_text("17", 207, 204, 0xFF00_0000),
-            expect_text("17", 207, 205, 0xFF80_FF20),
-        ];
-        buf.clear();
-        buf.push(sentinel.clone());
-        experience_into(427, 240, 0.65, 17, true, &width, &mut buf);
-        assert_eq!(buf[0], sentinel);
-        assert_eq!(&buf[1..], &expected_exp[..]);
-        assert_eq!(
-            experience(427, 240, 0.65, 17, true, &width).as_slice(),
-            &expected_exp[..]
-        );
-        assert!(buf.capacity() >= cap_after_hotbar);
-
-        // 4. experience_colored_into (Polytone opaque level & outline colours)
-        let expected_exp_colored = [
-            expect_sprite(
-                "hud/experience_bar_background",
-                122,
-                211,
-                182,
-                5,
-                Blend::Textured,
-            ),
-            expect_region(
-                "hud/experience_bar_progress",
-                [182, 5, 0, 0],
-                122,
-                211,
-                45,
-                5,
-                Blend::Textured,
-            ),
-            expect_text("42", 208, 205, 0xFF44_5566),
-            expect_text("42", 206, 205, 0xFF44_5566),
-            expect_text("42", 207, 206, 0xFF44_5566),
-            expect_text("42", 207, 204, 0xFF44_5566),
-            expect_text("42", 207, 205, 0xFF11_2233),
-        ];
-        buf.clear();
-        buf.push(sentinel.clone());
-        experience_colored_into(
-            [Some(0x112233), Some(0x445566)],
-            427,
-            240,
-            0.25,
-            42,
-            true,
-            &width,
-            &mut buf,
-        );
-        assert_eq!(buf[0], sentinel);
-        assert_eq!(&buf[1..], &expected_exp_colored[..]);
-        assert_eq!(
-            experience_colored(
-                [Some(0x112233), Some(0x445566)],
-                427,
-                240,
-                0.25,
-                42,
-                true,
-                &width,
-            )
-            .as_slice(),
-            &expected_exp_colored[..]
-        );
-        assert!(buf.capacity() >= cap_after_hotbar);
-
-        // 5. vehicle_health_into (15 hearts across 2 rows, 23 HP = 11 full + 1 half + 3 empty)
-        let mut expected_vehicle = Vec::new();
-        for i in 0..10 {
-            let xo = 295 - i * 8;
-            expected_vehicle.push(expect_sprite(
-                "hud/heart/vehicle_container",
-                xo,
-                201,
-                9,
-                9,
-                Blend::Textured,
-            ));
-            expected_vehicle.push(expect_sprite(
-                "hud/heart/vehicle_full",
-                xo,
-                201,
-                9,
-                9,
-                Blend::Textured,
-            ));
-        }
-        for (i, heart_fill) in [
-            (0, Some("hud/heart/vehicle_full")),
-            (1, Some("hud/heart/vehicle_half")),
-            (2, None),
-            (3, None),
-            (4, None),
-        ] {
-            let xo = 295 - i * 8;
-            expected_vehicle.push(expect_sprite(
-                "hud/heart/vehicle_container",
-                xo,
-                191,
-                9,
-                9,
-                Blend::Textured,
-            ));
-            if let Some(sprite_name) = heart_fill {
-                expected_vehicle.push(expect_sprite(sprite_name, xo, 191, 9, 9, Blend::Textured));
-            }
-        }
-        buf.clear();
-        buf.push(sentinel.clone());
-        vehicle_health_into(427, 240, 15, 23.0, &mut buf);
-        assert_eq!(buf[0], sentinel);
-        assert_eq!(&buf[1..], expected_vehicle.as_slice());
-        assert_eq!(vehicle_health(427, 240, 15, 23.0), expected_vehicle);
-        let cap_after_vehicle = buf.capacity();
-        assert!(cap_after_vehicle >= cap_after_hotbar);
-
-        // 6. HealthHud::layout_into (armor, hearts with regen bounce + absorption, food, air)
-        let health_in = HealthInputs {
-            tick: 28,
-            millis: 12_345,
-            health: 15.0,
-            max_health: 20.0,
-            absorption: 3.0,
-            armor: 13,
-            food: 15,
-            saturation: 0.0,
-            kind: HeartKind::Normal,
-            regeneration: true,
-            hunger: false,
-            hardcore: false,
-            damage_cooldown: true,
-            air: 181,
-            max_air: 300,
-            under_water: true,
-            vehicle_hearts: 0,
-        };
-        let mut expected_health = Vec::new();
-        // Armor: y = 201 - (2 - 1) * 10 - 10 = 181; 13 armor = 6 full, 1 half, 3 empty.
-        for n in 0..10 {
-            let name = match n {
-                0..=5 => "hud/armor_full",
-                6 => "hud/armor_half",
-                _ => "hud/armor_empty",
-            };
-            expected_health.push(expect_sprite(name, 122 + n * 8, 181, 9, 9, Blend::Textured));
-        }
-        // Hearts (top-right to bottom-left): 2 absorption (1 full + 1 half),
-        // 10 health (7 full + 1 half + 2 empty); regeneration offset_index = 28 % 25 = 3
-        // lifts heart 3 by 2px (y = 199).
-        let heart_rows: &[(i32, i32, Option<&'static str>)] = &[
-            (130, 191, Some("hud/heart/absorbing_half")),
-            (122, 191, Some("hud/heart/absorbing_full")),
-            (194, 201, None),
-            (186, 201, None),
-            (178, 201, Some("hud/heart/half")),
-            (170, 201, Some("hud/heart/full")),
-            (162, 201, Some("hud/heart/full")),
-            (154, 201, Some("hud/heart/full")),
-            (146, 199, Some("hud/heart/full")),
-            (138, 201, Some("hud/heart/full")),
-            (130, 201, Some("hud/heart/full")),
-            (122, 201, Some("hud/heart/full")),
-        ];
-        for &(x, y, heart_fill) in heart_rows {
-            expected_health.push(expect_sprite(
-                "hud/heart/container",
-                x,
-                y,
-                9,
-                9,
-                Blend::Textured,
-            ));
-            if let Some(sprite_name) = heart_fill {
-                expected_health.push(expect_sprite(sprite_name, x, y, 9, 9, Blend::Textured));
-            }
-        }
-        // Food: y = 201; 15 food = 7 full, 1 half, 2 empty (28 % 46 != 0 -> no wobble).
-        for n in 0..10 {
-            let x = 295 - n * 8;
-            expected_health.push(expect_sprite(
-                "hud/food_empty",
-                x,
-                201,
-                9,
-                9,
-                Blend::Textured,
-            ));
-            if n < 7 {
-                expected_health.push(expect_sprite(
-                    "hud/food_full",
-                    x,
-                    201,
-                    9,
-                    9,
-                    Blend::Textured,
-                ));
-            } else if n == 7 {
-                expected_health.push(expect_sprite(
-                    "hud/food_half",
-                    x,
-                    201,
-                    9,
-                    9,
-                    Blend::Textured,
-                ));
-            }
-        }
-        // Air: y = 191; air = 181 / 300 -> 6 full, 1 bursting (#7), 3 empty (#8..=10).
-        for b in 1..=10 {
-            let x = 295 - (b - 1) * 8;
-            let name = match b {
-                1..=6 => "hud/air",
-                7 => "hud/air_bursting",
-                _ => "hud/air_empty",
-            };
-            expected_health.push(expect_sprite(name, x, 191, 9, 9, Blend::Textured));
-        }
-
-        let mut hud_vec = HealthHud::default();
-        let mut hud_into = HealthHud::default();
-        buf.clear();
-        buf.push(sentinel.clone());
-        hud_into.layout_into(&health_in, 427, 240, &mut buf);
-        assert_eq!(buf[0], sentinel);
-        assert_eq!(&buf[1..], expected_health.as_slice());
-        assert_eq!(hud_vec.layout(&health_in, 427, 240), expected_health);
-        assert_eq!(hud_into.bubble_pop_sound, hud_vec.bubble_pop_sound);
-        assert!(hud_into.bubble_pop_sound.is_some());
-
-        // Subsequent clear + reuse keeps the high-water capacity without reallocating.
-        let cap_after_health = buf.capacity();
-        assert!(cap_after_health >= cap_after_vehicle);
-        buf.clear();
-        buf.push(sentinel.clone());
-        hotbar_into(427, 240, &hotbar_in, &mut buf);
-        assert_eq!(buf[0], sentinel);
-        assert_eq!(&buf[1..], &expected_hotbar[..]);
-        assert_eq!(buf.capacity(), cap_after_health);
-    }
-
-    #[test]
-    fn paint_handles_deep_pose_stack_effect_sprites_and_long_sprite_names() {
-        let mut atlas = test_atlas();
-        let white = atlas.white;
-        let long_name = format!("mod_long/{}", "x".repeat(140));
-        atlas
-            .sprites
-            .insert(format!("gui/sprites/{long_name}"), white);
-        atlas
-            .sprites
-            .insert("gui/sprites/hud/test_short".into(), white);
-        atlas.sprites.insert("mob_effect/speed".into(), white);
-
-        let draws = [
-            // Push 6 levels deep (exceeds SmallVec<[Pose; 4]> inline capacity).
-            GuiDraw::Push(vec![PoseOp::Translate(1.0, 2.0)]),
-            GuiDraw::Push(vec![PoseOp::Translate(2.0, 3.0)]),
-            GuiDraw::Push(vec![PoseOp::Translate(3.0, 4.0)]),
-            GuiDraw::Push(vec![PoseOp::Translate(4.0, 5.0)]),
-            GuiDraw::Push(vec![PoseOp::Translate(5.0, 6.0)]),
-            GuiDraw::Push(vec![PoseOp::Translate(6.0, 7.0)]),
-            sprite("hud/test_short", 0, 0, 8, 8),
-            GuiDraw::Sprite {
-                sprite: Cow::Owned(long_name),
-                x: 10,
-                y: 0,
-                w: 8,
-                h: 8,
-                region: None,
-                color: 0xFFFF_FFFF,
-                blend: Blend::Textured,
-            },
-            sprite("mob_effect/speed", 20, 0, 8, 8),
-            GuiDraw::Pop,
-            GuiDraw::Pop,
-            GuiDraw::Pop,
-            GuiDraw::Pop,
-            GuiDraw::Pop,
-            GuiDraw::Pop,
-            // Back at identity pose.
-            fill(0, 0, 4, 4, 0xFF11_2233),
-        ];
-
-        let mut batch = HudBatch::scratch([854, 480]);
-        paint(&mut batch, &atlas, &[]);
-        assert!(batch.vertices.is_empty());
-
-        paint(&mut batch, &atlas, &draws);
-        // 3 sprites + 1 fill = 4 quads = 24 vertices.
-        assert_eq!(batch.vertices.len(), 24);
-        // Cumulative translation of the 6 pushes is (21, 27).
-        assert_eq!(batch.vertices[0].pos, [21.0, 27.0]);
-        assert_eq!(batch.vertices[6].pos, [31.0, 27.0]);
-        assert_eq!(batch.vertices[12].pos, [41.0, 27.0]);
-        // After 6 pops, pose returns to identity.
-        assert_eq!(batch.vertices[18].pos, [0.0, 0.0]);
-        assert_eq!(batch.vertices[18].color, abgr(0xFF11_2233));
-
-        // Second paint into a fresh batch produces bit-identical vertices.
-        let mut expected = HudBatch::scratch([854, 480]);
-        paint(&mut expected, &atlas, &draws);
-        assert_eq!(
-            bytemuck::cast_slice::<HudVertex, u8>(&batch.vertices),
-            bytemuck::cast_slice::<HudVertex, u8>(&expected.vertices),
-        );
-    }
-
-    #[test]
-    fn an_atlas_sprite_the_atlas_lacks_draws_as_missing() {
-        let mut atlas = test_atlas();
-        let rect = |u0: f32| crate::hud::Rect {
-            u0,
-            v0: 0.0,
-            u1: u0 + 0.25,
-            v1: 0.25,
-            w: 16,
-            h: 16,
-        };
-        atlas
-            .sprites
-            .insert("block/portal_known".into(), rect(0.25));
-        atlas
-            .sprites
-            .insert(crate::hud::MISSING_SPRITE.into(), rect(0.5));
-        let draw = |name: &str| GuiDraw::AtlasSprite {
-            sprite: Cow::Owned(name.to_owned()),
-            x: 0,
-            y: 0,
-            w: 8,
-            h: 8,
-            color: 0xFFFF_FFFF,
-        };
-        // A sprite the atlas has draws unchanged.
-        let mut batch = HudBatch::scratch([854, 480]);
-        paint(&mut batch, &atlas, &[draw("block/portal_known")]);
-        assert_eq!(batch.vertices.len(), 6);
-        assert_eq!(batch.vertices[0].uv, [0.25, 0.0]);
-        // One it lacks (a pack's portal particle texture that does not
-        // exist) draws as the missing sprite, not nothing.
-        let mut batch = HudBatch::scratch([854, 480]);
-        paint(&mut batch, &atlas, &[draw("block/does_not_exist")]);
-        assert_eq!(batch.vertices.len(), 6);
-        assert_eq!(batch.vertices[0].uv, [0.5, 0.0]);
-    }
-
-    #[test]
-    fn paint_with_scratch_matches_paint_and_reuses_glyph_scratch() {
-        let atlas = test_atlas();
-        let width = |s: &str| HudBatch::text_width(&atlas, s) as i32;
-        let draws_long = experience_colored([None; 2], 427, 240, 0.5, 12345, true, &width);
-        let draws_short = experience_colored([None; 2], 427, 240, 0.5, 42, true, &width);
-
-        let mut scratch = crate::hud::HudGlyphScratch::new();
-        let mut with_scratch = HudBatch::scratch([854, 480]);
-        paint_with_scratch(&mut with_scratch, &atlas, &draws_long, &mut scratch);
-        let cap = scratch.capacity();
-        assert!(!with_scratch.vertices.is_empty());
-        assert!(cap >= "12345".len());
-        assert!(scratch.is_empty());
-
-        let mut plain = HudBatch::scratch([854, 480]);
-        paint(&mut plain, &atlas, &draws_long);
-        assert_eq!(
-            bytemuck::cast_slice::<HudVertex, u8>(&with_scratch.vertices),
-            bytemuck::cast_slice::<HudVertex, u8>(&plain.vertices),
-        );
-
-        // Subsequent shorter text draws reuse the warm scratch buffer without growing it.
-        with_scratch.reset(
-            [854, 480],
-            crate::hud::GuiScale {
-                requested: 0,
-                unicode: false,
-            },
-        );
-        paint_with_scratch(&mut with_scratch, &atlas, &draws_short, &mut scratch);
-        assert!(scratch.is_empty());
-        assert_eq!(scratch.capacity(), cap);
-
-        let mut plain_short = HudBatch::scratch([854, 480]);
-        paint(&mut plain_short, &atlas, &draws_short);
-        assert_eq!(
-            bytemuck::cast_slice::<HudVertex, u8>(&with_scratch.vertices),
-            bytemuck::cast_slice::<HudVertex, u8>(&plain_short.vertices),
-        );
-    }
-
-    #[test]
-    fn custom_namespace_sprite_paints_from_gui_sprites_key() {
-        let mut atlas = test_atlas();
-        let rect = atlas.white;
-        atlas
-            .sprites
-            .insert("rina:gui/sprites/hud/locator_bar_dot/wild".to_owned(), rect);
-        atlas
-            .sprites
-            .insert("gui/sprites/hud/locator_bar_dot/default".to_owned(), rect);
-
-        let draws = [
-            GuiDraw::Sprite {
-                sprite: Cow::Borrowed("rina:hud/locator_bar_dot/wild"),
-                x: 10,
-                y: 20,
-                w: 9,
-                h: 9,
-                region: None,
-                color: 0xFFFF_FFFF,
-                blend: Blend::Textured,
-            },
-            GuiDraw::Sprite {
-                sprite: Cow::Borrowed("minecraft:hud/locator_bar_dot/default"),
-                x: 20,
-                y: 20,
-                w: 9,
-                h: 9,
-                region: None,
-                color: 0xFFFF_FFFF,
-                blend: Blend::Textured,
-            },
-        ];
-        let mut batch = HudBatch::scratch([854, 480]);
-        paint(&mut batch, &atlas, &draws);
-        assert_eq!(batch.vertices.len(), 12);
-    }
-}
+#[cfg(test)]
+mod tests;

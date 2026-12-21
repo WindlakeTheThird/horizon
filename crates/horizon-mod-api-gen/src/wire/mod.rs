@@ -72,6 +72,7 @@ pub(super) const IMPORTS: &[&str] = &[
     "EnchantmentDamageEffects",
     "PoiTypeExtensions",
     "VillagerProfessions",
+    "VillagerTypes",
     "LoadConditions",
     "CauldronFluidContents",
     "BlockAndTintGetter",
@@ -84,7 +85,10 @@ pub(super) const IMPORTS: &[&str] = &[
 
 /// Imported traits some calls hand over (a loot event lends its tags) and every other call
 /// reaches through another's method: the lent one first, else `(accessor, expression on h)`.
-pub(super) const LENT_OR_REACHED: &[(&str, &str, &str)] = &[("Tags", "host", "h.tags()")];
+pub(super) const LENT_OR_REACHED: &[(&str, &str, &str)] = &[
+    ("Tags", "level_host", "h.tags()"),
+    ("Tags", "host", "h.tags()"),
+];
 
 /// Imported traits a call never hands over, each reached through another's method instead.
 pub(super) const REACHED: &[(&str, &str, &str)] = &[
@@ -168,6 +172,8 @@ const EXPORTS: &[&str] = &[
     "PlaceProvider",
     "TooltipAppender",
     "CriterionTest",
+    // Registration sends the owner to the game, never back to another mod.
+    "CraftingRecipeHandlerV2",
 ];
 
 /// Every exported trait: [`EXPORTS`], then the handler traits `mod_api`'s capability keys name
@@ -364,7 +370,7 @@ pub(super) fn surface<'a>(
     surface_with_index(root, Index::new(root, included), None, None)
 }
 
-/// Half-open private record ranges first allocated while resolving native-only hooks.
+/// Half-open private record ranges first allocated while resolving exported hook methods.
 pub(super) type NativeHookRecords = std::collections::BTreeMap<String, Vec<(usize, usize)>>;
 
 /// Resolves the bound traits' methods from an existing [`Index`]. With `missing`, a listed
@@ -451,15 +457,14 @@ pub(super) fn surface_with_index<'a>(
         for (module, via, function) in &members {
             let name = function.sig.ident.to_string();
             let subscription = SUBSCRIBED.iter().any(|(o, n)| o == owner && *n == name);
-            if hidden(&function.attrs) && !subscription {
+            if (hidden(&function.attrs) && !subscription) || computed_in_mod(owner, &name) {
                 continue;
             }
             let native_only = not_on_wasm(&function.attrs);
             if native_only {
                 excused.push((*owner, name.clone()));
             }
-            let record_hook = native_only
-                && native_records.is_some()
+            let record_hook = native_records.is_some()
                 && exports().contains(owner)
                 && hooks.iter().any(|(_, hook_name)| hook_name == &name);
             let first_record = types.defs.len();
@@ -482,12 +487,14 @@ pub(super) fn surface_with_index<'a>(
     }
     // A method the API keeps off wasm (`Not on wasm:`) is gated out of the trait on that target:
     // no table holds it, and a native build of the guest answers that it is unavailable.
-    let (excused_methods, methods): (Vec<Method>, Vec<Method>) = methods
-        .into_iter()
-        .partition(|m| excused.iter().any(|(o, n)| *o == m.owner && *n == m.name));
+    // Keep LevelHost::tags with the local frame proxies even though wasm can now
+    // use it. It has no import and must not shift the IDs of later imports.
+    let (dropped, methods): (Vec<Method>, Vec<Method>) = methods.into_iter().partition(|m| {
+        excused.iter().any(|(o, n)| *o == m.owner && *n == m.name)
+            || (m.owner == "LevelHost" && m.name == "tags" && frame_accessor(m))
+    });
     let target = root.join("target");
     std::fs::create_dir_all(&target).map_err(|e| format!("creating wire report directory: {e}"))?;
-    let dropped = excused_methods;
     // Track the source of checked codecs as a build-script dependency. Module
     // lookup loads it into Index even though call generation never parses its fields.
     types
@@ -657,6 +664,12 @@ fn method(
     })
 }
 
+/// Methods the guest proxy computes locally from its own trait impls (no wire call of their own;
+/// their returned handle's methods cross through the backend imports).
+fn computed_in_mod(owner: &str, name: &str) -> bool {
+    matches!((owner, name), ("LevelHost", "block_states"))
+}
+
 fn hidden(attrs: &[syn::Attribute]) -> bool {
     attrs.iter().any(|attr| {
         matches!(&attr.meta, syn::Meta::List(list)
@@ -707,7 +720,8 @@ pub(super) fn generate_with_index<'a>(
     let abis = prepared::describe(&surface.methods, &prepared)?;
     let (codecs, codec_sources) = codecs(root)?;
     // The transport's own payloads, by the aliases both sides use: no call's signature names
-    // them. `HOST_RELEASE` takes one `Id`; `HOST_LOG` and a refusal's reason are a `String`.
+    // them. `HOST_RELEASE` takes one `Id`; `HOST_LOG`'s text and a refusal's reason are a
+    // `String`, `HOST_LOG` leading with its level byte.
     let control = [
         "crate::wire::InitInput",
         "crate::wire::ReleaseInput",
@@ -896,13 +910,34 @@ fn codecs(root: &Path) -> Result<(u64, Vec<std::path::PathBuf>), String> {
         }
         out.into_iter().collect()
     }
+    // Only exclude an unconditional test gate. In particular cfg(not(test)) and
+    // cfg(any(test, feature = "...")) may be present in a production build.
     fn test_only(attrs: &[syn::Attribute]) -> bool {
         attrs.iter().any(|attr| {
             attr.path().is_ident("cfg")
-                && quote::ToTokens::to_token_stream(attr)
-                    .to_string()
-                    .contains("test")
+                && attr
+                    .parse_args::<syn::Path>()
+                    .is_ok_and(|path| path.is_ident("test"))
         })
+    }
+
+    /// Keep a conditional attribute whenever it could be applied. The generator runs
+    /// on the host and doesn't know the guest's complete set of target features.
+    fn has_attr(attrs: &[syn::Attribute], matches: fn(&syn::Meta) -> bool) -> bool {
+        fn includes(meta: &syn::Meta, matches: fn(&syn::Meta) -> bool) -> bool {
+            if let syn::Meta::List(list) = meta
+                && list.path.is_ident("cfg_attr")
+            {
+                use syn::{Meta, Token, punctuated::Punctuated};
+                return list
+                    .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+                    .map_or(true, |args| {
+                        args.iter().skip(1).any(|arg| includes(arg, matches))
+                    });
+            }
+            matches(meta)
+        }
+        attrs.iter().any(|a| includes(&a.meta, matches))
     }
     fn attrs(item: &Item) -> &[syn::Attribute] {
         match item {
@@ -934,11 +969,54 @@ fn codecs(root: &Path) -> Result<(u64, Vec<std::path::PathBuf>), String> {
             }
         }
     }
+    /// Match the same attribute syntax as the Wire derive. Comments, examples and
+    /// string literals cannot turn unrelated serde records into transport inputs.
+    fn via_string(item: &Item) -> bool {
+        if test_only(attrs(item)) {
+            return false;
+        }
+        match item {
+            Item::Mod(module) => {
+                return module
+                    .content
+                    .as_ref()
+                    .is_some_and(|(_, nested)| nested.iter().any(via_string));
+            }
+            Item::Struct(_) | Item::Enum(_) => {}
+            _ => return false,
+        }
+        has_attr(attrs(item), |meta| {
+            let syn::Meta::List(list) = meta else {
+                return false;
+            };
+            if !list.path.is_ident("wire") {
+                return false;
+            }
+            let mut found = false;
+            let parsed = list.parse_nested_meta(|meta| {
+                if meta.path.is_ident("via") {
+                    let ty: syn::Type = meta.value()?.parse()?;
+                    if let syn::Type::Path(p) = ty {
+                        found = p.path.segments.last().is_some_and(|s| s.ident == "String");
+                    }
+                } else if meta.path.is_ident("crate") {
+                    meta.value()?.parse::<syn::Path>()?;
+                }
+                Ok(())
+            });
+            parsed.is_err() || found
+        })
+    }
     /// The `serde` shape of every item in a file holding a `#[wire(via = String)]` type: its
     /// wire bytes are JSON written by `serde` (`MeshDefinition`), which no layout describes.
     fn json(list: &[Item], texts: &mut Vec<String>) {
         for item in list.iter().filter(|item| !test_only(attrs(item))) {
-            let serde = attrs(item).iter().any(|attr| {
+            if let Item::Mod(module) = item
+                && let Some((_, nested)) = &module.content
+            {
+                json(nested, texts);
+            }
+            let serde = has_attr(attrs(item), |attr| {
                 attr.path().is_ident("derive")
                     && ["Serialize", "Deserialize"].iter().any(|derive| {
                         quote::ToTokens::to_token_stream(attr)
@@ -998,6 +1076,11 @@ fn codecs(root: &Path) -> Result<(u64, Vec<std::path::PathBuf>), String> {
     for dir in &dirs {
         walk(dir, &mut files)?;
     }
+    // Every `.rs` file the scan reads, individually: a directory entry would
+    // fingerprint the whole `src` trees recursively, docs and fixtures
+    // included. A new codec file arrives with an edit to its tracked `mod`
+    // parent.
+    let mut sources = files.clone();
     let mut keyed: Vec<(String, std::path::PathBuf)> = files
         .into_iter()
         .map(|path| {
@@ -1019,7 +1102,8 @@ fn codecs(root: &Path) -> Result<(u64, Vec<std::path::PathBuf>), String> {
             .map_err(|e| format!("{key}: {e}"))?
             .replace("\r\n", "\n");
         let codec_module = key.starts_with("crates/horizon-mod-vocab/src/wire/");
-        let via_json = text.contains("wire(via = String)");
+        // Cheap prefilter only. Rust attributes may contain whitespace and comments.
+        let via_json = text.contains("wire") && text.contains("via") && text.contains("String");
         if !codec_module && !via_json && !text.contains("Wire for") {
             continue;
         }
@@ -1030,7 +1114,7 @@ fn codecs(root: &Path) -> Result<(u64, Vec<std::path::PathBuf>), String> {
         } else {
             items(&file.items, &mut texts);
         }
-        if via_json {
+        if via_json && file.items.iter().any(via_string) {
             json(&file.items, &mut texts);
         }
         for text in &texts {
@@ -1076,8 +1160,6 @@ fn codecs(root: &Path) -> Result<(u64, Vec<std::path::PathBuf>), String> {
     if found != 2 {
         return Err(format!("{NBT}: no `Tag::id` or `Limits::default` to hash"));
     }
-    // The directories, so a codec in a new file reruns the build script too.
-    let mut sources = dirs.to_vec();
     sources.push(nbt);
     Ok((hash, sources))
 }
@@ -1124,6 +1206,11 @@ mod tests {
         let with_shape = json(shape);
         assert_eq!(with_shape, json(&shape.replace("fn helper", "fn other")));
         assert_ne!(with_shape, json(&shape.replace("size", "width")));
+        // The reported sources are the files the scan reads, not the `src`
+        // directory roots, whose recursive fingerprint would subsume them.
+        let sources = super::codecs(&root).unwrap().1;
+        assert!(sources.contains(&wire.join("tag_tree.rs")), "{sources:?}");
+        assert!(sources.iter().all(|path| path.is_file()), "{sources:?}");
         std::fs::remove_dir_all(&root).ok();
     }
 
@@ -1136,11 +1223,9 @@ mod tests {
     fn every_hand_written_codec_is_in_a_file_the_core_hash_reads() {
         use syn::Item;
         fn test_only(attrs: &[syn::Attribute]) -> bool {
-            attrs.iter().any(|attr| {
-                attr.path().is_ident("cfg")
-                    && quote::ToTokens::to_token_stream(attr)
-                        .to_string()
-                        .contains("test")
+            attrs.iter().any(|a| {
+                a.path().is_ident("cfg")
+                    && a.parse_args::<syn::Ident>().is_ok_and(|id| id == "test")
             })
         }
         /// Whether `items` hold what `codecs`' `items` hashes: a `Wire` impl or a macro writing one.
@@ -1211,6 +1296,46 @@ mod tests {
             read > 0,
             "no hand-written codec found outside the codec module"
         );
+    }
+
+    #[test]
+    fn only_a_real_json_wire_attribute_pulls_in_serde_shapes() {
+        let hash = |source: &str| core_hash_of("crates/horizon-mod-vocab/src/mesh.rs", source);
+        let mesh = "#[derive(serde::Serialize, Wire)] struct Mesh { width: u32 }";
+        let annotated = mesh.replace("struct Mesh", "#[wire(via = String)] struct Mesh");
+        assert_eq!(
+            hash(mesh),
+            hash(&format!("/// Example: #[wire(via = String)]\n{mesh}"))
+        );
+        let compact = annotated.replace("via = String", "via=String");
+        assert_eq!(hash(&annotated), hash(&compact));
+        assert_ne!(hash(&compact), hash(&compact.replace("width", "height")));
+        let nested = format!("mod inner {{ {compact} }}");
+        assert_ne!(hash(&nested), hash(&nested.replace("width", "height")));
+        assert_eq!(
+            hash(mesh),
+            hash(&format!("{mesh} #[cfg(test)] mod example {{ {compact} }}"))
+        );
+    }
+
+    #[test]
+    fn production_and_conditional_json_types_keep_their_shape_checks() {
+        let hash = |source: &str| core_hash_of("crates/horizon-mod-vocab/src/mesh.rs", source);
+        for attrs in [
+            "#[cfg(not(test))] #[wire(via = String)]",
+            "#[cfg_attr(all(), wire(via = String))]",
+            "#[cfg_attr(unix, cfg_attr(feature = \"mesh\", wire(via = String)))]",
+        ] {
+            let source = format!(
+                "#[derive(serde::Serialize, Wire)] {attrs} struct Mesh {{ part: Part }}
+                #[cfg_attr(all(), derive(serde::Serialize))] struct Part {{ width: u32 }}"
+            );
+            assert_ne!(
+                hash(&source),
+                hash(&source.replace("width", "height")),
+                "{attrs}"
+            );
+        }
     }
 
     /// `codecs`' hash of a tree holding only `text` at `key` (and the real network NBT codec).

@@ -33,7 +33,7 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU32, Ordering},
-        mpsc::{Receiver, RecvTimeoutError, Sender, channel, sync_channel},
+        mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel, sync_channel},
     },
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -112,8 +112,6 @@ struct Flags {
     /// `options.entityDistanceScaling` (an `f32`'s bits), which
     /// `IntegratedServer.getScaledTrackingDistance` reads on every call.
     entity_distance: AtomicU32,
-    /// The PvP page's legacy combat rules, which the server's hits follow from the next tick.
-    legacy_rules: AtomicBool,
     /// `MinecraftServer.isCurrentlySaving`: the server is autosaving.
     saving: AtomicBool,
     /// Splitscreen players joined through memory (offline uuids): let in although the world is
@@ -188,6 +186,52 @@ impl Drop for Finished {
 /// Work the window hands its server thread (`MinecraftServer.execute`).
 type Task = Box<dyn FnOnce(&mut Game<'_>) + Send>;
 
+type FarSource = Arc<dyn horizon_client::streaming::LodSource>;
+
+/// A single lookup for this visit to a level. A busy server may answer
+/// after CALL_TIMEOUT. Keep the receiver until it answers or we leave.
+pub(super) struct LodRequest {
+    pub(super) dim: Dim,
+    reply: Receiver<Option<FarSource>>,
+    retry_at: Instant,
+}
+
+impl LodRequest {
+    fn poll(
+        slot: &mut Option<Self>,
+        dim: Dim,
+        now: Instant,
+        ask: impl FnOnce(Sender<Option<FarSource>>),
+    ) -> Option<FarSource> {
+        if let Some(pending) = slot
+            && pending.dim == dim
+        {
+            match pending.reply.try_recv() {
+                Ok(Some(source)) => {
+                    *slot = None;
+                    return Some(source);
+                }
+                Err(TryRecvError::Empty) => return None,
+                // The level might not be installed yet. Limit retries only
+                // after a miss, never replace a request still in flight.
+                Ok(None) | Err(TryRecvError::Disconnected) => {
+                    if now < pending.retry_at {
+                        return None;
+                    }
+                }
+            }
+        }
+        let (tx, reply) = channel();
+        *slot = Some(Self {
+            dim,
+            reply,
+            retry_at: now + Duration::from_millis(250),
+        });
+        ask(tx);
+        None
+    }
+}
+
 /// The window's handle on its server thread.
 pub(super) struct Integrated {
     flags: Arc<Flags>,
@@ -200,6 +244,22 @@ pub(super) struct Integrated {
     pub rule_registry: Arc<horizon_client::gamerules::RuleRegistry>,
 }
 impl Integrated {
+    pub(super) fn poll_lod_source(
+        &self,
+        dim: Dim,
+        pending: &mut Option<LodRequest>,
+    ) -> Option<FarSource> {
+        if self.stopped() {
+            *pending = None;
+            return None;
+        }
+        LodRequest::poll(pending, dim, Instant::now(), |tx| {
+            self.post(move |game| {
+                let _ = tx.send(game.lod_source_in(dim));
+            });
+        })
+    }
+
     /// Queue every change, even if the currently published tree still has the requested state:
     /// an earlier update may be waiting for a busy server thread.
     fn queue_pregen_option(&self, enabled: bool) {
@@ -313,10 +373,6 @@ impl Integrated {
         self.flags
             .entity_distance
             .store(entity.to_bits(), Ordering::Relaxed);
-    }
-    /// The window's legacy combat rules option, for the server's hits.
-    pub fn set_legacy_rules(&self, on: bool) {
-        self.flags.legacy_rules.store(on, Ordering::Relaxed);
     }
     #[cfg(test)]
     pub(super) fn set_test_published(&self, port: u16) {
@@ -636,9 +692,9 @@ impl Game<'_> {
         flags
             .entity_distance
             .store(settings.entity_distance.to_bits(), Ordering::Relaxed);
-        flags
-            .legacy_rules
-            .store(self.pvp_legacy_rules(), Ordering::Relaxed);
+        // The server's rule, before it ticks: from here on this window keeps it current
+        // (game.rs, each frame).
+        self.apply_pvp_legacy_rules();
         let (ready_tx, ready) = channel();
         let (tasks, server_tasks) = channel();
         let server_flags = flags.clone();
@@ -746,6 +802,9 @@ impl Game<'_> {
         handle.world_name = world_name;
         self.server_packs_world_pack(&folder);
         self.connect_local(pipe, &player)?;
+        // `Minecraft.doWorldLoad`'s join end: the friends presence status
+        // posts at the next tick instead of the long fallback interval.
+        horizon_client::social::try_update_presence();
         if let Some(r) = self.remote.as_mut() {
             // `new LevelLoadTracker(newWorld ? 500L : 0L)`.
             r.level_load = horizon_client::level_loading::LevelLoadTracker::new(if new_world {
@@ -1070,7 +1129,8 @@ impl Game<'_> {
             default_game_mode: self.level.mode(),
             // Only the owner until it is opened to the LAN.
             guest_commands: false,
-            force_game_mode: false,
+            // `IntegratedServer.forceGameMode` starts true.
+            force_game_mode: true,
             hardcore: self.level.hardcore,
             view_distance,
             simulation_distance: self.settings.simulation_distance.max(2),
@@ -1135,7 +1195,7 @@ impl Game<'_> {
         let settings = LanSettings {
             port: 0,
             guest_commands: false,
-            force_game_mode: false,
+            force_game_mode: true,
         };
         startup::time("server.lan_host", || self.lan_host(settings, net, config))?;
         let commands = self.allow_commands();
@@ -1181,6 +1241,12 @@ impl Game<'_> {
             .lan
             .connect_local()?;
         let _ = ready.send(Ok((pipe, self.level.name.clone())));
+        // `MinecraftServer.setInitialSpawn` on an uninitialized level (its
+        // spawn not yet saved): `PREPARE_GLOBAL_SPAWN` opens the search
+        // `settle_spawn` runs, and its start is logged as vanilla's is.
+        if self.level.spawn.is_none() {
+            view.start(Stage::PrepareGlobalSpawn, 0);
+        }
         startup::time("server.settle_spawn", || self.settle_spawn())
     }
 
@@ -1430,7 +1496,6 @@ impl Game<'_> {
         // IntegratedServer.getScaledTrackingDistance reads the option each time.
         self.settings.entity_distance =
             f32::from_bits(flags.entity_distance.load(Ordering::Relaxed));
-        self.set_pvp_legacy_rules(flags.legacy_rules.load(Ordering::Relaxed));
         let Some(host) = self.lan.as_mut() else {
             return;
         };
@@ -1472,7 +1537,7 @@ impl Game<'_> {
         let Some(host) = self.lan.as_mut() else {
             return;
         };
-        match pending {
+        let opened = match pending {
             Publish::Open(listener, settings) => {
                 if let Err(e) = host.hub.lan.listen_on(listener, true) {
                     log::error!("Horizon: Open to LAN: {e}");
@@ -1483,6 +1548,7 @@ impl Game<'_> {
                 host.hub.config.guest_commands = settings.guest_commands && allow_commands;
                 // The levels, the kept node answers and the node sight follow, as on any op change.
                 self.resend_commands_filtered();
+                true
             }
             Publish::Close => {
                 host.hub.lan.stop_listening();
@@ -1503,7 +1569,13 @@ impl Game<'_> {
                         translatable("multiplayer.disconnect.server_shutdown", &[]),
                     );
                 }
+                false
             }
+        };
+        if opened {
+            // `IntegratedServer.publishServer(scope, allowCommands, port)`:
+            // `setGuestCommandAccess` updates the permissions, then the modes.
+            self.update_game_mode_based_on_permission();
         }
     }
     /// The world options screen's state, read on the server.
@@ -1567,7 +1639,6 @@ impl Game<'_> {
 }
 
 /// The server thread: a game of its own over the shared resources.
-#[allow(clippy::too_many_arguments)]
 fn serve(
     res: &Arc<Resources>,
     pack: PackResources,
@@ -1757,6 +1828,10 @@ pub(super) fn serve_in_place(game: &mut Game<'_>) -> Integrated {
 }
 
 #[cfg(test)]
+#[path = "integrated/default_gamemode_tests.rs"]
+mod default_gamemode_tests;
+
+#[cfg(test)]
 pub(super) fn with_export_clock(test: impl FnOnce(&Integrated)) {
     export_clock::tests::with_clock(|server, _| test(server));
 }
@@ -1765,6 +1840,76 @@ pub(super) fn with_export_clock(test: impl FnOnce(&Integrated)) {
 pub(super) mod tests {
     use super::*;
     use mod_api::prelude::*;
+
+    #[test]
+    fn a_late_lod_source_is_used_without_queuing_another_lookup() {
+        struct Source;
+        impl horizon_client::streaming::LodSource for Source {
+            fn sampler(self: Arc<Self>) -> Box<dyn horizon_client::streaming::LodSampler> {
+                unreachable!()
+            }
+        }
+        let mut pending = None;
+        let now = Instant::now();
+        let later = now + CALL_TIMEOUT + Duration::from_secs(1);
+        let mut reply = None;
+        let dim = Dim::Overworld;
+        assert!(LodRequest::poll(&mut pending, dim, now, |tx| reply = Some(tx)).is_none());
+        assert!(
+            LodRequest::poll(&mut pending, dim, later, |_| panic!("duplicate lookup")).is_none()
+        );
+        let source: FarSource = Arc::new(Source);
+        reply.unwrap().send(Some(source.clone())).unwrap();
+        let received =
+            LodRequest::poll(&mut pending, dim, later, |_| panic!("lost reply")).unwrap();
+        assert!(Arc::ptr_eq(&received, &source));
+        assert!(pending.is_none());
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_split_guest_cannot_drain_edits_while_the_owner_waits_for_its_lod_source() {
+        use horizon_client::{chunk::Chunk, lan::handoff};
+        use horizon_core::LevelName;
+
+        super::super::native_entity_refs::tests::with_client_game(|guest| {
+            let _pipe = super::super::native_client_session::tests::logged_client(guest);
+            guest.options.split_guest = true;
+            let dim = Dim::Overworld;
+            let mut pending = None;
+            let mut reply = None;
+            let now = Instant::now();
+            assert!(LodRequest::poll(&mut pending, dim, now, |tx| reply = Some(tx)).is_none());
+            let edit = Arc::new(Chunk::empty(31, 19));
+            handoff::changed(LevelName::OVERWORLD, &edit);
+            guest.update_world();
+            assert!(guest.remote.is_some());
+            reply
+                .unwrap()
+                .send(Some(guest.streaming.lod_source()))
+                .unwrap();
+            assert!(LodRequest::poll(&mut pending, dim, now, |_| panic!("lost reply")).is_some());
+            let edits = handoff::take_changed(dim.id());
+            assert!(edits.iter().any(|chunk| Arc::ptr_eq(chunk, &edit)));
+        });
+    }
+
+    #[test]
+    fn a_missing_lod_level_is_retried_and_old_replies_are_retired() {
+        let mut pending = None;
+        let now = Instant::now();
+        let dim = Dim::Overworld;
+        assert!(LodRequest::poll(&mut pending, dim, now, |tx| tx.send(None).unwrap()).is_none());
+        assert!(LodRequest::poll(&mut pending, dim, now, |_| panic!("immediate retry")).is_none());
+        let later = now + Duration::from_secs(1);
+        let mut old = None;
+        assert!(LodRequest::poll(&mut pending, dim, later, |tx| old = Some(tx)).is_none());
+        let mut end = None;
+        assert!(LodRequest::poll(&mut pending, Dim::End, later, |tx| end = Some(tx)).is_none());
+        assert!(old.unwrap().send(None).is_err());
+        drop(pending);
+        assert!(end.unwrap().send(None).is_err());
+    }
 
     fn jail() -> mod_api::PermissionNode {
         mod_api::PermissionNode::new("test.jail", mod_api::PermissionValueType::Boolean)

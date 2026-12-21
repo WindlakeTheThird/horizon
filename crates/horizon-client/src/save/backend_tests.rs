@@ -1,7 +1,7 @@
 use super::*;
 use std::sync::atomic::AtomicUsize;
 
-fn registry() -> &'static BlockRegistry {
+pub(super) fn registry() -> &'static BlockRegistry {
     static REGISTRY: OnceLock<BlockRegistry> = OnceLock::new();
     REGISTRY.get_or_init(|| {
         let facts: &[u8] = br#"{
@@ -15,7 +15,7 @@ fn registry() -> &'static BlockRegistry {
     })
 }
 
-fn biomes() -> &'static Arc<Biomes> {
+pub(super) fn biomes() -> &'static Arc<Biomes> {
     static BIOMES: OnceLock<Arc<Biomes>> = OnceLock::new();
     BIOMES.get_or_init(|| {
         let root = tempfile::tempdir().unwrap();
@@ -211,7 +211,12 @@ impl Backend for MemoryBackend {
             .cloned())
     }
 
-    fn write(&self, folder: &str, records: &[((i32, i32), BackendRecord<'_>)]) -> Result<()> {
+    fn write_batch(
+        &self,
+        folder: &str,
+        records: &[((i32, i32), BackendRecord<'_>)],
+        _: &mut dyn FnMut((i32, i32), &std::io::Error),
+    ) -> Result<()> {
         let gate = self.write_gate.lock().unwrap().take();
         if let Some((started, release)) = gate {
             started.send(())?;
@@ -265,6 +270,159 @@ impl Backend for MemoryBackend {
             .filter(|(x, z)| x >> 5 == rx && z >> 5 == rz)
             .collect())
     }
+}
+
+#[test]
+fn asynchronous_terrain_rejections_keep_old_poi_until_the_repair_is_durable() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = || SaveDir::new(dir.path().to_path_buf(), LevelShape::OVERWORLD);
+    let save = open();
+    assert!(save.tables.set(Arc::new(tables())).is_ok());
+    let mut previous = Chunk::empty(1, 0);
+    previous.set(2, 70, 2, 1);
+    save.save(&[Arc::new(previous)], registry(), biomes())
+        .unwrap();
+    let old_poi = save.read_record("poi", 1, 0).unwrap();
+    let mut chunks = [0, 1, 2].map(|x| {
+        let mut chunk = Chunk::empty(x, 0);
+        chunk.set(1, 70, 2, 1);
+        Arc::new(chunk)
+    });
+    let repaired = chunks[1].clone();
+    let mut extra = ChunkExtras::default();
+    extra.root.insert("example:bad".into(), Tag::End);
+    Arc::make_mut(&mut chunks[1]).saved = Some(Arc::new(extra));
+    save.save_later(&chunks, registry(), biomes()).unwrap();
+    save.flush_columns(&[(1, 0)]).unwrap();
+    assert_eq!(save.failed_chunk_writes(), HashSet::from([(1, 0)]));
+    save.flush().unwrap();
+    assert!(save.writes_finished().unwrap());
+    let error = save.ensure_durable().unwrap_err().to_string();
+    assert!(error.contains("region record 1,0"), "{error}");
+    assert_eq!(save.failed_chunk_writes(), HashSet::from([(1, 0)]));
+    assert_eq!(save.pending_writes(), 1);
+    let on_disk = open();
+    assert_eq!(on_disk.read_record("poi", 1, 0).unwrap(), old_poi);
+    for x in [0, 1, 2] {
+        let stored = on_disk.load(x, 0, registry(), biomes()).unwrap();
+        assert_eq!(stored.get(1, 70, 2), u32::from(x != 1));
+        assert_eq!(stored.get(2, 70, 2), u32::from(x == 1));
+        assert!(on_disk.read_record("poi", x, 0).is_some());
+    }
+    drop(on_disk);
+
+    save.save_later(&[repaired], registry(), biomes()).unwrap();
+    save.flush_columns(&[(1, 0)]).unwrap();
+    assert!(save.failed_chunk_writes().is_empty());
+    save.flush_durable().unwrap();
+    assert!(save.failed_chunk_writes().is_empty());
+    assert_eq!(save.pending_writes(), 0);
+    drop(save);
+    let reopened = open();
+    let stored = reopened.load(1, 0, registry(), biomes()).unwrap();
+    assert_eq!(stored.get(1, 70, 2), 1);
+    assert_ne!(reopened.read_record("poi", 1, 0).unwrap(), old_poi);
+}
+
+#[test]
+fn skipped_terrain_never_publishes_claims_and_a_repair_cannot_change_its_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = || SaveDir::new(dir.path().to_path_buf(), LevelShape::OVERWORLD);
+    let save = open();
+    assert!(save.tables.set(Arc::new(tables())).is_ok());
+    let mut previous = Chunk::empty(1, 0);
+    previous.set(2, 70, 2, 1);
+    save.save(&[Arc::new(previous)], registry(), biomes())
+        .unwrap();
+    let old_poi = save.read_record("poi", 1, 0).unwrap();
+    let mut chunk = Chunk::empty(1, 0);
+    chunk.set(1, 70, 2, 1);
+    let chunks = [Arc::new(chunk)];
+    let record = |value| {
+        Record::Tag(Arc::new(NamedTag {
+            name: "".into(),
+            tag: Tag::compound([("value", value)]),
+        }))
+    };
+    let older = save
+        .register(
+            Folder::Region,
+            vec![((1, 0), record(Tag::Int(1)))],
+            save.poi_snapshots(&chunks),
+        )
+        .unwrap();
+    // The second producer has registered, but not submitted. The older
+    // terrain is stale, and its POI must not outrun the newer terrain.
+    let mut newer = save
+        .register(Folder::Region, vec![((1, 0), record(Tag::End))], Vec::new())
+        .unwrap();
+    let (reply, result) = mpsc::channel();
+    newer.reply = Some(reply);
+    save.submit(older).unwrap();
+    save.submit(newer).unwrap();
+    save.flush().unwrap();
+    assert_eq!(open().read_record("poi", 1, 0).unwrap(), old_poi);
+    assert!(save.ensure_durable().is_err());
+
+    // Let another producer repair the coordinate before the waiter runs.
+    save.save(&chunks, registry(), biomes()).unwrap();
+    save.flush_durable().unwrap();
+    let errors = result.recv().unwrap();
+    assert_eq!(errors.len(), 1);
+    assert!(errors[0].contains("region record 1,0"), "{errors:?}");
+    assert!(errors[0].contains("named value"), "{errors:?}");
+    drop(save);
+    let reopened = open();
+    assert_ne!(reopened.read_record("poi", 1, 0).unwrap(), old_poi);
+    assert_eq!(
+        reopened
+            .load(1, 0, registry(), biomes())
+            .unwrap()
+            .get(1, 70, 2),
+        1
+    );
+}
+
+#[test]
+fn an_unreadable_poi_record_is_not_overwritten_with_fresh_claims() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = || SaveDir::new(dir.path().to_path_buf(), LevelShape::OVERWORLD);
+    let save = open();
+    assert!(save.tables.set(Arc::new(tables())).is_ok());
+    let path = save.region_path("poi", 0, 0);
+    let region = cached_region(&save.poi_regions, (0, 0), &path, true)
+        .unwrap()
+        .unwrap();
+    let old = ChunkRecord {
+        compression: Compression::Gzip,
+        compressed: vec![0xff; 16],
+        timestamp: 7,
+    };
+    {
+        let mut region = region.lock().unwrap();
+        region.write(ChunkPos::new(1, 0), &old).unwrap();
+        region.sync().unwrap();
+    }
+    drop(region);
+    let chunks = [0, 1, 2].map(|x| {
+        let mut chunk = Chunk::empty(x, 0);
+        chunk.set(1, 70, 2, 1);
+        Arc::new(chunk)
+    });
+    let error = save.save(&chunks, registry(), biomes()).unwrap_err();
+    assert!(error.to_string().contains("poi record 1,0"), "{error}");
+    assert!(save.flush().is_ok());
+    assert!(save.ensure_durable().is_err());
+    assert_eq!(save.failed_chunk_writes(), HashSet::from([(1, 0)]));
+    drop(save);
+
+    let reopened = open();
+    for x in [0, 2] {
+        assert!(reopened.read_record("poi", x, 0).is_some());
+    }
+    let mut region = RegionFile::open(&path).unwrap();
+    let kept = region.read(ChunkPos::new(1, 0)).unwrap().unwrap();
+    assert_eq!(kept.compressed, old.compressed);
 }
 
 #[test]
@@ -344,7 +502,7 @@ fn synchronous_forceload_generates_after_a_native_read_error() {
     let terrain = |(x, z)| NamedTag {
         name: "".into(),
         tag: Tag::compound([
-            ("DataVersion", Tag::Int(DATA_VERSION)),
+            ("DataVersion", Tag::Int(WORLD_DATA_VERSION)),
             ("Status", string("minecraft:features")),
             ("xPos", Tag::Int(x)),
             ("zPos", Tag::Int(z)),
@@ -416,7 +574,7 @@ fn save_dir_routes_chunks_entities_and_poi_through_the_backend() {
     let old_poi = NamedTag {
         name: "".into(),
         tag: Tag::compound([
-            ("DataVersion", Tag::Int(DATA_VERSION)),
+            ("DataVersion", Tag::Int(WORLD_DATA_VERSION)),
             (
                 "Sections",
                 Tag::compound([(
@@ -507,7 +665,7 @@ fn an_installed_claim_snapshot_overrides_the_saved_poi_counts() {
     let old_poi = NamedTag {
         name: "".into(),
         tag: Tag::compound([
-            ("DataVersion", Tag::Int(DATA_VERSION)),
+            ("DataVersion", Tag::Int(WORLD_DATA_VERSION)),
             (
                 "Sections",
                 Tag::compound([(
@@ -547,6 +705,83 @@ fn an_installed_claim_snapshot_overrides_the_saved_poi_counts() {
     };
     assert_eq!(tickets(1), Some(29));
     assert_eq!(tickets(2), Some(32));
+}
+
+#[test]
+fn concurrent_region_poi_writes_preserve_each_regions_claim_snapshot() {
+    let root = tempfile::tempdir().unwrap();
+    let backend = Arc::new(MemoryBackend::default());
+    let save = SaveDir::with_backend(
+        root.path().to_path_buf(),
+        LevelShape::OVERWORLD,
+        backend.clone(),
+    );
+    assert!(save.tables.set(Arc::new(tables())).is_ok());
+
+    // Gate the writer thread so both regions queue their POI writes before the writer encodes them.
+    let (signal_started, started) = mpsc::channel();
+    let (release, wait_for_release) = mpsc::channel();
+    *backend.write_gate.lock().unwrap() = Some((signal_started, wait_for_release));
+
+    let mut chunk_a = Chunk::empty(0, 0);
+    chunk_a.set(1, 70, 2, 1);
+    let mut chunk_b = Chunk::empty(1, 0);
+    chunk_b.set(1, 70, 2, 1); // world x = 17
+
+    let claims_a = Arc::new(HashMap::from([([1, 70, 2], 3)]));
+    let claims_b = Arc::new(HashMap::from([([17, 70, 2], 5)]));
+
+    save.save_later_with_poi_claims(
+        &[Arc::new(chunk_a)],
+        registry(),
+        biomes(),
+        None,
+        Some(claims_a),
+    )
+    .unwrap();
+    started
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("writer picked up first batch");
+
+    save.save_later_with_poi_claims(
+        &[Arc::new(chunk_b)],
+        registry(),
+        biomes(),
+        None,
+        Some(claims_b),
+    )
+    .unwrap();
+
+    let _ = release.send(());
+    save.flush().unwrap();
+
+    let free_tickets_at = |cx: i32, wx: i32| {
+        let poi = save.read_record("poi", cx, 0).expect("POI saved");
+        let Some(Tag::List(records)) = poi
+            .tag
+            .get("Sections")
+            .and_then(|s| s.get("4"))
+            .and_then(|s| s.get("Records"))
+        else {
+            panic!("POI records are missing for chunk ({cx}, 0)");
+        };
+        let record = records
+            .iter()
+            .find(|r| r.get("pos") == Some(&Tag::IntArray(vec![wx, 70, 2])))
+            .expect("POI record at expected pos");
+        number(record.get("free_tickets"))
+    };
+
+    assert_eq!(
+        free_tickets_at(0, 1),
+        Some(29),
+        "region A's POI write must preserve its own 3 taken tickets"
+    );
+    assert_eq!(
+        free_tickets_at(1, 17),
+        Some(27),
+        "region B's POI write must preserve its own 5 taken tickets"
+    );
 }
 
 #[test]
@@ -650,6 +885,46 @@ fn native_backend_chunks_feed_far_loads_and_lod() {
     );
 }
 
+/// A native full chunk is decoded by its backend, never read as saved NBT, so its
+/// block entities' fluid names must still be interned: an unregistered mod fluid
+/// otherwise reads as an empty tank and is lost on the next save.
+#[test]
+fn native_backend_chunks_intern_saved_fluid_names() {
+    // The unresolved-fluid table lives in the platform runtime, as in
+    // `only_server_disk_records_intern_saved_fluid_names`.
+    mod_platform::__private::initialize().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let backend = Arc::new(MemoryBackend::default());
+    let mut save = SaveDir::with_backend(
+        root.path().to_path_buf(),
+        LevelShape::OVERWORLD,
+        backend.clone(),
+    );
+    save.enable_trusted_fluid_load();
+    let name = "fixture:native_backend_saved_fluid";
+    let mut chunk = Chunk::empty(0, 0);
+    chunk.block_entities.push((
+        (0, 64, 0),
+        crate::containers::BlockEntity::Mod(Box::new(crate::containers::ModBlockEntity::new(
+            "fixture:tank".into(),
+            crate::containers::ModBlockEntityFields {
+                nbt: Compound::from([(
+                    JavaString::from("fluids"),
+                    Tag::List(vec![Tag::compound([
+                        ("Fluid", Tag::String(name.into())),
+                        ("Amount", Tag::Int(1000)),
+                    ])]),
+                )]),
+                items: Vec::new(),
+                data: Vec::new(),
+            },
+        ))),
+    ));
+    backend.chunks.lock().unwrap().insert((0, 0), chunk);
+    assert!(save.load(0, 0, registry(), biomes()).is_some());
+    assert!(mod_api::__private::lookup_unresolved_fluid(name).is_some());
+}
+
 #[test]
 fn encoded_rest_uses_calculated_blending_when_the_range_matches() {
     let mut chunk = Chunk::empty(0, 0);
@@ -683,7 +958,7 @@ fn chunk_erase_backup_refuses_storage_it_cannot_copy() {
         (0, 0),
         NamedTag {
             name: "".into(),
-            tag: Tag::compound([("DataVersion", Tag::Int(DATA_VERSION))]),
+            tag: Tag::compound([("DataVersion", Tag::Int(WORLD_DATA_VERSION))]),
         },
     );
     let save = SaveDir::with_backend(root.path().to_path_buf(), LevelShape::OVERWORLD, backend);
@@ -773,7 +1048,12 @@ impl Backend for PanickingStore {
     fn read_tag(&self, _: &str, _: i32, _: i32) -> Result<Option<NamedTag>> {
         Ok(None)
     }
-    fn write(&self, folder: &str, _: &[((i32, i32), BackendRecord<'_>)]) -> Result<()> {
+    fn write_batch(
+        &self,
+        folder: &str,
+        _: &[((i32, i32), BackendRecord<'_>)],
+        _: &mut dyn FnMut((i32, i32), &std::io::Error),
+    ) -> Result<()> {
         panic!("store write panic in {folder}");
     }
     fn region_chunks(&self, _: i32, _: i32) -> Result<Vec<(i32, i32)>> {
@@ -832,6 +1112,7 @@ fn delayed_batch_cannot_overwrite_a_completed_write() {
             .register(
                 folder,
                 vec![((0, 0), record()), ((1, 0), record()), ((2, 0), record())],
+                Vec::new(),
             )
             .unwrap();
         let name = folder.name();
@@ -866,6 +1147,93 @@ fn delayed_batch_cannot_overwrite_a_completed_write() {
 }
 
 #[test]
+fn upgrading_a_full_5023_chunk_bakes_the_saved_biomes_without_regenerating_blocks() {
+    let world = tempfile::tempdir().unwrap();
+    write_world_seed(world.path(), 42).unwrap();
+    let save = SaveDir::new(
+        dimension_dir(world.path(), "minecraft:overworld"),
+        LevelShape::OVERWORLD,
+    );
+    let biomes = section_nbt::tests::test_biomes(&["plains", "forest"]);
+    let section = Tag::compound([
+        ("Y", Tag::Byte(0)),
+        (
+            "block_states",
+            Tag::compound([(
+                "palette",
+                Tag::List(vec![Tag::compound([("id", string("minecraft:bell"))])]),
+            )]),
+        ),
+        (
+            "biomes",
+            Tag::compound([
+                (
+                    "palette",
+                    Tag::List(vec![string("minecraft:forest"), string("example:lost")]),
+                ),
+                ("data", Tag::LongArray(vec![1 << 21])),
+            ]),
+        ),
+    ]);
+    let old = NamedTag {
+        name: "".into(),
+        tag: Tag::compound([
+            ("DataVersion", Tag::Int(5023)),
+            ("xPos", Tag::Int(0)),
+            ("zPos", Tag::Int(0)),
+            ("yPos", Tag::Int(-4)),
+            ("Status", string("minecraft:full")),
+            ("sections", Tag::List(vec![section])),
+            ("example:extra", Tag::Int(37)),
+        ]),
+    };
+    save.write_records("region", vec![((0, 0), Some(old))], true)
+        .unwrap();
+    let chunk = save.load(0, 0, registry(), &biomes).unwrap();
+    assert!(chunk.block_biomes());
+    assert_eq!(chunk.get(6, 6, 6), 1);
+    assert_eq!(biomes.saved_name(chunk.biome(6, 6, 6)), "example:lost");
+    assert_eq!(biomes.saved_name(chunk.biome(10, 6, 6)), "minecraft:forest");
+    let saved = encode(&chunk, registry(), &biomes);
+    assert_eq!(
+        text(saved.tag.get("status")).as_deref(),
+        Some("minecraft:full")
+    );
+    assert!(saved.tag.get("Status").is_none() && saved.tag.get("retrogen").is_none());
+    assert_eq!(number(saved.tag.get("example:extra")), Some(37));
+    let again = decode(&saved, registry(), &biomes).unwrap();
+    assert_eq!(again.get(6, 6, 6), 1);
+    assert_eq!(biomes.saved_name(again.biome(6, 6, 6)), "example:lost");
+}
+
+#[test]
+fn a_26_4_proto_is_never_loaded_as_a_completed_chunk() {
+    let mut root = encode(&Chunk::empty(0, 0), registry(), biomes());
+    put(&mut root.tag, "status", string("minecraft:terrain"));
+    assert!(decode(&root, registry(), biomes()).is_none());
+    let proto = decode_proto(&root, registry(), biomes(), None, ColumnLayout::VANILLA).unwrap();
+    assert!(!proto.decorated);
+    let saved = encode_proto(&proto, registry(), biomes(), None, LevelShape::OVERWORLD);
+    assert_eq!(
+        text(saved.tag.get("status")).as_deref(),
+        Some("minecraft:terrain")
+    );
+    assert!(saved.tag.get("Status").is_none());
+}
+
+#[test]
+fn mixed_quart_sections_are_saved_as_4096_block_biomes() {
+    let biomes = section_nbt::tests::test_biomes(&["plains", "forest"]);
+    let mut chunk = Chunk::empty(0, 0);
+    chunk.set_biome_cell(3, 3, 3, 1);
+    let saved = encode(&chunk, registry(), &biomes);
+    let again = decode(&saved, registry(), &biomes).unwrap();
+    assert!(again.block_biomes());
+    assert_eq!(again.biome(15, -49, 15), 1);
+    assert_eq!(again.biome(11, -49, 15), 0);
+}
+
+#[test]
 fn no_factory_refuses_either_pending_dimension_conversion() {
     let world = tempfile::tempdir().unwrap();
     let dimension = "minecraft:overworld";
@@ -887,4 +1255,193 @@ fn no_factory_refuses_either_pending_dimension_conversion() {
         std::fs::remove_dir(marker).unwrap();
     }
     assert!(super::SaveDir::for_world_with_factory(world.path(), dimension, shape, None).is_ok());
+}
+
+#[test]
+fn save_later_on_persisted_waits_for_durable_write_and_skips_failed_or_superseded() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Condvar, Mutex};
+
+    struct GatedBackend {
+        started: Mutex<usize>,
+        started_cv: Condvar,
+        release: Mutex<Option<std::result::Result<(), String>>>,
+        release_cv: Condvar,
+    }
+
+    impl GatedBackend {
+        fn new() -> Self {
+            Self {
+                started: Mutex::new(0),
+                started_cv: Condvar::new(),
+                release: Mutex::new(None),
+                release_cv: Condvar::new(),
+            }
+        }
+        fn wait_for_write_start(&self, expected: usize) {
+            let mut started = self.started.lock().unwrap();
+            while *started < expected {
+                started = self.started_cv.wait(started).unwrap();
+            }
+        }
+        fn release_next(&self, result: std::result::Result<(), String>) {
+            let mut release = self.release.lock().unwrap();
+            *release = Some(result);
+            self.release_cv.notify_all();
+        }
+    }
+
+    impl Backend for GatedBackend {
+        fn load_chunk(
+            &self,
+            _x: i32,
+            _z: i32,
+            _context: &BackendContext<'_>,
+        ) -> Result<Option<BackendChunk>> {
+            Ok(None)
+        }
+        fn read_tag(&self, _folder: &str, _x: i32, _z: i32) -> Result<Option<NamedTag>> {
+            Ok(None)
+        }
+        fn write_batch(
+            &self,
+            folder: &str,
+            records: &[((i32, i32), BackendRecord<'_>)],
+            _reject: &mut dyn FnMut((i32, i32), &std::io::Error),
+        ) -> Result<()> {
+            if folder != "region" || records.is_empty() {
+                return Ok(());
+            }
+            {
+                let mut started = self.started.lock().unwrap();
+                *started += 1;
+                self.started_cv.notify_all();
+            }
+            let mut release = self.release.lock().unwrap();
+            while release.is_none() {
+                release = self.release_cv.wait(release).unwrap();
+            }
+            match release.take().unwrap() {
+                Ok(()) => Ok(()),
+                Err(msg) => Err(msg.into()),
+            }
+        }
+        fn region_chunks(&self, _rx: i32, _rz: i32) -> Result<Vec<(i32, i32)>> {
+            Ok(Vec::new())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(GatedBackend::new());
+    let save = SaveDir::with_backend(
+        dir.path().to_path_buf(),
+        LevelShape::OVERWORLD,
+        backend.clone(),
+    );
+    save.tables.set(Arc::new(tables())).ok().unwrap();
+
+    // 1. Queued write must NOT invoke callback while write is still in flight,
+    //    and a failed write must NEVER invoke callback.
+    let failed_called = Arc::new(AtomicBool::new(false));
+    let failed_flag = Arc::clone(&failed_called);
+    let chunk = Arc::new(Chunk::empty(0, 0));
+    save.save_later_with_poi_claims_on_persisted(
+        &[chunk],
+        registry(),
+        biomes(),
+        None,
+        None,
+        Some(Box::new(move || {
+            failed_flag.store(true, Ordering::Release);
+        })),
+    )
+    .unwrap();
+    backend.wait_for_write_start(1);
+    assert!(
+        !failed_called.load(Ordering::Acquire),
+        "callback must not fire while chunk write is still in flight"
+    );
+    assert!(save.has_pending_region_write((0, 0)));
+    backend.release_next(Err("simulated disk failure".into()));
+    assert!(save.flush().is_err());
+    assert!(
+        !failed_called.load(Ordering::Acquire),
+        "callback must not fire when chunk write fails"
+    );
+
+    // 2. A fresh SaveDir: while a write for (1, 0) is blocked, queue two writes for (2, 0).
+    //    The first (superseded) callback must NOT fire; only the newer one and (1, 0) fire
+    //    once their writes actually complete.
+    let dir2 = tempfile::tempdir().unwrap();
+    let backend2 = Arc::new(GatedBackend::new());
+    let save2 = SaveDir::with_backend(
+        dir2.path().to_path_buf(),
+        LevelShape::OVERWORLD,
+        backend2.clone(),
+    );
+    save2.tables.set(Arc::new(tables())).ok().unwrap();
+
+    let first_called = Arc::new(AtomicBool::new(false));
+    let superseded_called = Arc::new(AtomicBool::new(false));
+    let newer_called = Arc::new(AtomicBool::new(false));
+    let f1 = Arc::clone(&first_called);
+    let f2 = Arc::clone(&superseded_called);
+    let f3 = Arc::clone(&newer_called);
+
+    save2
+        .save_later_with_poi_claims_on_persisted(
+            &[Arc::new(Chunk::empty(1, 0))],
+            registry(),
+            biomes(),
+            None,
+            None,
+            Some(Box::new(move || f1.store(true, Ordering::Release))),
+        )
+        .unwrap();
+    backend2.wait_for_write_start(1);
+    save2
+        .save_later_with_poi_claims_on_persisted(
+            &[Arc::new(Chunk::empty(2, 0))],
+            registry(),
+            biomes(),
+            None,
+            None,
+            Some(Box::new(move || f2.store(true, Ordering::Release))),
+        )
+        .unwrap();
+    save2
+        .save_later_with_poi_claims_on_persisted(
+            &[Arc::new(Chunk::empty(2, 0))],
+            registry(),
+            biomes(),
+            None,
+            None,
+            Some(Box::new(move || f3.store(true, Ordering::Release))),
+        )
+        .unwrap();
+    assert!(!first_called.load(Ordering::Acquire));
+    assert!(!superseded_called.load(Ordering::Acquire));
+    assert!(!newer_called.load(Ordering::Acquire));
+
+    backend2.release_next(Ok(()));
+    backend2.wait_for_write_start(2);
+    assert!(
+        first_called.load(Ordering::Acquire),
+        "completed write must invoke callback"
+    );
+    assert!(!superseded_called.load(Ordering::Acquire));
+    assert!(!newer_called.load(Ordering::Acquire));
+
+    backend2.release_next(Ok(()));
+    save2.flush().unwrap();
+    assert!(
+        !superseded_called.load(Ordering::Acquire),
+        "superseded write must not invoke callback"
+    );
+    assert!(
+        newer_called.load(Ordering::Acquire),
+        "latest completed write must invoke callback before flush returns"
+    );
+    assert!(!save2.has_pending_region_write((1, 0)));
+    assert!(!save2.has_pending_region_write((2, 0)));
 }

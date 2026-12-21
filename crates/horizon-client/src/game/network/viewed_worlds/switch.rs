@@ -44,7 +44,12 @@ impl Game<'_> {
             self.enter_remote_dimension(&p.spawn, true, reason);
             return;
         };
-        self.keep_as_viewed(travel.slot, travel.entered.columns, p.spawn.seed);
+        let seed = self
+            .remote
+            .as_ref()
+            .and_then(|r| r.session.biome_seed())
+            .unwrap_or(0);
+        self.keep_as_viewed(travel.slot, travel.entered.columns, seed);
         self.enter_remote_dimension(&p.spawn, true, reason);
         self.adopt_viewed_world(travel.entered);
     }
@@ -55,7 +60,6 @@ impl Game<'_> {
         if p.keep != KEEP_ALL_DATA {
             return None;
         }
-        let base = self.res.environment();
         let r = self.remote.as_mut()?;
         if p.spawn.dimension == r.level {
             return None;
@@ -64,7 +68,7 @@ impl Game<'_> {
         let opened = r.viewed.get_mut(slot)?.world.shape;
         // A level whose dimension type changed since its `open` (a server's error) is entered
         // afresh: its columns would not fit.
-        if r.level_format(&p.spawn, base).shape != opened {
+        if r.terrain_format(&p.spawn).shape != opened {
             return None;
         }
         let entered = r.viewed.take(slot)?;

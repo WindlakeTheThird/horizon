@@ -38,14 +38,18 @@ impl ParticleEngine {
             requests.push((options.clone(), p, v));
             return;
         }
-        // `client_particle_added`: a mod may cancel the particle before it is
-        // made; without a listener this costs one check.
-        if !self.particle_added_allowed(options, p, v) {
+        // `client_particle_added` then `client_particle_options`: a mod may
+        // cancel the particle, or recolour or resize it through its
+        // options, before it is made; without a listener this costs one
+        // check.
+        let Some(options) = self.particle_added(options, p, v) else {
             return;
-        }
+        };
+        let options = &*options;
         let seed = self.seeds.next_long();
+        let pending_before = self.pending.len();
         if let Some(mut particle) = self.make(options, p, v, seed) {
-            *self.made.entry(options.ty.name()).or_default() += 1;
+            self.made_counts[options.ty as usize] += 1;
             // Resource packs' Polytone particle modifiers (#11486), once as it spawns.
             if let Some(registry) = &self.polytone
                 && registry.modifies_particles()
@@ -72,6 +76,10 @@ impl ParticleEngine {
                 return;
             }
             self.pending.push(PendingParticle::Ordinary(particle));
+        } else if self.pending.len() > pending_before {
+            // `make` queued a non-quad particle instead of returning one
+            // (the elder guardian apparition): it was still made.
+            self.made_counts[options.ty as usize] += 1;
         }
     }
 }

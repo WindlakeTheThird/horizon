@@ -118,7 +118,7 @@ pub fn update_entity_fluids_with_budget(
     context: &LoopContext,
     budget: usize,
 ) -> (f64, f64, bool) {
-    let mut interaction = EntityFluidInteraction::new([WATER, LAVA]);
+    let mut interaction = EntityFluidInteraction::default();
     let mut scene = EntityFluidWorld {
         bounds,
         position,
@@ -136,22 +136,12 @@ pub fn update_entity_fluids_with_budget(
     // `updateFluidOnEyes`'s answer, kept by the interaction's trackers:
     // whether the entity's eye is inside the water it scanned.
     let eye_in_water = interaction.is_eye_in_fluid(&FluidTags, WATER);
-    let _ = interaction.apply_current(&mut scene, WATER, 0.014);
-    let _ = interaction.apply_current(
-        &mut scene,
-        LAVA,
-        if world.fast_lava {
-            0.007
-        } else {
-            0.0023333333333333335
-        },
-    );
+    let _ = interaction.apply_currents_to(&mut scene);
     (water_height, lava_height, eye_in_water)
 }
 /// [`update_entity_fluids`] for water alone (`updateInWaterStateAndDoWaterCurrentPushing`):
-/// the water height, and the water's current added to `velocity`. The shared scan still
-/// reads every fluid's state and height, but only water's current is asked for (and so only
-/// water reaches the `fluid_flow` hook) or pushes.
+/// the water height, and the water's current added to `velocity`. The shared scan reads
+/// every fluid's state, height and flow, but only water's current pushes.
 pub fn update_entity_water(
     bounds: Aabb,
     position: Vec3,
@@ -161,7 +151,7 @@ pub fn update_entity_water(
     fluids: &FluidResources,
     context: &LoopContext,
 ) -> f64 {
-    let mut interaction = EntityFluidInteraction::new([WATER]);
+    let mut interaction = EntityFluidInteraction::default();
     let mut scene = EntityFluidWorld {
         bounds,
         position,
@@ -175,7 +165,25 @@ pub fn update_entity_water(
         return 0.0;
     }
     let water_height = interaction.fluid_height(&scene, WATER);
-    let _ = interaction.apply_current(&mut scene, WATER, 0.014);
+    // The water tracker's impulse alone, with `applyCurrentsTo`'s minimum
+    // lift: this look-again asks for water's current only.
+    if let Some(tracker) = interaction
+        .trackers()
+        .iter()
+        .find(|t| matches!(t.fluid, FluidKind::Water | FluidKind::FlowingWater))
+        && let Some(current) = &tracker.current
+    {
+        let mut total = current.impulse(false, 0.014);
+        let velocity = scene.velocity().unwrap_or(Vec3::ZERO);
+        let summed = (velocity.x + total.x, velocity.z + total.z);
+        if summed.0 * summed.0 + summed.1 * summed.1 < 9.0e-6
+            && total.length() > f64::from(1.0e-5f32)
+            && total.length() < 0.0045000000000000005
+        {
+            total = total.normalize().scale(0.0045000000000000005);
+        }
+        let _ = scene.add_delta_movement(total);
+    }
     water_height
 }
 impl ItemEntity {
@@ -203,7 +211,7 @@ impl ExperienceOrb {
     /// orb's box and pushes its velocity by any water or lava current; water
     /// resets its fall, and `Entity.baseTick` halves it in lava (`isInLava`
     /// is false on the orb's first tick, `Entity.firstTick`). Answers
-    /// `isEyeInFluid(FluidTags.WATER)` for the eye the scan reads, `0.425`
+    /// `isEyeInFluid(FluidTags.WATER)` for the effective eye, normally `0.425`
     /// above the orb's feet, `isInWater`, and `isInLava` (before
     /// `Entity.firstTick` is taken into account).
     pub fn update_fluids(
@@ -215,7 +223,7 @@ impl ExperienceOrb {
         let (water, lava, eye) = update_entity_fluids(
             self.bounds(),
             self.position,
-            self.position.y + f64::from(0.425f32),
+            self.position.y + self.eye_height(),
             &mut self.velocity,
             world,
             fluids,
@@ -327,6 +335,19 @@ impl FluidInteractionWorld for EntityFluidWorld<'_> {
             f,
             p,
         )
+    }
+    fn flow_scale(&mut self, fluid: FluidKind) -> Result<f64, Error> {
+        Ok(match fluid {
+            FluidKind::Water | FluidKind::FlowingWater => 0.014,
+            FluidKind::Lava | FluidKind::FlowingLava => {
+                if self.world.fast_lava {
+                    0.007
+                } else {
+                    0.0023333333333333335
+                }
+            }
+            _ => 0.0,
+        })
     }
 }
 impl FluidHeightWorld for EntityFluidWorld<'_> {
@@ -496,6 +517,7 @@ mod tests {
             previous: at,
             velocity: Vec3::ZERO,
             on_ground: false,
+            support: Default::default(),
             vertical_collision: false,
             horizontal_collision: false,
             age: 0,
@@ -505,6 +527,7 @@ mod tests {
             needs_sync: false,
             stuck: Vec3::ZERO,
             was_touching_water: false,
+            size_answer: None,
         };
         let mut still = item.clone();
         assert!(still.tick(
@@ -603,12 +626,15 @@ mod tests {
             value: 1,
             age: 0,
             on_ground: false,
+            support: Default::default(),
             count: 1,
             ticks: 0,
             health: 5,
             air: 300,
             following: None,
+            first_tick: false,
             fire_ticks: 0,
+            size_answer: None,
         };
         let mut still = orb.clone();
         assert!(still.tick(
@@ -707,12 +733,15 @@ mod tests {
             value: 1,
             age: 0,
             on_ground: false,
+            support: Default::default(),
             count: 1,
             ticks: 0,
             health: 5,
             air: 300,
             following: None,
+            first_tick: false,
             fire_ticks: 0,
+            size_answer: None,
         };
         assert!(orb.tick(
             &world,

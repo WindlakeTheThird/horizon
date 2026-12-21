@@ -254,9 +254,10 @@ fn the_frame_s_wgsl_layout_is_the_uploaded_struct_s() {
         .map(|(f, &o)| (f.name.to_owned(), o))
         .collect();
     let size = std::mem::size_of::<Frame>();
+    let size_without_biome = size - 16;
     // Every field a pack may declare sits where the uploaded struct has it, whichever of the
     // keys bringing fields it sets: a field it doesn't declare is a gap, or the end.
-    for keys in 0..1024u16 {
+    for keys in 0..16384u16 {
         let [
             ray_tracing,
             kept,
@@ -268,10 +269,30 @@ fn the_frame_s_wgsl_layout_is_the_uploaded_struct_s() {
             lightning,
             dynamic_lights,
             boss_battle,
-        ] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map(|b| keys & (1u16 << b) != 0);
+            player,
+            held_item,
+            selection,
+            biome_key,
+        ] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13].map(|b| keys & (1u16 << b) != 0);
+        let optional = OptionalFrameFields {
+            end_flash,
+            lightning,
+            dynamic_lights,
+            boss_battle,
+            player,
+            held_item,
+            selection,
+            biome_key,
+            float_atomics: false,
+        };
         let mut want = rust.clone();
+        want.drain(Frame::FLOAT_ATOMICS_FIELDS);
         let left = |range: std::ops::Range<usize>, on: bool| (!on).then_some(range);
         for range in [
+            left(Frame::BIOME_KEY_FIELDS, biome_key),
+            left(Frame::SELECTION_FIELDS, selection),
+            left(Frame::HELD_ITEM_FIELDS, held_item),
+            left(Frame::PLAYER_FIELDS, player),
             left(Frame::BOSS_BATTLE_FIELDS, boss_battle),
             left(Frame::DYNAMIC_LIGHT_FIELDS, dynamic_lights),
             left(Frame::LIGHTNING_FIELDS, lightning),
@@ -291,7 +312,8 @@ fn the_frame_s_wgsl_layout_is_the_uploaded_struct_s() {
         let keys = format!(
             "ray tracing {ray_tracing}, kept {kept}, moon phase {moon_phase}, \
              full lightmap {full_lightmap}, jitter {jitter}, world {world}, End flash {end_flash}, \
-             lightning {lightning}, dynamic lights {dynamic_lights}, boss battle {boss_battle}"
+             lightning {lightning}, dynamic lights {dynamic_lights}, boss battle {boss_battle}, \
+             player {player}, held item {held_item}, selection {selection}, biome key {biome_key}"
         );
         let (wgsl, span) = frame_layout(
             ray_tracing,
@@ -300,33 +322,65 @@ fn the_frame_s_wgsl_layout_is_the_uploaded_struct_s() {
             full_lightmap,
             jitter,
             world,
-            OptionalFrameFields {
-                end_flash,
-                lightning,
-                boss_battle,
-                dynamic_lights,
-            },
+            optional,
         );
         assert_eq!(wgsl, want, "{keys}");
-        let end = match (
-            full_lightmap,
-            jitter,
-            world,
-            end_flash,
-            lightning,
-            dynamic_lights,
-            boss_battle,
-        ) {
-            (_, _, _, _, _, _, true) => size,
-            (_, _, _, _, _, true, false) => size - 16,
-            (_, _, _, _, true, false, false) => size - 288,
-            (_, _, _, true, false, false, false) => size - 304,
-            (_, _, true, false, false, false, false) => size - 320,
-            (_, true, false, false, false, false, false) => size - 368,
-            (true, false, false, false, false, false, false) => size - 384,
-            (false, false, false, false, false, false, false) => size - 400,
+        let end = if biome_key {
+            size
+        } else {
+            match (
+                full_lightmap,
+                jitter,
+                world,
+                end_flash,
+                lightning,
+                dynamic_lights,
+                boss_battle,
+                player,
+                held_item,
+                selection,
+            ) {
+                (_, _, _, _, _, _, _, _, _, true) => size_without_biome,
+                (_, _, _, _, _, _, _, _, true, false) => size_without_biome - 32,
+                (_, _, _, _, _, _, _, true, false, false) => size_without_biome - 48,
+                (_, _, _, _, _, _, true, false, false, false) => size_without_biome - 128,
+                (_, _, _, _, _, true, false, false, false, false) => size_without_biome - 144,
+                (_, _, _, _, true, false, false, false, false, false) => size_without_biome - 416,
+                (_, _, _, true, false, false, false, false, false, false) => {
+                    size_without_biome - 432
+                }
+                (_, _, true, false, false, false, false, false, false, false) => {
+                    size_without_biome - 448
+                }
+                (_, true, false, false, false, false, false, false, false, false) => {
+                    size_without_biome - 496
+                }
+                (true, false, false, false, false, false, false, false, false, false) => {
+                    size_without_biome - 512
+                }
+                (false, false, false, false, false, false, false, false, false, false) => {
+                    size_without_biome - 528
+                }
+            }
         };
         assert_eq!(span, end, "{keys}");
+    }
+}
+
+/// `has_float_atomics` follows `biome_key` on the same 16 bytes, with that field or without it.
+#[test]
+fn has_float_atomics_sits_where_the_uploaded_struct_has_it() {
+    for biome_key in [false, true] {
+        let optional = OptionalFrameFields {
+            biome_key,
+            float_atomics: true,
+            ..Default::default()
+        };
+        let (wgsl, span) = frame_layout(false, true, false, false, false, false, optional);
+        let at = Frame::OFFSETS[Frame::FLOAT_ATOMICS_FIELDS.start];
+        assert_eq!(wgsl.last(), Some(&("has_float_atomics".to_owned(), at)));
+        assert_eq!(wgsl.iter().any(|(name, _)| name == "biome_key"), biome_key);
+        assert_eq!(span, std::mem::size_of::<Frame>());
     }
 }
 

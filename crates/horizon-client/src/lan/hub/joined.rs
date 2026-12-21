@@ -7,11 +7,12 @@ impl Hub {
     /// Fresh entities that joined during the current tick before the tracking pass:
     /// paired from their state as they joined (ChunkMap.addEntity), before their first tick.
     pub fn note_fresh_joined(&mut self, entities: &[EntityState]) {
-        let joined: Vec<_> = entities
+        let mut joined: Vec<_> = entities
             .iter()
             .filter(|e| !self.tracks(e.id))
             .cloned()
             .collect();
+        self.disguise_all(&mut joined);
         if joined.is_empty() {
             return;
         }
@@ -21,12 +22,39 @@ impl Hub {
             .extend(joined);
     }
 
+    /// Stash the after-first-tick states of falling blocks and primed TNT
+    /// that joined this tick and were paired in its tracking pass: the next
+    /// pass sends their first update from these, as vanilla's
+    /// sendEntityChanges runs after the late ordered pass that ticked them.
+    pub fn note_first_states(&mut self, entities: &[EntityState]) {
+        let dimension = self.config.dimension.clone();
+        for e in entities {
+            if (e.kind == "minecraft:falling_block" || e.kind == "minecraft:tnt")
+                && self.tracks(e.id)
+            {
+                self.deferred_first
+                    .entry(dimension.clone())
+                    .or_default()
+                    .insert(e.id, e.clone());
+            }
+        }
+    }
+
     /// `ChunkMap.addEntity` for late arrivals, before their sounds are sent.
     /// Pairing does not run another tracking pass or advance entity clocks.
     pub fn note_joined(&mut self, entities: &[EntityState]) {
         if entities.is_empty() {
             return;
         }
+        let disguised;
+        let entities = if self.disguises.is_empty() {
+            entities
+        } else {
+            let mut all = entities.to_vec();
+            self.disguise_all(&mut all);
+            disguised = all;
+            &disguised[..]
+        };
         let dimension = &self.config.dimension;
         let mut outs: Vec<Vec<crate::lan::Body>> = self
             .guests

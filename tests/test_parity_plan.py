@@ -28,6 +28,16 @@ class ProbeGroupTests(unittest.TestCase):
                          "other")
         self.assertEqual(parity_plan.probe_group([]), "other")
 
+    def test_seconds_come_from_the_record_else_the_shared_list(self):
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(parity, "SHARED", Path(temp)):
+            (Path(temp) / "dependencies").mkdir()
+            (Path(temp) / "dependencies/food.json").write_text(json.dumps({"dependencies": [], "seconds": 42.5}))
+            records = {"light": {"seconds": 7}, "spawn": {"seconds": 9.5}}
+            self.assertEqual(parity_plan.harness_seconds("light", records), 7.0)
+            self.assertEqual(parity_plan.harness_seconds("spawn#2", records), 9.5)
+            self.assertEqual(parity_plan.harness_seconds("food", records), 42.5)
+            self.assertIsNone(parity_plan.harness_seconds("new", records))
+
     def test_a_tools_binary_is_not_the_game(self):
         relay = ["bin", "horizon-relay", "dev", ["-p", "horizon-relay"], False]
         self.assertEqual(parity_plan.probe_group([relay]), "other")
@@ -65,6 +75,41 @@ class PlanTests(unittest.TestCase):
         holding = [index for index, (_, harnesses) in enumerate(shards) for name in harnesses if name.startswith("spawn")]
         self.assertEqual(len(set(holding)), 3)
 
+    def test_timed_shards_balance_by_seconds_not_by_count(self):
+        names = ["big"] + [f"s{index}" for index in range(9)]
+        groups = {name: "world" for name in names}
+        seconds = {"big": 100.0, **{f"s{index}": 1.0 for index in range(9)}}
+        shards = parity_plan.plan(names, groups, 2, seconds)
+        loads = sorted(sum(seconds[name] for name in harnesses) for _, harnesses in shards)
+        # Count dealing strides big in with four 1-second harnesses (104 vs 5); balanced keeps it near half.
+        self.assertEqual(loads, [9.0, 100.0])
+        self.assertEqual(sorted(name for _, harnesses in shards for name in harnesses), sorted(names))
+
+    def test_untimed_harnesses_take_the_group_mean(self):
+        names = ["timed", "u1", "u2", "u3"]
+        groups = {name: "world" for name in names}
+        seconds = {"timed": 60.0, "u1": None, "u2": None, "u3": None}
+        shards = parity_plan.plan(names, groups, 2, seconds)
+        estimate = {"timed": 60.0, "u1": 60.0, "u2": 60.0, "u3": 60.0}
+        loads = sorted(sum(estimate[name] for name in harnesses) for _, harnesses in shards)
+        self.assertEqual(loads, [120.0, 120.0])
+
+    def test_nothing_timed_keeps_count_based_dealing(self):
+        untimed = {name: None for name in self.names}
+        self.assertEqual(parity_plan.plan(self.names, self.groups, 6, untimed),
+                         parity_plan.plan(self.names, self.groups, 6))
+        self.assertEqual(parity_plan.plan(self.names, self.groups, 6, {}),
+                         parity_plan.plan(self.names, self.groups, 6))
+
+    def test_timed_balancing_respects_caps_purity_and_is_deterministic(self):
+        seconds = {name: float((index * 37) % 101 + 1) for index, name in enumerate(self.names)}
+        shards = parity_plan.plan(self.names, self.groups, 6, seconds)
+        for group, harnesses in shards:
+            self.assertLessEqual(len(harnesses), parity_plan.SHARD_SIZES[group])
+            self.assertEqual({self.groups[name] for name in harnesses}, {group})
+        self.assertEqual(sorted(name for _, harnesses in shards for name in harnesses), sorted(self.names))
+        self.assertEqual(shards, parity_plan.plan(self.names, self.groups, 6, seconds))
+
     def test_fewer_shards_than_groups_put_whole_groups_together(self):
         shards = parity_plan.plan(self.names, self.groups, 2)
         self.assertEqual([group for group, _ in shards], ["world", "client+game"])
@@ -85,17 +130,20 @@ class PlanTests(unittest.TestCase):
     def test_the_selection_is_parity_pys_listed_names_and_what_it_left_out(self):
         output = "3 files changed: 2 harnesses depend on them, 2 without a pass for their current inputs.\n" \
                  "skipped on mini (darwin): save_roundtrip: needs vscreen\n" \
-                 "not selected (runs when named, and nightly): lan: slow: 20 min\nfood\nlight\n2 of 9 harnesses would run\n"
+                 "not selected (runs when named, and nightly): lan: slow: 20 min\n" \
+                 "not selected (deep tier: runs with --deep, when named, and nightly): deep_tick\n" \
+                 "food\nlight\n2 of 9 harnesses would run\n"
         with mock.patch.object(parity_plan.subprocess, "run",
                                return_value=SimpleNamespace(returncode=0, stdout=output, stderr="")) as run, \
                 mock.patch.object(parity, "harnesses", return_value={"food": 1, "light": 2, "lan": 3}):
             self.assertEqual(parity_plan.selection(["--changed", "origin/main"]),
                              (["food", "light"], {"save_roundtrip": "skipped on mini (darwin): needs vscreen",
-                                                  "lan": "named only: slow: 20 min"}))
+                                                  "lan": "named only: slow: 20 min",
+                                                  "deep_tick": "deep tier: runs with --deep, when named, and nightly"}))
         self.assertEqual(run.call_args.args[0][-3:], ["--changed", "origin/main", "--list"])
 
     def test_the_left_out_lines_are_parity_pys_own(self):
-        found = {name: Path(f"test_{name}_parity.py") for name in ("food", "save_roundtrip", "lan")}
+        found = {name: Path(f"test_{name}_parity.py") for name in ("food", "save_roundtrip", "lan", "deep_tick")}
         config = {"linux_only": {"save_roundtrip": "needs vscreen"},
                   "named_only": {"lan": "slow: 20 min"}}
         output = io.StringIO()
@@ -108,6 +156,7 @@ class PlanTests(unittest.TestCase):
                 mock.patch.object(parity, "exit_on_termination"), \
                 mock.patch.object(parity, "HOST", "mini"), \
                 mock.patch.object(parity.sys, "platform", "darwin"), \
+                mock.patch.object(parity, "TIERS", {"deep_tick": "deep"}), \
                 mock.patch.object(parity.sys, "argv", ["parity", "--list"]), \
                 contextlib.redirect_stdout(output):
             code = parity.main()
@@ -116,7 +165,8 @@ class PlanTests(unittest.TestCase):
                 mock.patch.object(parity, "harnesses", return_value=found):
             self.assertEqual(parity_plan.selection([]), (
                 ["food"], {"save_roundtrip": "skipped on mini (darwin): needs vscreen",
-                           "lan": "named only: slow: 20 min"}))
+                           "lan": "named only: slow: 20 min",
+                           "deep_tick": "deep tier: runs with --deep, when named, and nightly"}))
 
 
 class MainTests(unittest.TestCase):

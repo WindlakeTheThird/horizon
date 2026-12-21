@@ -16,6 +16,7 @@ pub mod java;
 pub mod java_instance;
 pub mod modrinth;
 
+pub use details::{Dependency, DependencyKind};
 pub use horizon_platform::mod_package::install_lock::{lock_home, try_lock_home, HomeLockGuard};
 
 use serde::{Deserialize, Serialize};
@@ -219,6 +220,8 @@ pub struct Version {
     /// Required dependencies, as project ids on the same source.
     pub required: Vec<String>,
     pub optional: Vec<modrinth::OptionalDependency>,
+    /// Structured dependencies (required, optional, incompatible).
+    pub dependencies: Vec<Dependency>,
     /// Why this version can't be downloaded from here (CurseForge authors can forbid it).
     pub blocked: Option<String>,
 }
@@ -273,9 +276,11 @@ impl Query {
 }
 
 /// A page can consume source hits that the launcher cannot turn into projects.
+#[derive(Clone, Debug, PartialEq)]
 pub struct SearchPage {
     pub projects: Vec<Project>,
     pub next_offset: Option<usize>,
+    pub total: Option<usize>,
 }
 
 /// A place projects come from.
@@ -289,6 +294,7 @@ pub trait Source: Send + Sync {
         Ok(SearchPage {
             projects,
             next_offset,
+            total: None,
         })
     }
 
@@ -336,10 +342,25 @@ pub fn source(id: SourceId) -> Option<Box<dyn Source>> {
     sources().into_iter().find(|s| s.id() == id)
 }
 
+fn previous_registry_game(kind: Kind, game: &str) -> bool {
+    kind != Kind::Modpack && horizon_platform::mod_package::index::previous_game(game, GAME)
+}
+
 /// How well a project of `kind` made for `game_versions` and `loaders` runs in Horizon.
 pub fn support(kind: Kind, game_versions: &[String], loaders: &[String]) -> Support {
     if loaders.iter().any(|l| l == horizon::LOADER) {
-        // Made for Horizon and reviewed: it runs when it is for the version Horizon plays.
+        if !game_versions.iter().any(|v| v == GAME)
+            && game_versions
+                .iter()
+                .any(|v| previous_registry_game(kind, v))
+        {
+            use crate::i18n::tr;
+            return match kind {
+                Kind::ResourcePack => Support::Partial(tr("Made for an older Minecraft version. Some resources may look wrong.").into()),
+                Kind::DataPack => Support::Partial(tr("Made for an older Minecraft version. Confirm the compatibility warning before enabling it.").into()),
+                _ => Support::Works,
+            };
+        }
         return match newest_release(game_versions)
             .filter(|_| !game_versions.iter().any(|v| v == GAME))
         {
@@ -446,7 +467,11 @@ pub fn pick(kind: Kind, versions: &[Version], everything: bool) -> Option<&Versi
         .iter()
         .any(|v| v.loaders.iter().any(|l| l == horizon::LOADER))
     {
-        return usable.find(|v| v.game_versions.iter().any(|g| g == GAME));
+        return usable.find(|v| {
+            v.game_versions
+                .iter()
+                .any(|g| g == GAME || previous_registry_game(kind, g))
+        });
     }
     if kind == Kind::Mod {
         let java = |v: &&Version| {

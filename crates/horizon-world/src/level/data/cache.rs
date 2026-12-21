@@ -27,8 +27,8 @@ use std::{
 };
 
 const MAGIC: &[u8; 8] = b"HZBEHAV\0";
-const VERSION: u32 = 6;
-const FILE_NAME: &str = "behaviours-v6.bin";
+const VERSION: u32 = 7;
+const FILE_NAME: &str = "behaviours-v7.bin";
 const REGISTRY_MAGIC: &[u8; 8] = b"HZREGIS\0";
 const REGISTRY_VERSION: u32 = 2;
 const REGISTRY_FILE_NAME: &str = "registry-v2.bin";
@@ -141,6 +141,7 @@ struct Block {
     sounds: SoundsSnapshot,
     item: String,
     dynamic_shape: bool,
+    no_loot: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -608,6 +609,7 @@ impl Snapshot {
                 sounds: SoundsSnapshot::from(block.sounds.as_ref()),
                 item: block.item.to_string(),
                 dynamic_shape: block.dynamic_shape,
+                no_loot: block.no_loot,
             })
             .collect();
         let items = behaviours
@@ -774,6 +776,7 @@ impl Snapshot {
                     sounds: Arc::new(Sounds::from(wire.sounds)),
                     item: Arc::from(wire.item),
                     dynamic_shape: wire.dynamic_shape,
+                    no_loot: wire.no_loot,
                 })
             })
             .collect::<io::Result<Vec<_>>>()?;
@@ -1145,16 +1148,8 @@ mod tests {
         }
     }
 
-    fn fixture() -> Option<FixtureDir> {
-        let source = std::env::var_os("HORIZON_RESOURCES")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.3")
-            });
-        if !source.join("block-behaviours.json").exists() {
-            eprintln!("skipping behaviour cache tests: no client resources");
-            return None;
-        }
+    fn fixture() -> FixtureDir {
+        let source = crate::test_prepared::mandatory_prepared_root("block-behaviours.json");
         let dir = std::env::temp_dir().join(format!(
             "horizon-behaviour-cache-test-{}-{}",
             std::process::id(),
@@ -1185,7 +1180,27 @@ mod tests {
             &source.join("data/minecraft/tags/item"),
             &dir.join("data/minecraft/tags/item"),
         );
-        Some(FixtureDir(dir))
+        FixtureDir(dir)
+    }
+
+    fn synthetic_fixture(prefix: &str) -> FixtureDir {
+        let dir = std::env::temp_dir().join(format!(
+            "{prefix}-{}-{}",
+            std::process::id(),
+            NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed),
+        ));
+        let root = FixtureDir(dir);
+        fs::create_dir_all(root.0.join("data/minecraft/tags/fluid")).unwrap();
+        for file in [
+            "facts.json",
+            "block-behaviours.json",
+            "gameplay-facts.json",
+            "block-tags.json",
+            "cached-collision.nbt",
+        ] {
+            fs::write(root.0.join(file), file).unwrap();
+        }
+        root
     }
 
     /// Copy a tag folder tree (nested tag files included) into the fixture.
@@ -1205,10 +1220,9 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "daily"]
     fn resolved_snapshot_roundtrips_all_fields() {
-        let Some(root) = fixture() else {
-            return;
-        };
+        let root = fixture();
         let registry = super::super::load_registry(&root.0).unwrap();
         let original = super::super::load_uncached(&registry, &root.0).unwrap();
         let captured = Snapshot::capture(&original);
@@ -1221,10 +1235,9 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "daily"]
     fn resolved_hot_tag_predicates_match_named_queries_on_fresh_and_cached_loads() {
-        let Some(root) = fixture() else {
-            return;
-        };
+        let root = fixture();
         let registry = super::super::load_registry(&root.0).unwrap();
         let dir = root.0.join("game/.horizon-cache");
         let bindings = [
@@ -1291,9 +1304,14 @@ mod tests {
     /// file rewritten at the same length is hashed again.
     #[test]
     fn sources_are_hashed_once_until_a_file_changes() {
-        let Some(root) = fixture() else {
-            return;
-        };
+        let root = synthetic_fixture("horizon-sources-digest-test");
+        let tags = root.0.join("block-tags.json");
+        fs::File::options()
+            .write(true)
+            .open(&tags)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH)
+            .unwrap();
         let entries = || {
             SOURCES
                 .lock()
@@ -1305,7 +1323,6 @@ mod tests {
         let first = sources_digest(&root.0).unwrap();
         assert_eq!(sources_digest(&root.0).unwrap(), first);
         assert_eq!(entries(), 1);
-        let tags = root.0.join("block-tags.json");
         let mut bytes = fs::read(&tags).unwrap();
         bytes[0] ^= 1;
         fs::write(&tags, bytes).unwrap();
@@ -1318,10 +1335,16 @@ mod tests {
     /// a stale snapshot.
     #[test]
     fn an_item_tag_change_changes_the_sources_digest() {
-        let Some(root) = fixture() else {
-            return;
-        };
+        let root = synthetic_fixture("horizon-item-tag-digest-test");
         let axes = root.0.join("data/minecraft/tags/item/axes.json");
+        fs::create_dir_all(axes.parent().unwrap()).unwrap();
+        fs::write(&axes, r#"{"values":["minecraft:iron_axe"]}"#).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&axes)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH)
+            .unwrap();
         let first = sources_digest(&root.0).unwrap();
         let mut bytes = fs::read(&axes).unwrap();
         bytes[0] ^= 1;
@@ -1330,10 +1353,9 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "daily"]
     fn cache_invalidates_sources_and_recovers_from_corruption() {
-        let Some(root) = fixture() else {
-            return;
-        };
+        let root = fixture();
         // The game's cache folder, apart from the resources.
         let dir = root.0.join("game/.horizon-cache");
         let registry = super::super::load_registry(&root.0).unwrap();
@@ -1411,22 +1433,7 @@ mod tests {
     /// key, a different format version — moves them.
     #[test]
     fn snapshot_keys_track_resources_and_version_not_the_lockfile() {
-        let dir = std::env::temp_dir().join(format!(
-            "horizon-snapshot-key-test-{}-{}",
-            std::process::id(),
-            NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed),
-        ));
-        let root = FixtureDir(dir);
-        fs::create_dir_all(root.0.join("data/minecraft/tags/fluid")).unwrap();
-        for file in [
-            "facts.json",
-            "block-behaviours.json",
-            "gameplay-facts.json",
-            "block-tags.json",
-            "cached-collision.nbt",
-        ] {
-            fs::write(root.0.join(file), file).unwrap();
-        }
+        let root = synthetic_fixture("horizon-snapshot-key-test");
         let registry = BlockRegistry::from_facts_json(
             &br#"{"states":[
                 ["minecraft:air",true,false,"Block{minecraft:air}",{"id":"minecraft:air"}],
@@ -1469,16 +1476,8 @@ mod tests {
     }
 
     /// `facts.json` alone is a registry fixture's whole resource root.
-    fn facts_fixture() -> Option<FixtureDir> {
-        let source = std::env::var_os("HORIZON_RESOURCES")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.3")
-            });
-        if !source.join("facts.json").exists() {
-            eprintln!("skipping registry cache test: no client resources");
-            return None;
-        }
+    fn facts_fixture() -> FixtureDir {
+        let source = crate::test_prepared::mandatory_prepared_root("facts.json");
         let dir = std::env::temp_dir().join(format!(
             "horizon-registry-cache-test-{}-{}",
             std::process::id(),
@@ -1486,14 +1485,13 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         fs::copy(source.join("facts.json"), dir.join("facts.json")).unwrap();
-        Some(FixtureDir(dir))
+        FixtureDir(dir)
     }
 
     #[test]
+    #[ignore = "daily"]
     fn registry_snapshot_roundtrips_and_recovers_from_corruption() {
-        let Some(root) = facts_fixture() else {
-            return;
-        };
+        let root = facts_fixture();
         let (registry, flags) = BlockRegistry::from_facts_json_with_flags(
             std::fs::File::open(root.0.join("facts.json")).unwrap(),
         )
@@ -1546,5 +1544,67 @@ mod tests {
         other[12] ^= 1;
         fs::write(&cache_file, other).unwrap();
         assert!(load_registry_from(&dir, &root.0).is_none());
+    }
+
+    /// The collision table the core phase resolved is the one the behaviours
+    /// read: sharing it leaves every resolved table identical.
+    #[test]
+    #[ignore = "daily"]
+    fn shared_collision_shapes_build_the_same_behaviours() {
+        let root = fixture();
+        let registry = super::super::load_registry(&root.0).unwrap();
+        let plain = super::super::load(&registry, &root.0).unwrap();
+        let file =
+            crate::registry::BlockTableFile::open(&root.0.join("cached-collision.nbt"), &registry)
+                .unwrap();
+        let shapes =
+            crate::collision::CachedCollisionRegistry::from_table(file.table("collision").unwrap())
+                .unwrap();
+        let shared = super::super::load_with_shapes(&registry, &root.0, &shapes).unwrap();
+        let captured = |behaviours: &Behaviours| {
+            let mut value = serde_json::to_value(Snapshot::capture(behaviours)).unwrap();
+            // Item tags are sets, written in HashSet iteration order, which
+            // differs between two loads; they are no part of the shape tables.
+            value.as_object_mut().unwrap().remove("item_tags");
+            value
+        };
+        let (left, right) = (captured(&plain), captured(&shared));
+        fn first_diff(a: &serde_json::Value, b: &serde_json::Value, path: &str) -> Option<String> {
+            use serde_json::Value;
+            match (a, b) {
+                (Value::Object(a), Value::Object(b)) => {
+                    for (key, a) in a {
+                        match b.get(key) {
+                            Some(b) => {
+                                if let Some(d) = first_diff(a, b, &format!("{path}.{key}")) {
+                                    return Some(d);
+                                }
+                            }
+                            None => return Some(format!("{path}.{key}: only on the left")),
+                        }
+                    }
+                    b.keys()
+                        .find(|key| !a.contains_key(*key))
+                        .map(|key| format!("{path}.{key}: only on the right"))
+                }
+                (Value::Array(a), Value::Array(b)) => {
+                    if a.len() != b.len() {
+                        return Some(format!("{path}: {} against {}", a.len(), b.len()));
+                    }
+                    a.iter()
+                        .zip(b)
+                        .enumerate()
+                        .find_map(|(i, (a, b))| first_diff(a, b, &format!("{path}[{i}]")))
+                }
+                _ => (a != b).then(|| {
+                    let short =
+                        |v: &serde_json::Value| v.to_string().chars().take(120).collect::<String>();
+                    format!("{path}: {} against {}", short(a), short(b))
+                }),
+            }
+        }
+        if let Some(diff) = first_diff(&left, &right, "") {
+            panic!("shared collision changes the tables: {diff}");
+        }
     }
 }

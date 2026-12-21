@@ -136,7 +136,7 @@ pub(super) fn layout(w: f32, h: f32, lines: usize) -> Layout {
 }
 
 /// The wrapped lines of the title (`accessibility.onboarding.screen.title`).
-fn title_lines(atlas: &HudAtlas) -> Vec<String> {
+pub(super) fn title_lines(atlas: &HudAtlas) -> Vec<String> {
     let title = lang::get_or(
         "accessibility.onboarding.screen.title",
         "Welcome to Minecraft!\n\nWould you like to enable the Narrator or visit the Accessibility Settings?",
@@ -190,6 +190,7 @@ impl Title {
                 y,
                 w: 150.0,
                 label,
+                label_key: None,
                 enabled,
                 id,
                 agent_id: None,
@@ -299,12 +300,7 @@ impl Title {
             return;
         };
         let alpha = screen.alpha.get();
-        if alpha < 1.0 {
-            for vertex in &mut batch.vertices[from..] {
-                let a = (f32::from((vertex.color >> 24) as u8) * alpha).round() as u32;
-                vertex.color = vertex.color & 0x00FF_FFFF | a << 24;
-            }
-        }
+        super::fade_vertices_since(batch, from, alpha);
         super::draw_logo(atlas, batch, w);
     }
 }

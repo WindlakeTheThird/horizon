@@ -27,8 +27,12 @@ pub(super) fn mob_can_be_picked_from_inside(m: &Mob) -> bool {
 /// vanilla recursion would not survive) resolves to the smallest id in the
 /// cycle, so every chain entering it shares one representative.
 pub(super) fn root_with_parents(id: u32, parent_of: &dyn Fn(u32) -> Option<u32>) -> u32 {
-    let mut path: Vec<u32> = Vec::new();
-    let mut current = id;
+    // Most entities ride nothing: their own root, without the cycle path's allocation.
+    let mut current = match parent_of(id) {
+        Some(parent) if parent != id => parent,
+        _ => return id,
+    };
+    let mut path: Vec<u32> = vec![id];
     loop {
         if let Some(at) = path.iter().position(|&seen| seen == current) {
             return *path[at..].iter().min().unwrap();
@@ -59,11 +63,7 @@ pub(super) fn pick_mob_within(
         // the root vehicle) and the camera entity the pick starts from. CAN_BE_PICKED
         // is isPickable, `!isRemoved` rather than alive (a health-0 fake player still
         // answers a click), and NO_SPECTATORS skips a player in spectator mode.
-        if m.removed
-            || m.extra.spectator
-            || skipped.contains(&Some(m.id))
-            || camera_root.is_some_and(|root| root_with_parents(m.id, parent_of) == root)
-        {
+        if m.removed || m.extra.spectator || skipped.contains(&Some(m.id)) {
             continue;
         }
         if m.extra.model_scale <= 1.0
@@ -73,6 +73,10 @@ pub(super) fn pick_mob_within(
                 || (m.position.z - eye[2]).abs() > cheap_limit
                 || (m.position.y - eye[1]).abs() > cheap_limit)
         {
+            continue;
+        }
+        // After the distance test: a skipped mob is skipped whichever test drops it.
+        if camera_root.is_some_and(|root| root_with_parents(m.id, parent_of) == root) {
             continue;
         }
         if let Some(t) = ray_box(eye, dir, reach, m.bounds())
@@ -119,10 +123,10 @@ impl Game<'_> {
             if r.entity_id > 0 && r.entity_id as u32 == id {
                 return self
                     .riding
-                    .or_else(|| r.passenger_vehicles.get(&id).copied());
+                    .or_else(|| r.passenger_vehicles.get(&id).map(|seat| seat.vehicle));
             }
-            if let Some(&vehicle) = r.passenger_vehicles.get(&id) {
-                return Some(vehicle);
+            if let Some(seat) = r.passenger_vehicles.get(&id) {
+                return Some(seat.vehicle);
             }
         }
         if let Some(m) = self.mobs.iter().find(|m| m.id == id) {
@@ -174,8 +178,8 @@ impl Game<'_> {
             {
                 link(&mut parents, r.entity_id as u32, vehicle);
             }
-            for (&child, &vehicle) in &r.passenger_vehicles {
-                link(&mut parents, child, vehicle);
+            for (&child, seat) in &r.passenger_vehicles {
+                link(&mut parents, child, seat.vehicle);
             }
         }
         for m in &self.mobs {
@@ -225,12 +229,8 @@ impl Game<'_> {
             .iter()
             .filter(|f| f.id != 0 && !self.same_camera_vehicle_chain(f.id))
             .filter_map(|f| {
-                let distance = ray_box(
-                    eye,
-                    direction,
-                    reach,
-                    horizon_client::falling_block::bounds(f.position),
-                )?;
+                let distance =
+                    ray_box(eye, direction, reach, self.client_falling_block_bounds(f))?;
                 (distance < reach).then_some((f, distance))
             })
             .min_by(|a, b| a.1.total_cmp(&b.1))
@@ -440,10 +440,8 @@ impl Game<'_> {
         else {
             return false;
         };
-        let d2: f64 = (0..3)
-            .map(|a| (eye[a] - eye[a].clamp(b.0[a], b.1[a])).powi(2))
-            .sum();
-        let range = self.entity_reach + 3.0;
+        let d2 = horizon_client::lan::guest::eye_to_box_distance_squared(eye, b.0, b.1);
+        let range = self.entity_interaction_range() + 3.0;
         d2 < range * range
     }
 }
@@ -534,6 +532,10 @@ mod tests {
         use mod_api::{EntityRef, WorldEpoch};
 
         with_game(|game| {
+            // The bare game has not opened a world with commands enabled.
+            game.build_registries();
+            game.set_allow_commands(true);
+            game.set_difficulty_forced(2); // Normal permits the zombie summon.
             let pick_id = |game: &super::Game<'_>, entity: EntityRef| -> Option<String> {
                 entity.pick_result(game).map(|stack| stack.item().id(game))
             };
@@ -642,6 +644,7 @@ mod frame_pick_tests {
             random: horizon_core::random::EntityRandom::own(
                 horizon_core::random::LegacyRandom::new(0),
             ),
+            size_answer: None,
         };
         let picked = f.item.clone().unwrap_or_else(|| f.item_stack_with_data());
         assert_eq!(&*picked.item, "minecraft:item_frame");
@@ -689,6 +692,7 @@ mod frame_pick_tests {
                 armor_toughness: 0.0,
                 knockback_resistance: 0.0,
                 jump_strength: 0.42,
+                spawn_reinforcements: 0.0,
                 attributes: Arc::default(),
                 item_stack_limits: Default::default(),
                 attribute_bounds: Default::default(),

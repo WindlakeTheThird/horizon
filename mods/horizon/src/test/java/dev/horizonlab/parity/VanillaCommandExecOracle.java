@@ -31,7 +31,6 @@ import net.minecraft.network.chat.ChatType;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.OutgoingChatMessage;
 import net.minecraft.network.chat.Style;
-import net.minecraft.network.chat.ClickEvent;
 import net.minecraft.network.protocol.PacketFlow;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.server.MinecraftServer;
@@ -134,7 +133,7 @@ public final class VanillaCommandExecOracle {
         Server(Thread thread, LevelStorageSource.LevelStorageAccess access, PackRepository packs, WorldStem stem, Path script, Path output) {
             super(thread, access, packs, stem, Optional.of(new GameRules(WorldDataConfiguration.DEFAULT.enabledFeatures())), Proxy.NO_PROXY,
                 DataFixers.getDataFixer(), new Services(null, ServicesKeySet.EMPTY, null, new Resolver(), new Resolver()),
-                LoggingLevelLoadListener.forDedicatedServer(), false, new NotificationManager());
+                LoggingLevelLoadListener.forDedicatedServer(), false, new NotificationManager(), 0L);
             this.script = script;
             this.output = output;
         }
@@ -347,6 +346,67 @@ public final class VanillaCommandExecOracle {
             player.setItemInHand(net.minecraft.world.InteractionHand.OFF_HAND, oldOff);
             player.setPos(oldPosition);
             Files.writeString(output.resolveSibling("mount-control-reference.json"), rows.toString());
+
+            var horse = new net.minecraft.world.entity.animal.equine.Horse(net.minecraft.world.entity.EntityTypes.HORSE, level);
+            var llama = new net.minecraft.world.entity.animal.equine.Llama(net.minecraft.world.entity.EntityTypes.LLAMA, level);
+            var nautilus = new net.minecraft.world.entity.animal.nautilus.Nautilus(net.minecraft.world.entity.EntityTypes.NAUTILUS, level);
+            horse.setTamed(true);
+            llama.setTamed(true);
+            nautilus.setTame(true, false);
+            var body = net.minecraft.world.entity.EquipmentSlot.BODY;
+            var component = net.minecraft.core.component.DataComponents.EQUIPPABLE;
+            var restricted = new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.STICK);
+            restricted.set(component, net.minecraft.world.item.equipment.Equippable.builder(body)
+                .setAllowedEntities(net.minecraft.world.entity.EntityTypes.HORSE).build());
+            var nobody = new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.STICK);
+            nobody.set(component, net.minecraft.world.item.equipment.Equippable.builder(body).setAllowedEntities().build());
+            var stripped = new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.IRON_HORSE_ARMOR);
+            stripped.remove(component);
+            JsonArray fits = new JsonArray();
+            for (var stack : List.of(restricted, nobody, stripped)) {
+                for (net.minecraft.world.entity.Mob mount : List.of(horse, llama, nautilus)) {
+                    fits.add(mount.isEquippableInSlot(stack, body));
+                }
+            }
+            Files.writeString(output.resolveSibling("mount-body-reference.json"), fits.toString());
+
+            JsonObject yaw = new JsonObject();
+            for (String kind : new String[] {"horse", "camel", "chicken", "pig"}) {
+                var type = net.minecraft.core.registries.BuiltInRegistries.ENTITY_TYPE.getValue(
+                    net.minecraft.resources.Identifier.parse("minecraft:" + kind));
+                var mount = (net.minecraft.world.entity.Mob) type.create(level, net.minecraft.world.entity.EntitySpawnReason.COMMAND);
+                mount.setPos(oldPosition);
+                mount.setYBodyRot(405.0F);
+                if (!player.startRiding(mount, true, true)) throw new IllegalStateException(kind);
+                player.setYBodyRot(15.0F);
+                mount.positionRider(player);
+                yaw.addProperty(kind, player.yBodyRot);
+                player.stopRiding();
+                mount.discard();
+            }
+            player.setPos(oldPosition);
+            for (String kind : new String[] {"zombie", "silverfish", "endermite", "armor_stand"}) {
+                var type = net.minecraft.core.registries.BuiltInRegistries.ENTITY_TYPE.getValue(
+                    net.minecraft.resources.Identifier.parse("minecraft:" + kind));
+                var living = (net.minecraft.world.entity.LivingEntity) type.create(level, net.minecraft.world.entity.EntitySpawnReason.COMMAND);
+                living.setYRot(kind.equals("armor_stand") ? 20.0F : 0.0F);
+                living.yBodyRot = 0.0F;
+                living.yBodyRotO = 10.0F;
+                living.setYBodyRot(405.0F);
+                JsonArray samples = new JsonArray();
+                samples.add(living.getYRot());
+                samples.add(living.yBodyRot);
+                samples.add(living.yBodyRotO);
+                if (kind.equals("armor_stand")) {
+                    samples.add(living.yHeadRot);
+                    samples.add(living.yHeadRotO);
+                    living.tick();
+                    samples.add(living.yBodyRot);
+                }
+                yaw.add(kind, samples);
+                living.discard();
+            }
+            Files.writeString(output.resolveSibling("body-yaw-reference.json"), yaw.toString());
         }
 
         // Direct reference for FishingHook.retrieve on a real server player and level.
@@ -695,6 +755,21 @@ public final class VanillaCommandExecOracle {
                         System.err.println("raid input raw: "+gson.toJson(raw));
                         JsonObject row=new JsonObject();row.addProperty("cmd","#raid_state "+op.get("label").getAsString()+" "+id);
                         row.add("messages",new JsonArray());row.add("results",new JsonArray());row.add("state",state);out.append(gson.toJson(row)).append('\n');
+                    }
+                    case "mob_repellent" -> {
+                        UUID uuid = UUID.fromString(op.get("uuid").getAsString());
+                        var entity = player.level().getEntity(uuid);
+                        if (!(entity instanceof net.minecraft.world.entity.Mob mob) || !mob.isAlive())
+                            throw new IllegalStateException("repellent state: missing live actor");
+                        var state = new JsonObject();
+                        state.addProperty("repellent", mob.getBrain().hasMemoryValue(
+                                net.minecraft.world.entity.ai.memory.MemoryModuleType.NEAREST_REPELLENT));
+                        var row = new JsonObject();
+                        row.addProperty("cmd", "#mob_repellent " + uuid.toString().replace("-", ""));
+                        row.add("messages", new JsonArray());
+                        row.add("results", new JsonArray());
+                        row.add("state", state);
+                        out.append(gson.toJson(row)).append('\n');
                     }
                     case "mob_anger" -> {
                         try {
@@ -1512,7 +1587,7 @@ public final class VanillaCommandExecOracle {
                 span.add(key);
                 out.add(span);
                 return Optional.empty();
-            }, Style.EMPTY);
+            }, (Object) null, Style.EMPTY);
             return out;
         }
 

@@ -34,7 +34,7 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 
 /**
- * Item stacks as a server sends them (ItemStack.OPTIONAL_STREAM_CODEC), for
+ * Item stacks as a 26.4 server sends them (ItemStack.OPTIONAL_STREAM_CODEC), for
  * every data component: each default component value of every vanilla item
  * set on a stick (so it is in the patch), the SNBT fixtures given in a file
  * (one `label<TAB>stack SNBT` per line), and a few patches built directly.
@@ -47,6 +47,15 @@ public final class VanillaItemWireOracle {
 
     public static void main(String[] args) throws Exception {
         ParityData.init();
+        if (args.length == 4) {
+            try (PrintWriter out = new PrintWriter(Files.newBufferedWriter(Path.of(args[3])))) {
+                for (String snbt : Files.readAllLines(Path.of(args[2]))) {
+                    var tag = net.minecraft.nbt.TagParser.parseCompoundFully(snbt);
+                    out.println(ItemStack.CODEC.parse(ParityData.ops, tag).result()
+                        .map(stack -> Integer.toString(stack.getCount())).orElse("rejected"));
+                }
+            }
+        }
         List<String[]> fixtures = new ArrayList<>();
         for (String line : Files.readAllLines(Path.of(args[0]))) {
             if (line.isBlank() || line.startsWith("#")) continue;

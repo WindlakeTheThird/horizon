@@ -1,37 +1,44 @@
 use super::*;
 
-/// Vanilla 26.3's `EnderDragon.findClosestNode` builds 24 nodes by feeding a
+#[test]
+fn strafe_fireball_uses_the_float_dot_at_the_edge_of_its_arc() {
+    // At 9.5 degrees the biased angle rounds to 9.99999F, not 10.
+    assert!(within_strafe_angle(0.0, 0.16734260908141957, -1.0));
+    assert!(!within_strafe_angle(0.0, 0.1673427885018913, -1.0));
+}
+
+/// Vanilla's `EnderDragon.findClosestNode` builds 24 nodes by feeding a
 /// float angle to `Mth.cos`/`Mth.sin`, which index a 65,536-entry table of
 /// f32 sines rather than calling `cosf`. Each pair is the `x`/`z` vanilla
-/// floors out of that table; the comment on a line shows what
-/// `f32::cos`/`f32::sin` gives there instead, one block off along an axis.
+/// floors out of that table (computed on the 26.4 client jar, whose `Mth`
+/// rounds to the nearest table entry).
 #[test]
 fn dragon_path_nodes_match_the_vanilla_sine_table() {
     let expected = [
-        (60, 0),  // cosf: (60, -1)
-        (51, 30), // cosf: (51, 29)
+        (60, 0),
+        (51, 29),
         (29, 51),
         (0, 60),
-        (-31, 51), // cosf: (-30, 51)
-        (-52, 29), // cosf: (-52, 30)
+        (-30, 51),
+        (-52, 29),
         (-60, 0),
-        (-52, -31),
-        (-30, -52), // cosf: (-31, -52)
-        (0, -60),   // cosf: (-1, -60)
+        (-52, -30),
+        (-30, -52),
+        (0, -60),
         (29, -52),
         (51, -30),
-        (40, 0), // cosf: (40, -1)
+        (40, 0),
         (28, 28),
         (0, 40),
         (-29, 28),
         (-40, 0),
         (-29, -29),
-        (0, -40), // cosf: (-1, -40)
+        (0, -40),
         (28, -29),
-        (20, 0), // cosf: (20, -1)
+        (20, 0),
         (0, 20),
         (-20, 0),
-        (0, -20), // cosf: (-1, -20)
+        (0, -20),
     ];
     let got: Vec<(i32, i32)> = (0..24).map(dragon_node_column).collect();
     assert_eq!(got, expected);
@@ -1740,6 +1747,8 @@ fn the_server_sends_a_dragons_silence_and_never_its_flaps_or_growls() {
 #[ignore = "daily"]
 fn an_aborted_respawn_leaves_the_surviving_portal_crystals_beams_on() {
     super::super::native_entity_refs::tests::with_game(|game| {
+        // Only the End's level has a fight for its crystals to report to.
+        game.dim = super::super::Dim::End;
         game.crystals.clear();
         let portal = [
             Vec3::new(3.5, 65.0, 0.5),
@@ -1799,9 +1808,9 @@ fn a_crystal_destroyed_by_the_player_carries_them_into_its_blast() {
 }
 
 /// `DragonDeathPhase.doClientTick` on the integrated (single-player) dragon:
-/// an explosion puff on the first dying tick and then every 10 ticks through
-/// the flight, while the health-1 server tick keeps it flying. Three puffs
-/// in 21 ticks (times 0, 10, 20), and none between.
+/// `time++ % 10` (old time tested), so an explosion puff on the first dying
+/// tick and every ten after (old times 0, 10, 20), while the health-1 server
+/// tick keeps it flying.
 #[test]
 #[ignore = "daily"]
 fn a_dying_integrated_dragon_puffs_every_ten_ticks() {
@@ -1824,18 +1833,81 @@ fn a_dying_integrated_dragon_puffs_every_ten_ticks() {
                 .count()
         };
         game.particles.created_requests = Some(Vec::new());
-        for _ in 0..10 {
-            game.tick_dragon();
-        }
-        assert_eq!(puffs(game), 1, "only the first tick puffs");
+        game.tick_dragon();
+        assert_eq!(puffs(game), 1, "the first tick puffs (old time 0)");
         game.particles.created_requests = Some(Vec::new());
-        for _ in 0..11 {
+        for _ in 0..9 {
             game.tick_dragon();
         }
-        assert_eq!(puffs(game), 2, "puffs again at dying times 10 and 20");
+        assert_eq!(puffs(game), 0, "no puff on old times 1..=9");
+        game.particles.created_requests = Some(Vec::new());
+        game.tick_dragon();
+        assert_eq!(puffs(game), 1, "the eleventh tick puffs (old time 10)");
+        game.particles.created_requests = Some(Vec::new());
+        for _ in 0..9 {
+            game.tick_dragon();
+        }
+        assert_eq!(puffs(game), 0, "no puff on old times 11..=19");
+        game.particles.created_requests = Some(Vec::new());
+        game.tick_dragon();
+        assert_eq!(puffs(game), 1, "puffs again at old time 20");
+        game.particles.created_requests = Some(Vec::new());
+        game.tick_dragon();
+        assert_eq!(puffs(game), 0, "the twenty-second tick does not puff");
         let d = game.dragon.as_ref().expect("dragon");
         assert_eq!(d.health, 1.0, "still in the dying flight");
-        assert!(matches!(d.phase, Phase::Dying { time: 21, .. }));
+        assert!(matches!(d.phase, Phase::Dying { time: 22, .. }));
+    });
+}
+
+/// `DragonDeathPhase.doClientTick` on a remote (multiplayer) dragon: the
+/// same `time++ % 10` cadence as the integrated dragon — a puff on the
+/// first dying tick and every ten after (old times 0, 10, 20).
+#[test]
+#[ignore = "daily"]
+fn a_dying_remote_dragon_puffs_every_ten_ticks() {
+    super::super::native_entity_refs::tests::with_game(|game| {
+        let _ = game.dragon.extract();
+        let mut dragon = Dragon::new(Vec3::new(100.5, 100.0, 100.5), 0.0, 0);
+        dragon.health = 1.0;
+        dragon.phase = Phase::Dying {
+            target: Some(Vec3::new(0.5, 100.0, 0.5)),
+            time: 0,
+        };
+        game.dragon.replace(dragon);
+        let puffs = |game: &mut Game<'_>| {
+            game.particles
+                .created_requests
+                .take()
+                .unwrap()
+                .iter()
+                .filter(|(o, _, _)| o.ty == ParticleType::ExplosionEmitter)
+                .count()
+        };
+        game.particles.created_requests = Some(Vec::new());
+        game.tick_remote_dragon(None);
+        assert_eq!(puffs(game), 1, "the first tick puffs (old time 0)");
+        game.particles.created_requests = Some(Vec::new());
+        for _ in 0..9 {
+            game.tick_remote_dragon(None);
+        }
+        assert_eq!(puffs(game), 0, "no puff on old times 1..=9");
+        game.particles.created_requests = Some(Vec::new());
+        game.tick_remote_dragon(None);
+        assert_eq!(puffs(game), 1, "the eleventh tick puffs (old time 10)");
+        game.particles.created_requests = Some(Vec::new());
+        for _ in 0..9 {
+            game.tick_remote_dragon(None);
+        }
+        assert_eq!(puffs(game), 0, "no puff on old times 11..=19");
+        game.particles.created_requests = Some(Vec::new());
+        game.tick_remote_dragon(None);
+        assert_eq!(puffs(game), 1, "puffs again at old time 20");
+        game.particles.created_requests = Some(Vec::new());
+        game.tick_remote_dragon(None);
+        assert_eq!(puffs(game), 0, "the twenty-second tick does not puff");
+        let d = game.dragon.as_ref().expect("dragon");
+        assert!(matches!(d.phase, Phase::Dying { time: 22, .. }));
     });
 }
 

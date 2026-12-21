@@ -4,7 +4,7 @@
 //! arrows at power 3.15, or rockets at 1.6 for three durability, with the
 //! fanned Multishot angles and their shot pitches. `Player.getProjectile`
 //! finds the ammo for bows and crossbows.
-use super::{Game, shield::OFFHAND_SLOT, view_vector};
+use super::{Game, pick_view_vector, shield::OFFHAND_SLOT};
 use horizon_client::{
     enchant::{EffectContext, Enchantments},
     items::{ItemStack, Items},
@@ -23,6 +23,30 @@ const ARROW: &str = "minecraft:arrow";
 const DEFAULT_CROSSBOW_CHARGE_SECONDS: f32 = 1.25;
 pub(super) const DEFAULT_CROSSBOW_CHARGE_TICKS: i32 =
     (DEFAULT_CROSSBOW_CHARGE_SECONDS * 20.0) as i32;
+
+/// JOML's `Quaternionf.setAngleAxis` takes the double overload without
+/// normalizing the up vector, then `Vector3f.rotate` works in floats.
+fn shot_direction(view: [f32; 3], up: [f64; 3], angle: f32) -> [f64; 3] {
+    use horizon_client_render::camera::joml::Quat;
+    use std::f64::consts::{FRAC_PI_2, PI, TAU};
+
+    let half = f64::from(angle * horizon_core::geometry::trig::DEG_TO_RAD) * 0.5;
+    let sin = horizon_core::jmath::sin(half);
+    let cos = (1.0 - sin * sin).sqrt();
+    let w = if (half + FRAC_PI_2).rem_euclid(TAU) >= PI {
+        -cos
+    } else {
+        cos
+    };
+    Quat {
+        x: (up[0] * sin) as f32,
+        y: (up[1] * sin) as f32,
+        z: (up[2] * sin) as f32,
+        w: w as f32,
+    }
+    .transform(view)
+    .map(f64::from)
+}
 
 /// `ChargedProjectiles.ofNonEmpty` caps the stored volley before it is shot.
 const MAX_CHARGED_PROJECTILES: i32 = 1024;
@@ -270,16 +294,22 @@ impl Game<'_> {
         let Some(shooter) = self.mobs.iter_mut().find(|m| m.id == mob) else {
             return false;
         };
-        let Some(mut crossbow) = shooter.extra.main_hand_stack().cloned() else {
+        // `CrossbowItem.tryLoadProjectiles` stamps the loaded projectiles on
+        // the crossbow stack itself, in the weapon-holding hand.
+        let slot = horizon_client::mobs::illager::crossbow_slot(shooter);
+        let Some(mut crossbow) = shooter.extra.slot_stack(slot).cloned() else {
             return false;
         };
+        if &*crossbow.item != CROSSBOW {
+            return false;
+        }
         let loaded = projectile.is_some();
         crossbow.data_mut().charged = projectile
             .iter()
             .map(|ammo| horizon_client::arrows::drawn_ammo(ammo, false))
             .collect();
         crossbow.tidy();
-        shooter.extra.set_main_hand_stack(Some(crossbow));
+        shooter.extra.set_slot_stack(slot, Some(crossbow));
         loaded
     }
     /// `CrossbowItem.use`: shoot when charged, else start charging.
@@ -350,22 +380,59 @@ impl Game<'_> {
             if shots <= 0 {
                 return;
             }
-            if !self.creative
-                && let Some(i) = ammo.slot
-            {
+            // `ProjectileWeaponItem.draw`'s `useAmmo` for the first loaded
+            // projectile: `processAmmoUse` over 1 (0 for creative), never for
+            // the extra multishot ones. Over the ammo stack's count it
+            // returns empty; 0 loads an intangible count-1 copy and uses no
+            // ammo; any other amount goes through `split(amount)` — the
+            // loaded stack carries the amount, and a negative split's copy
+            // is discarded while its `shrink(amount)` grows the stack —
+            // except i32::MIN, whose wrapping negation in vanilla
+            // `grow(-amount)` stays i32::MIN and empties the stack instead.
+            let ammo_use = if self.creative {
+                0
+            } else {
+                self.process_ammo_use(stack, &ammo.stack.item)
+            };
+            let ammo_count = i32::try_from(ammo.stack.count).unwrap_or(i32::MAX);
+            let first_empty = ammo_use < 0 || ammo_use > ammo_count;
+            if !self.creative && let Some(i) = ammo.slot {
                 let cell = self.stack_in_mut(i);
                 if let Some(s) = cell.as_mut() {
-                    s.count -= 1;
-                    if s.count == 0 {
-                        *cell = None;
+                    if ammo_use > 0 && !first_empty {
+                        s.count = s.count.saturating_sub(ammo_use as u32);
+                        if s.count == 0 {
+                            *cell = None;
+                        }
+                    } else if ammo_use < 0 {
+                        s.count = if ammo_use == i32::MIN {
+                            0
+                        } else {
+                            s.count.saturating_add(ammo_use.unsigned_abs())
+                        };
+                        if s.count == 0 {
+                            *cell = None;
+                        }
                     }
                 }
             }
             let ammo = ammo.stack;
-            // useAmmo: the extra multishot arrows and creative's are intangible.
-            let drawn = (0..shots)
-                .map(|i| horizon_client::arrows::drawn_ammo(&ammo, self.creative || i > 0))
-                .collect();
+            let mut drawn = Vec::with_capacity(shots as usize);
+            if !first_empty {
+                drawn.push(horizon_client::arrows::drawn_ammo_with_count(
+                    &ammo,
+                    if ammo_use > 0 { ammo_use as u32 } else { 1 },
+                    ammo_use == 0,
+                ));
+            }
+            drawn.extend(
+                (1..shots as usize).map(|_| horizon_client::arrows::drawn_ammo(&ammo, true)),
+            );
+            if drawn.is_empty() {
+                // `tryLoadProjectiles`: an empty draw loads nothing and the
+                // end sound does not play.
+                return;
+            }
             if let Some(bow) = self.stack_in_mut(slot).as_mut() {
                 bow.data_mut().charged = drawn;
             }
@@ -375,7 +442,8 @@ impl Game<'_> {
             }
         }
     }
-    /// `CrossbowItem.performShooting`.
+    /// `CrossbowItem.performShooting`, including `CrossbowItem.shootProjectile`
+    /// for the untargeted shots a player fires.
     fn shoot_crossbow(&mut self) {
         let Some(eye) = self.eye_position() else {
             return;
@@ -426,15 +494,13 @@ impl Game<'_> {
         };
         let offset = (count.saturating_sub(1) % 2) as f32 * step / 2.0;
         let mut direction = 1.0;
-        let view = glam::DVec3::from_array(view_vector(self.yaw, self.pitch));
-        let up = glam::DVec3::from_array(view_vector(self.yaw, self.pitch - 90.0));
+        let view = pick_view_vector(self.yaw, self.pitch).map(|v| v as f32);
+        let up = pick_view_vector(self.yaw, self.pitch - 90.0);
         let mut broke = false;
         for (index, ammo) in charged.iter().enumerate() {
             let angle = offset + direction * index.div_ceil(2) as f32 * step;
             direction = -direction;
-            let dir =
-                glam::DQuat::from_axis_angle(up.normalize_or_zero(), f64::from(angle.to_radians()))
-                    * view;
+            let dir = shot_direction(view, up, angle);
             // createProjectile: a rocket shot at an angle from 0.15 under the
             // eyes, spread by its own random; three durability.
             let rocket = &*ammo.item == FIREWORK_ROCKET;
@@ -443,7 +509,7 @@ impl Game<'_> {
                 // Its first tick posts the shot (Projectile.tick).
                 self.launch_angled_rocket(at, ammo, Some(Who::Player), |own| {
                     let mut shot = Projectile::new(ProjectileKind::Snowball, at, None);
-                    shot.shoot(own, dir.to_array(), power, 1.0);
+                    shot.shoot(own, dir, power, 1.0);
                     shot.velocity
                 });
             }
@@ -473,19 +539,16 @@ impl Game<'_> {
                     Vec3::new(eye[0], eye[1] - f64::from(0.1_f32), eye[2]),
                     Some(Who::Player),
                 );
+                arrow.set_arrow_item(ammo);
                 if let Some(a) = arrow.arrow.as_mut() {
-                    a.set_item(ammo);
                     a.set_owner(Some(Who::Player));
                     a.fired_from_weapon = Some(weapon.clone());
                     a.crossbow_hit_sound = true;
                     a.pierce = pierce;
                 }
-                // AbstractArrow's pickup constructor: the ammo's CAN_BREAK
-                // component becomes the arrow's break predicate.
-                arrow.apply_can_break_from_stack(ammo);
                 // Flame: `spawn_projectile` runs EnchantmentHelper.onProjectileSpawned
                 // for the weapon the arrow was fired from.
-                arrow.shoot_own(dir.to_array(), power, 1.0);
+                arrow.shoot_own(dir, power, 1.0);
                 self.spawn_projectile(arrow, ammo);
                 let (player, name, projectile) = (
                     horizon_client::lan::playerdata::ints_uuid(self.acting_player_uuid()),
@@ -537,6 +600,20 @@ impl Game<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multishot_rotates_the_float_view_around_the_table_up_vector() {
+        let view = pick_view_vector(37.42, -16.72).map(|v| v as f32);
+        let up = pick_view_vector(37.42, -16.72 - 90.0);
+        // 26.4 Entity.calculateViewVector and JOML 1.10.9 Vector3f.rotate.
+        for (angle, expected) in [
+            (0.0, [-0.5819517_f32, 0.28771475, 0.7606264]),
+            (10.0, [-0.43519765, 0.28334376, 0.85458726]),
+            (-10.0, [-0.71102345, 0.28334373, 0.6435543]),
+        ] {
+            assert_eq!(shot_direction(view, up, angle), expected.map(f64::from));
+        }
+    }
 
     #[test]
     fn crossbow_charge_and_sounds_use_a_custom_enchantment() {
@@ -690,6 +767,75 @@ mod tests {
         assert!(game.held().is_some());
         assert_eq!(game.stats.get("used", CROSSBOW), 1);
         assert_eq!(game.stats.get("used", "minecraft:air"), 1);
+    }
+
+    /// `CrossbowItem.tryLoadProjectiles`, through the game's `CrossbowLoad`
+    /// handling (`mob_crossbow_ammo`): the loaded arrow lands on the crossbow
+    /// in the weapon-holding hand — the off hand here — never on the
+    /// main-hand sword; and an empty main hand still loads, so the
+    /// loading-end sound (gated on the return value) still plays.
+    #[test]
+    #[ignore = "daily"]
+    fn a_mob_loads_its_offhand_crossbow_not_its_main_hand() {
+        use horizon_client::mobs::Mob;
+        let offhand = horizon_items::equipment::OFFHAND;
+        let mut resources = None;
+        let mut game = crate::game::native_machines::tests::server_game(&mut resources);
+        let pillager = game
+            .res
+            .mob_types()
+            .get("minecraft:pillager")
+            .unwrap()
+            .clone();
+        let mut mob = Mob::new(42, pillager, Vec3::ZERO, 0.0);
+        mob.extra
+            .set_main_hand_stack(Some(ItemStack::new("minecraft:iron_sword", 1)));
+        mob.extra
+            .set_slot_stack(offhand, Some(ItemStack::new(CROSSBOW, 1)));
+        game.mobs.push(mob);
+        let weapon = ItemStack::new(CROSSBOW, 1);
+        assert!(
+            game.mob_crossbow_ammo(42, &weapon),
+            "off-hand crossbow loaded"
+        );
+        let mob = game.mobs.iter().find(|m| m.id == 42).unwrap();
+        let charged = &mob
+            .extra
+            .slot_stack(offhand)
+            .unwrap()
+            .data()
+            .unwrap()
+            .charged;
+        assert_eq!(charged.len(), 1);
+        assert_eq!(&*charged[0].item, ARROW);
+        let main = mob.extra.main_hand_stack().unwrap();
+        assert_eq!(&*main.item, "minecraft:iron_sword");
+        assert!(
+            main.data().is_none_or(|d| d.charged.is_empty()),
+            "the sword carries no loaded arrow"
+        );
+
+        // Empty main hand: still loads from the off hand.
+        let mob = game.mobs.iter_mut().find(|m| m.id == 42).unwrap();
+        mob.extra.set_main_hand_stack(None);
+        mob.extra
+            .set_slot_stack(offhand, Some(ItemStack::new(CROSSBOW, 1)));
+        assert!(
+            game.mob_crossbow_ammo(42, &weapon),
+            "an empty main hand still loads (and sounds)"
+        );
+        let mob = game.mobs.iter().find(|m| m.id == 42).unwrap();
+        assert_eq!(
+            mob.extra
+                .slot_stack(offhand)
+                .unwrap()
+                .data()
+                .unwrap()
+                .charged
+                .len(),
+            1
+        );
+        assert!(mob.extra.main_hand_stack().is_none());
     }
 
     /// `AbstractArrow(type, owner, level, ...)` and
@@ -871,6 +1017,186 @@ mod tests {
         );
         inventory[7] = None;
         assert_eq!(slot("minecraft:bow", &None, &inventory), None);
+    }
+
+    /// A survival game on the prepared resources whose active enchantment
+    /// table also defines `ammo_test:<name>` for each `(name, effects)`
+    /// data pack enchantment, staged from a temporary world data pack.
+    fn with_ammo_enchantments(
+        defs: &[(&str, &serde_json::Value)],
+        test: impl FnOnce(&mut Game<'_>),
+    ) {
+        let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
+        let mut resources = None;
+        let (mut game, _) = game_with_player(&mut resources, &root);
+        game.creative = false;
+        let world = tempfile::tempdir().unwrap();
+        let pack = world.path().join("datapacks/ammo");
+        let definitions = pack.join("data/ammo_test/enchantment");
+        std::fs::create_dir_all(&definitions).unwrap();
+        std::fs::write(
+            pack.join("pack.mcmeta"),
+            r#"{"pack":{"description":"ammo_use fixture"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            world.path().join("datapacks.json"),
+            r#"{"enabled":["file/ammo"],"disabled":[]}"#,
+        )
+        .unwrap();
+        for (name, effects) in defs {
+            let definition = serde_json::json!({
+                "description": "fixture", "supported_items": "#minecraft:enchantable/crossbow",
+                "weight": 1, "max_level": 3,
+                "min_cost": {"base": 1, "per_level_above_first": 0},
+                "max_cost": {"base": 1, "per_level_above_first": 0},
+                "anvil_cost": 1, "slots": ["mainhand"],
+                "effects": effects,
+            });
+            std::fs::write(
+                definitions.join(format!("{name}.json")),
+                serde_json::to_vec(&definition).unwrap(),
+            )
+            .unwrap();
+        }
+        game.world_root = world.path().to_path_buf();
+        let stack = game.reload_datapacks(false, &[]).unwrap();
+        let resources_root = game.options.resources.clone();
+        game.world_tables = game
+            .stage_world_tables(&stack, false, &resources_root)
+            .unwrap()
+            .0;
+        for (name, _) in defs {
+            assert!(
+                game.stations()
+                    .enchantments
+                    .get(&format!("ammo_test:{name}"))
+                    .is_some(),
+                "{name} did not load"
+            );
+        }
+        test(&mut game);
+    }
+
+    /// `ProjectileWeaponItem.draw`'s `useAmmo` at load: the crossbow's
+    /// `ammo_use` decides the first loaded arrow. Infinity's set 0 loads it
+    /// intangible and uses no arrow; without it, loading uses one tangible
+    /// arrow.
+    #[test]
+    #[ignore = "daily"]
+    fn crossbow_loading_uses_the_ammo_use_amount() {
+        let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
+        let mut resources = None;
+        let (mut game, _) = game_with_player(&mut resources, &root);
+        game.creative = false;
+        let load = |game: &mut Game<'_>, infinity: bool| {
+            let mut crossbow = ItemStack::new(CROSSBOW, 1);
+            if infinity {
+                crossbow.enchant("minecraft:infinity", 1);
+            }
+            *game.held_mut() = Some(crossbow.clone());
+            game.inventory[9] = Some(ItemStack::new(ARROW, 2));
+            if game.use_crossbow(&crossbow) {
+                game.tick_crossbow(game.selected, 30, &crossbow);
+            }
+            let charged = game
+                .held()
+                .and_then(|held| held.data())
+                .map(|d| d.charged.clone())
+                .unwrap_or_default();
+            let arrows = game.inventory[9].as_ref().map(|s| s.count);
+            (charged, arrows)
+        };
+        let (charged, arrows) = load(&mut game, true);
+        assert_eq!(arrows, Some(2), "Infinity loads without using an arrow");
+        assert_eq!(charged.len(), 1, "one arrow is loaded");
+        assert!(
+            charged[0]
+                .data()
+                .is_some_and(|d| d.other(horizon_client::arrows::INTANGIBLE).is_some()),
+            "the loaded arrow is intangible"
+        );
+        let (charged, arrows) = load(&mut game, false);
+        assert_eq!(arrows, Some(1), "a plain crossbow uses one arrow to load");
+        assert_eq!(charged.len(), 1);
+        assert!(
+            charged[0]
+                .data()
+                .is_none_or(|d| d.other(horizon_client::arrows::INTANGIBLE).is_none()),
+            "the loaded arrow is tangible"
+        );
+    }
+
+    /// `ProjectileWeaponItem.useAmmo`'s `split(amount)` at load: an
+    /// `ammo_use` of 2 uses two arrows and the loaded stack carries both;
+    /// a negative `ammo_use`'s split copy is discarded (only the
+    /// forced-infinite multishot extras load) while `shrink(negative)`
+    /// grows the source stack by the amount.
+    #[test]
+    #[ignore = "daily"]
+    fn crossbow_loading_splits_two_arrows_and_grows_on_a_negative_ammo_use() {
+        let two = serde_json::json!({"minecraft:ammo_use":[{
+            "effect": {"type": "minecraft:set", "value": 2.0}
+        }]});
+        let negative = serde_json::json!({"minecraft:ammo_use":[{
+            "effect": {"type": "minecraft:set", "value": -2.0}
+        }]});
+        with_ammo_enchantments(&[("two", &two), ("negative", &negative)], |game| {
+            let load = |game: &mut Game<'_>, enchantments: &[(&str, u32)], arrows: u32| {
+                let mut crossbow = ItemStack::new(CROSSBOW, 1);
+                for (id, level) in enchantments {
+                    crossbow.enchant(id, *level);
+                }
+                *game.held_mut() = Some(crossbow.clone());
+                game.inventory[9] = Some(ItemStack::new(ARROW, arrows));
+                if game.use_crossbow(&crossbow) {
+                    game.tick_crossbow(game.selected, 30, &crossbow);
+                }
+                let charged = game
+                    .held()
+                    .and_then(|held| held.data())
+                    .map(|d| d.charged.clone())
+                    .unwrap_or_default();
+                let left = game.inventory[9].as_ref().map(|s| s.count);
+                (charged, left)
+            };
+            let (charged, left) = load(game, &[("ammo_test:two", 1)], 4);
+            assert_eq!(left, Some(2), "two arrows are used to load");
+            assert_eq!(charged.len(), 1, "one stack is loaded");
+            assert_eq!(
+                charged[0].count, 2,
+                "split(2) is the charged stack"
+            );
+            assert!(
+                charged[0]
+                    .data()
+                    .is_none_or(|d| d.other(horizon_client::arrows::INTANGIBLE).is_none()),
+                "the loaded stack is tangible"
+            );
+            let (charged, left) = load(
+                game,
+                &[("ammo_test:negative", 1), ("minecraft:multishot", 1)],
+                3,
+            );
+            assert_eq!(
+                left,
+                Some(5),
+                "shrink(-2) grows the stack from 3 to 5"
+            );
+            assert_eq!(
+                charged.len(),
+                2,
+                "the negative first split is discarded; the extras load"
+            );
+            assert!(
+                charged.iter().all(|s| {
+                    s.count == 1
+                        && s.data()
+                            .is_some_and(|d| d.other(horizon_client::arrows::INTANGIBLE).is_some())
+                }),
+                "the loaded extras are intangible count-1 copies: {charged:?}"
+            );
+        });
     }
 
     /// `LivingEntity.releaseUsingItem` re-ticks a `useOnRelease` item once

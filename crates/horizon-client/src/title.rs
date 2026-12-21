@@ -36,7 +36,7 @@ mod splash;
 mod tests;
 #[cfg(test)]
 mod title_request_tests;
-mod world_folder;
+pub mod world_folder;
 pub mod world_management;
 #[cfg(test)]
 mod world_request_tests;
@@ -153,6 +153,18 @@ fn draw_logo(atlas: &HudAtlas, batch: &mut HudBatch, w: f32) {
     draw_static_edition(atlas, batch, edition_rect(w));
 }
 
+/// Multiplies the alpha of every vertex drawn since `from` by `alpha`
+/// (`Screen.fadeWidgets`' per-widget alpha, applied to the drawn quads).
+fn fade_vertices_since(batch: &mut HudBatch, from: usize, alpha: f32) {
+    if alpha >= 1.0 {
+        return;
+    }
+    for vertex in &mut batch.vertices[from..] {
+        let a = (f32::from((vertex.color >> 24) as u8) * alpha).round() as u32;
+        vertex.color = vertex.color & 0x00FF_FFFF | a << 24;
+    }
+}
+
 #[derive(Default)]
 struct Edition3d {
     main_secs: f32,
@@ -207,6 +219,21 @@ pub enum StemIssue {
     Customized,
     /// A `worldGenSettingsLifecycle` that is not stable.
     Experimental,
+}
+
+static SKIP_EXPERIMENTAL_WARNING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// `--no-experimental-warning`: opening a world with experimental settings skips both the
+/// "not supported" question and its backup prompt. Off by default (vanilla behaviour); a
+/// title built after this call follows it. Customized worlds, file fixes and downgrades
+/// still ask.
+pub fn set_skip_experimental_warning(skip: bool) {
+    SKIP_EXPERIMENTAL_WARNING.store(skip, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn skip_experimental_warning() -> bool {
+    SKIP_EXPERIMENTAL_WARNING.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -375,7 +402,8 @@ pub enum Mode {
         world: WorldEntry,
         missing: Vec<(String, String)>,
     },
-    /// Saved mods not loaded now, whose blocks opening the world removes (`missing_mods`).
+    /// Saved mods not loaded now, whose blocks opening the world removes, or loaded at other
+    /// versions (`missing_mods`).
     MissingMods {
         world: WorldEntry,
         missing: Vec<crate::save::level_mods::MissingMod>,
@@ -482,6 +510,29 @@ pub enum Action {
         selected: Vec<String>,
     },
 }
+
+/// A Realms-create side effect carried with a gated `set_mode` request. It
+/// runs only once that request's transition is admitted (`apply_mode` via
+/// the game settling it, or at once when ungated); a mod veto
+/// (`reject_requested`) drops it without touching `realms_create`, the
+/// Create form's temp pack folder, or any upload worker.
+pub enum PendingRealmsCreate {
+    /// Realms -> Create: install the tile's request (and the flags naming
+    /// Create's destination) only once Create actually opens.
+    Install(crate::realms::CreateWorldRequest),
+    /// Create -> Realms on Cancel: return to the reset screen's Realm and
+    /// remove the form's temp pack folder, only once Realms opens.
+    Cancel {
+        request: crate::realms::CreateWorldRequest,
+        pack_dir: Option<PathBuf>,
+    },
+    /// Create -> Realms on Create: start the settings upload only once
+    /// Realms opens.
+    Upload {
+        request: crate::realms::CreateWorldRequest,
+        world: crate::realms::CreatedWorld,
+    },
+}
 pub struct Title {
     rule_registry: std::sync::Arc<crate::gamerules::RuleRegistry>,
     /// The screen shown. Code here changes it through `set_mode`.
@@ -491,6 +542,9 @@ pub struct Title {
     /// (`screen_opening`) and apply, so a mod's answer can keep it shut.
     pub gated: bool,
     requested: Option<Mode>,
+    /// The `requested` screen's `PendingRealmsCreate`, if any: committed by
+    /// `apply_requested`, restored/dropped by `reject_requested`.
+    pending_realms_create: Option<PendingRealmsCreate>,
     /// Direct Connection's address, synchronized with `options.txt`'s `lastServer`.
     pub last_server: String,
     /// `skipMultiplayerWarning`, synchronized with `options.txt` the same way.
@@ -532,6 +586,10 @@ pub struct Title {
     ban_queue: std::collections::VecDeque<crate::ban_notice::Notice>,
     /// A ban notice's three buttons as last drawn (`ConfirmLinkScreen`'s row).
     ban_buttons: Cell<[(f32, f32); 3]>,
+    /// `--no-experimental-warning`: a world with experimental settings opens without the
+    /// "Worlds using Experimental Settings are not supported" question and its backup prompt.
+    /// Read from the process-wide switch when the title is built.
+    skip_experimental_warning: bool,
     backup: Option<mpsc::Receiver<Result<(PathBuf, u64), String>>>,
     backup_shown: Cell<bool>,
     /// The backup a `BackupBeforeUpgrade` asked for opens its world when done; whether it
@@ -587,6 +645,10 @@ pub struct Title {
     pub mods: usize,
     #[cfg(test)]
     added_buttons_override: Option<&'static [&'static dyn horizon_hooks::title::Button]>,
+    /// Control ids removed by `screen_init_post` listeners for the current
+    /// title initialization; cleared on every re-init (mode change, reopen, or
+    /// resize).
+    removed_children: std::collections::HashSet<String>,
 }
 /// First button id reserved for buttons registered through `horizon_hooks::title`.
 const ADDED_BUTTON_BASE: u8 = 128;
@@ -595,6 +657,7 @@ pub(crate) struct Button {
     y: f32,
     w: f32,
     label: String,
+    label_key: Option<&'static str>,
     enabled: bool,
     id: u8,
     agent_id: Option<&'static str>,
@@ -608,6 +671,11 @@ pub(crate) struct Button {
 impl Button {
     fn identified(mut self, id: &'static str) -> Self {
         self.agent_id = Some(id);
+        self
+    }
+
+    fn key(mut self, key: &'static str) -> Self {
+        self.label_key = Some(key);
         self
     }
 
@@ -941,8 +1009,9 @@ pub fn clear_account_status_for_test() {
 }
 
 /// Apply the fetched account's social properties (`Minecraft`'s constructor:
-/// the friends service and the `CHAT_FRIENDS_ONLY` user flag) whenever the
-/// fetch has landed, from owner code that runs during play too. Idempotent:
+/// the friends service and the `CHAT_FRIENDS_ONLY`/`CHAT_ALLOWED` user flags)
+/// whenever the fetch has landed, from owner code that runs during play too.
+/// Idempotent:
 /// `social::init` starts once and the flag is a plain store.
 pub fn apply_fetched_account_properties() {
     let Some(status) = account_status() else {
@@ -953,30 +1022,179 @@ pub fn apply_fetched_account_properties() {
         status.properties.accept_friend_invites,
     );
     crate::social::set_chat_friends_only(status.properties.chat_friends_only);
+    crate::social::set_chat_allowed(status.properties.chat_allowed);
 }
 
 impl Title {
-    /// Opens `mode` (`Minecraft.setScreen`). While `gated`, a screen with a
-    /// different id waits in `requested` for the game; the same screen again
-    /// (its id unchanged) is applied at once.
-    pub fn set_mode(&mut self, mut mode: Mode) {
+    fn prepare_mode(&mut self, mode: &mut Mode) {
         if matches!(mode, Mode::Main) {
             self.request_folder = None;
         }
-        if let Mode::Create { options, .. } = &mut mode {
+        if let Mode::Multiplayer(crate::multiplayer::Screen::Direct { address }) = mode {
+            address.clone_from(&self.last_server);
+        }
+        if let Mode::Create { options, .. } = mode {
             options.set_additional_data_packs(self.additional_data_packs.clone());
             options.refresh_presets(&self.resources, self.preset_data.as_deref());
         }
+    }
+    /// Opens `mode` immediately without queueing through `gated` (used when
+    /// applying a `screen_opening` replacement so hooks do not fire again).
+    fn apply_mode_direct(&mut self, mut mode: Mode) {
+        self.prepare_mode(&mut mode);
+        self.apply_mode(mode);
+    }
+    /// Opens `mode` (`Minecraft.setScreen`). While `gated`, a screen with a
+    /// different id waits in `requested` for the game; the same screen again
+    /// (its id unchanged) is applied at once.
+    pub fn set_mode(&mut self, mode: Mode) {
+        self.set_mode_with_pending(mode, None);
+    }
+    /// `set_mode` carrying a `PendingRealmsCreate`: the side effect runs
+    /// only if this transition is admitted (applied now, or by the game
+    /// settling the gated request); a veto leaves `realms_create`, the
+    /// Create form's resources and any upload worker untouched.
+    fn set_mode_with_pending(&mut self, mut mode: Mode, pending: Option<PendingRealmsCreate>) {
+        self.prepare_mode(&mut mode);
         if self.gated && mode.id() != self.mode.id() {
             self.requested = Some(mode);
+            self.pending_realms_create = pending;
         } else {
-            self.requested = None;
-            self.mode = mode;
+            self.apply_mode(mode);
+            self.commit_pending_realms_create(pending);
         }
     }
-    /// The screen `set_mode` left for the game to announce and apply.
-    pub fn take_requested(&mut self) -> Option<Mode> {
-        self.requested.take()
+    /// Runs a pending side effect against the mode just applied.
+    fn commit_pending_realms_create(&mut self, pending: Option<PendingRealmsCreate>) {
+        match pending {
+            None => {}
+            Some(PendingRealmsCreate::Install(request)) => {
+                self.realms_create = Some(request);
+                self.create_return_to_main = false;
+                self.create_recreated = false;
+            }
+            Some(PendingRealmsCreate::Cancel { request, pack_dir }) => {
+                self.realms_create = None;
+                if let Some(dir) = pack_dir {
+                    // removeTempDataPackDir.
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+                if let Mode::Realms(screen) = &mut self.mode {
+                    screen.cancel_create_world(request);
+                }
+            }
+            Some(PendingRealmsCreate::Upload { request, world }) => {
+                self.realms_create = None;
+                if let Mode::Realms(screen) = &mut self.mode {
+                    screen.start_create_world_upload(request, world);
+                }
+            }
+        }
+    }
+    /// The game admitted a gated request: apply its mode and run its
+    /// pending side effect against it.
+    pub fn apply_requested(&mut self, mode: Mode, pending: Option<PendingRealmsCreate>) {
+        self.apply_mode(mode);
+        self.commit_pending_realms_create(pending);
+    }
+    /// The game vetoed a gated request (`Cancel`): the current screen
+    /// stays, so restore the request it was carrying and drop the rest
+    /// (Install's request is dropped with the transition; Cancel's pack
+    /// folder and Upload's world stay with the form still on screen).
+    pub fn reject_requested(&mut self, pending: Option<PendingRealmsCreate>) {
+        match pending {
+            Some(PendingRealmsCreate::Cancel { request, .. })
+            | Some(PendingRealmsCreate::Upload { request, .. }) => {
+                self.realms_create = Some(request);
+            }
+            Some(_) | None => {}
+        }
+    }
+    /// Applies `mode` now, with no gating and no preparation: the tail of
+    /// `set_mode`, for the game settling a gated request it approved, and
+    /// for a fresh `Title`'s opening mode.
+    pub fn apply_mode(&mut self, mode: Mode) {
+        self.requested = None;
+        self.pending_realms_create = None;
+        if mode.id() != self.mode.id() {
+            self.clear_removed_children();
+        }
+        self.mode = mode;
+    }
+    /// The child id of the main title screen's bottom notice (`PlainTextButton`).
+    pub const NOTICE_CHILD_ID: &'static str = "not-affiliated-with-mojang-or-microsoft";
+
+    fn child_id(&self, button: &Button) -> std::borrow::Cow<'static, str> {
+        // SelectWorldScreen.updateButtonStatus changes the primary action's label and
+        // automation id without rebuilding the button.
+        if matches!(self.mode, Mode::Select { .. }) && button.id == 10 {
+            return "play-selected-world".into();
+        }
+        button
+            .agent_id
+            .map_or_else(|| format!("button-{}", button.id).into(), Into::into)
+    }
+
+    /// The current mode's full built controls in registration order, before any
+    /// `screen_init_post` removals, for `screen_init_post` listeners.
+    pub fn init_children(&self, w: f32, h: f32, atlas: &HudAtlas) -> Vec<mod_api::ScreenChild> {
+        self.prepare_child_layout(atlas, w.ceil(), h.ceil());
+        let mut children: Vec<mod_api::ScreenChild> = self
+            .raw_buttons(w, h)
+            .into_iter()
+            .map(|b| {
+                mod_api::ScreenChild::new(
+                    self.child_id(&b),
+                    b.label_key.map_or(b.label, str::to_owned),
+                    [b.x, b.y, b.w, 20.0],
+                    b.enabled,
+                )
+            })
+            .collect();
+        if matches!(self.mode, Mode::Main) {
+            let (cw, ch) = (w.ceil(), h.ceil());
+            let notice = lang::get_or(
+                "horizon.title.not_affiliated",
+                "Not affiliated with Mojang or Microsoft",
+            );
+            let tw = HudBatch::text_width(atlas, &notice).ceil();
+            let rect = [cw - tw - 2.0, ch - 10.0, tw, 10.0];
+            self.credits_button.set(rect);
+            children.push(mod_api::ScreenChild::new(
+                Self::NOTICE_CHILD_ID,
+                "horizon.title.not_affiliated",
+                rect,
+                true,
+            ));
+        }
+        children
+    }
+
+    /// Clears all `screen_init_post` control removals (called on every re-init).
+    pub fn clear_removed_children(&mut self) {
+        self.removed_children.clear();
+    }
+
+    /// Records the control ids removed by `screen_init_post` listeners for the
+    /// current initialization.
+    pub fn set_removed_children(&mut self, removed: std::collections::HashSet<String>) {
+        self.removed_children = removed;
+        if self.is_child_removed(Self::NOTICE_CHILD_ID) {
+            self.credits_button.set([0.0; 4]);
+        }
+    }
+
+    /// Whether `id` was removed by a `screen_init_post` listener for the
+    /// current initialization.
+    pub fn is_child_removed(&self, id: &str) -> bool {
+        self.removed_children.contains(id)
+    }
+    /// The screen `set_mode` left for the game to announce and apply, with
+    /// its pending side effect: the game applies it (`apply_requested`) or
+    /// vetoes it (`reject_requested`).
+    pub fn take_requested(&mut self) -> Option<(Mode, Option<PendingRealmsCreate>)> {
+        let mode = self.requested.take()?;
+        Some((mode, self.pending_realms_create.take()))
     }
     /// Supply the installed definitions for world creation.
     pub fn set_rule_registry(&mut self, registry: std::sync::Arc<crate::gamerules::RuleRegistry>) {
@@ -1048,6 +1266,7 @@ impl Title {
             mode,
             gated: false,
             requested: None,
+            pending_realms_create: None,
             last_server: String::new(),
             skip_multiplayer_warning: false,
             saves,
@@ -1071,6 +1290,7 @@ impl Title {
             multiplayer_disabled: "title.multiplayer.disabled",
             ban_queue: Default::default(),
             ban_buttons: Cell::new([(0.0, 0.0); 3]),
+            skip_experimental_warning: skip_experimental_warning(),
             backup: None,
             backup_shown: Cell::new(false),
             backup_then_open: None,
@@ -1099,6 +1319,7 @@ impl Title {
             mods: 0,
             #[cfg(test)]
             added_buttons_override: None,
+            removed_children: std::collections::HashSet::new(),
         }
     }
     /// Gate idle 3D cursor parallax on the off-by-default `titleBannerParallax` Extra.
@@ -1250,6 +1471,57 @@ impl Title {
             }
         });
     }
+    /// Opens the multiplayer server list directly, without re-triggering
+    /// `gated` screen hooks.
+    pub fn open_multiplayer(&mut self) {
+        self.apply_mode_direct(Mode::Multiplayer(crate::multiplayer::Screen::list(
+            &self.saves,
+        )));
+    }
+    /// Opens a title screen mode directly by its stable screen id (for
+    /// `ScreenOpening::Vanilla` replacements, without re-firing `screen_opening`).
+    /// Returns `false` if `id` is not a supported title target.
+    pub fn open_by_id(&mut self, id: &str) -> bool {
+        match id {
+            "title" => {
+                self.apply_mode_direct(Mode::Main);
+                true
+            }
+            "world_select" => {
+                self.search.clear();
+                self.search_focused = true;
+                self.scroll.set(crate::ui::Scroll::default());
+                let worlds = list_worlds(&self.saves);
+                self.create_return_to_main = worlds.is_empty();
+                self.create_recreated = false;
+                self.apply_mode_direct(Mode::Select {
+                    worlds,
+                    selected: None,
+                });
+                true
+            }
+            "world_create" => {
+                self.create_return_to_main = true;
+                self.create_recreated = false;
+                let mode = self.new_world();
+                self.apply_mode_direct(mode);
+                true
+            }
+            "multiplayer" => {
+                self.open_multiplayer();
+                true
+            }
+            "add_server" => {
+                self.apply_mode_direct(Mode::Multiplayer(crate::multiplayer::Screen::add_server()));
+                true
+            }
+            "direct_connect" => {
+                self.apply_mode_direct(Mode::Multiplayer(crate::multiplayer::Screen::direct()));
+                true
+            }
+            _ => false,
+        }
+    }
     /// Multiplayer: TitleScreen.init opens SafetyScreen first, unless it was turned off.
     pub fn open_server_list(&mut self) {
         self.set_mode(if self.skip_multiplayer_warning {
@@ -1334,19 +1606,29 @@ impl Title {
         row
     }
     fn cancel_create(&mut self) {
+        if let Some(request) = self.realms_create.clone() {
+            // `CreateWorldScreen.openFresh`'s cancel: the screen the reset screen was
+            // opened from (the configuration screen, or the list for a new Realm).
+            // The request, the reset screen's fetches and the temp pack folder
+            // (`removeTempDataPackDir`) wait until Realms actually opens, so a
+            // vetoed transition leaves the Create form intact.
+            let pack_dir = if let Mode::Create { options, .. } = &self.mode {
+                options.pack_dir.clone()
+            } else {
+                None
+            };
+            let screen = crate::realms::Screen::with_saves(Some(self.saves.clone()));
+            self.set_mode_with_pending(
+                Mode::Realms(screen),
+                Some(PendingRealmsCreate::Cancel { request, pack_dir }),
+            );
+            return;
+        }
         // removeTempDataPackDir.
         if let Mode::Create { options, .. } = &self.mode
             && let Some(dir) = &options.pack_dir
         {
             let _ = std::fs::remove_dir_all(dir);
-        }
-        if let Some(request) = self.realms_create.take() {
-            // `CreateWorldScreen.openFresh`'s cancel: the screen the reset screen was
-            // opened from (the configuration screen, or the list for a new Realm).
-            let mut screen = crate::realms::Screen::with_saves(Some(self.saves.clone()));
-            screen.cancel_create_world(request);
-            self.mode = Mode::Realms(screen);
-            return;
         }
         if self.create_return_to_main {
             self.set_mode(Mode::Main);
@@ -1672,24 +1954,34 @@ impl Title {
         if self.wheel_missing_mods(delta, size) {
             return false;
         }
-        // CycleButton.mouseScrolled reads only the vertical wheel.
-        if let Mode::Create {
-            creative, options, ..
-        } = &mut self.mode
-            && delta != 0.0
-        {
+        // CycleButton.mouseScrolled reads only the vertical wheel. A control
+        // removed by a `screen_init_post` listener does not cycle, so the hit
+        // test reads the filtered set before the mutable cycle.
+        if delta != 0.0 {
             let (w, h) = size;
-            let buttons =
-                create_world::buttons(w, h, *creative, options, self.preset_data.is_some());
-            if let Some(b) = buttons.iter().find(|b| {
-                b.enabled
-                    && cursor.0 >= b.x
-                    && cursor.0 < b.x + b.w
-                    && cursor.1 >= b.y
-                    && cursor.1 < b.y + 20.0
-            }) {
+            let hit = match &self.mode {
+                Mode::Create {
+                    creative, options, ..
+                } => create_world::buttons(w, h, *creative, options, self.preset_data.is_some())
+                    .into_iter()
+                    .find(|b| {
+                        b.enabled
+                            && !self.is_child_removed(&self.child_id(b))
+                            && cursor.0 >= b.x
+                            && cursor.0 < b.x + b.w
+                            && cursor.1 >= b.y
+                            && cursor.1 < b.y + 20.0
+                    })
+                    .map(|b| b.id),
+                _ => None,
+            };
+            if let Some(id) = hit
+                && let Mode::Create {
+                    creative, options, ..
+                } = &mut self.mode
+            {
                 let step = if delta > 0.0 { -1 } else { 1 };
-                options.cycle(b.id, creative, step);
+                options.cycle(id, creative, step);
                 return true;
             }
         }
@@ -1995,7 +2287,7 @@ impl Title {
         if !stem_asked {
             let issue = if crate::save::is_old_customized_world(&dir) {
                 Some(StemIssue::Customized)
-            } else if crate::save::world_gen_unstable(&dir) {
+            } else if !self.skip_experimental_warning && crate::save::world_gen_unstable(&dir) {
                 Some(StemIssue::Experimental)
             } else {
                 None
@@ -2337,7 +2629,9 @@ impl Title {
     /// Generate New World tile asked for the screen, its settings go back to that screen
     /// and upload there (`RealmsCreateWorldFlow.createWorld`), no local world made.
     fn create_or_upload(&mut self) -> Action {
-        let Some(request) = self.realms_create.take() else {
+        // Cloned, not taken: the request is consumed only when the Realms
+        // transition is admitted (see `PendingRealmsCreate::Upload`).
+        let Some(request) = self.realms_create.clone() else {
             return self.create_action();
         };
         let Mode::Create {
@@ -2408,9 +2702,13 @@ impl Title {
             data_packs: (options.data_packs.clone(), disabled),
             pack_dir: options.pack_dir.clone(),
         };
-        let mut screen = crate::realms::Screen::with_saves(Some(self.saves.clone()));
-        screen.start_create_world_upload(request, world);
-        self.mode = Mode::Realms(screen);
+        let screen = crate::realms::Screen::with_saves(Some(self.saves.clone()));
+        // The upload worker starts only once Realms opens: a vetoed
+        // transition keeps the request and the Create form, with no worker.
+        self.set_mode_with_pending(
+            Mode::Realms(screen),
+            Some(PendingRealmsCreate::Upload { request, world }),
+        );
         Action::None
     }
     /// The folder a new world named `name` gets (`findResultFolder`).
@@ -2875,7 +3173,7 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                 return (Action::None, true);
             }
         }
-        if matches!(self.mode, Mode::Main) {
+        if matches!(self.mode, Mode::Main) && !self.is_child_removed(Self::NOTICE_CHILD_ID) {
             let [bx, by, bw, bh] = self.credits_button.get();
             if (bx..bx + bw).contains(&x) && (by..by + bh).contains(&y) {
                 return (Action::Credits, true);
@@ -2972,8 +3270,9 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
             }
             (Mode::Main, Some(8)) => {
                 // The upload screen lists the game's own worlds (`saves`).
-                self.mode =
-                    Mode::Realms(crate::realms::Screen::from_title(Some(self.saves.clone())));
+                self.set_mode(Mode::Realms(crate::realms::Screen::from_title(Some(
+                    self.saves.clone(),
+                ))));
                 Action::None
             }
             (Mode::Realms(screen), hit) => {
@@ -2985,7 +3284,7 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                 }
                 match outcome {
                     crate::realms::Outcome::Back => {
-                        self.mode = Mode::Main;
+                        self.set_mode(Mode::Main);
                         Action::None
                     }
                     crate::realms::Outcome::Connect(address) => Action::Connect {
@@ -2998,11 +3297,13 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                     crate::realms::Outcome::Copy(text) => Action::CopyText(text),
                     crate::realms::Outcome::CreateWorld(request) => {
                         // `RealmsCreateWorldFlow.createWorld`: Create New World's settings
-                        // upload into the Realm's slot instead of a local world.
-                        self.realms_create = Some(request);
-                        self.create_return_to_main = false;
-                        self.create_recreated = false;
-                        self.mode = self.new_world();
+                        // upload into the Realm's slot instead of a local world. The
+                        // request is installed only once Create opens, so a vetoed
+                        // transition cannot retarget a later local creation.
+                        self.set_mode_with_pending(
+                            self.new_world(),
+                            Some(PendingRealmsCreate::Install(request)),
+                        );
                         Action::None
                     }
                     crate::realms::Outcome::None => Action::None,
@@ -3574,6 +3875,10 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
     pub fn release_field(&mut self) {
         self.caret.get_mut().release();
     }
+    /// The world list search box's text.
+    pub fn search_text(&self) -> &str {
+        &self.search
+    }
     /// Clipboard replacements also invalidate a selection in the filtered list.
     pub fn search_changed(&mut self) {
         if self.search_focused
@@ -3696,19 +4001,27 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
     }
     /// Tab navigation through widgets and fields in either forward or reverse order.
     pub fn tab_dir(&mut self, reverse: bool, size: (f32, f32)) {
-        if let Mode::Realms(screen) = &mut self.mode {
+        if matches!(self.mode, Mode::Realms(_)) {
             // `RealmsScreen`'s buttons take the keyboard like every other screen's: Tab
             // steps through the enabled ones (`MenuTabBar`'s tabs included). A product
             // page's list is a stop too, after its last button, as `ObjectSelectionList`
-            // is the screen's contents widget.
+            // is the screen's contents widget. Candidates come from the filtered
+            // controls, as elsewhere: a removal hides the control from drawing and
+            // hit-testing, so it must not stay a Tab stop either. Realms buttons export
+            // as `button-{id}`, their fallback child id.
             let (w, h) = size;
-            let enabled: Vec<u8> = screen
-                .buttons(w, h)
-                .iter()
-                .filter(|b| b.4)
-                .map(|b| b.5)
-                .collect();
-            let list = screen.list_stop();
+            let (enabled, list) = match &self.mode {
+                Mode::Realms(screen) => (
+                    screen
+                        .buttons(w, h)
+                        .iter()
+                        .filter(|b| b.4 && !self.is_child_removed(&format!("button-{}", b.5)))
+                        .map(|b| b.5)
+                        .collect::<Vec<u8>>(),
+                    screen.list_stop(),
+                ),
+                _ => (Vec::new(), false),
+            };
             let focus = &mut self.focused_button;
             *focus = match (*focus, reverse) {
                 (Some(cur), false) => match enabled.iter().position(|&id| id == cur) {
@@ -4056,10 +4369,7 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
             return crate::multiplayer::Outcome::None;
         };
         match screen.click(hit, x, y, size, &self.saves) {
-            crate::multiplayer::Outcome::Open(mut next) => {
-                if let crate::multiplayer::Screen::Direct { address } = &mut *next {
-                    address.clone_from(&self.last_server);
-                }
+            crate::multiplayer::Outcome::Open(next) => {
                 self.set_mode(Mode::Multiplayer(*next));
                 crate::multiplayer::Outcome::None
             }
@@ -4537,6 +4847,85 @@ mod classic_tests {
         assert_ne!(title.focused_button, first, "and the next moves on");
     }
 
+    /// A control a `screen_init_post` listener removed is not a Tab stop on
+    /// the Realms screen either, even though that screen's buttons come from
+    /// its own list rather than `Title::buttons`.
+    #[test]
+    fn tab_skips_removed_realms_buttons() {
+        let mut title = Title::new(
+            PathBuf::new(),
+            Path::new("/nonexistent/horizon-test-resources"),
+            "",
+        );
+        let mut screen = crate::realms::Screen::with_saves(None);
+        screen.state = crate::realms::FetchState::Loaded(Vec::new());
+        let removed_id = screen
+            .buttons(854.0, 480.0)
+            .into_iter()
+            .find(|b| b.4)
+            .map(|b| b.5)
+            .expect("Realms Main always supplies an enabled button");
+        title.mode = Mode::Realms(screen);
+        title.set_removed_children([format!("button-{removed_id}")].into_iter().collect());
+        title.focused_button = None;
+        title.tab_dir(false, (854.0, 480.0));
+        assert_ne!(
+            title.focused_button,
+            Some(removed_id),
+            "Tab must not focus the removed Realms control"
+        );
+        assert!(
+            title.focused_button.is_some(),
+            "the remaining Realms controls are still Tab stops"
+        );
+    }
+
+    /// The mouse wheel cycles a create-world button only while the control
+    /// is present: removing `game-mode` stops the wheel over its old bounds
+    /// from changing the game mode.
+    #[test]
+    fn wheel_does_not_cycle_a_removed_game_mode_button() {
+        let size = (854.0, 480.0);
+        let options = WorldOptions::default();
+        let game_mode = create_world::buttons(size.0, size.1, false, &options, false)
+            .into_iter()
+            .find(|b| b.agent_id == Some("game-mode"))
+            .expect("the game-mode cycle button");
+        let cursor = (game_mode.x + game_mode.w / 2.0, game_mode.y + 10.0);
+        let create = |title: &mut Title| {
+            title.mode = Mode::Create {
+                name: String::new(),
+                seed: String::new(),
+                creative: false,
+                focus: 0,
+                options: WorldOptions::default(),
+            };
+        };
+        let creative = |title: &Title| match &title.mode {
+            Mode::Create { creative, .. } => *creative,
+            _ => unreachable!(),
+        };
+        // Positive control: present, the wheel cycles it.
+        let mut title = Title::new(
+            PathBuf::new(),
+            Path::new("/nonexistent/horizon-test-resources"),
+            "",
+        );
+        create(&mut title);
+        assert!(title.scroll_worlds(1.0, cursor, size));
+        assert!(creative(&title), "the wheel cycled the game mode");
+        // Removed: the same wheel stroke does nothing.
+        let mut title = Title::new(
+            PathBuf::new(),
+            Path::new("/nonexistent/horizon-test-resources"),
+            "",
+        );
+        create(&mut title);
+        title.set_removed_children(["game-mode".to_owned()].into_iter().collect());
+        assert!(!title.scroll_worlds(1.0, cursor, size));
+        assert!(!creative(&title), "a removed control does not cycle");
+    }
+
     /// Enter activates the Realms button the keyboard focus is on, the way it
     /// does on every other screen.
     #[test]
@@ -4842,6 +5231,7 @@ mod classic_tests {
         let buttons = title.buttons(w, h);
         let realms = buttons.iter().find(|b| b.id == 8).unwrap();
         let added = buttons.iter().find(|b| b.id == ADDED_BUTTON_BASE).unwrap();
+        assert_eq!(title.child_id(added), "mods");
         let icon = buttons.iter().find(|b| b.id == 6).unwrap();
         let options = buttons.iter().find(|b| b.id == 3).unwrap();
         assert_eq!((added.x, added.w, added.enabled), (cx - 100.0, 200.0, true));

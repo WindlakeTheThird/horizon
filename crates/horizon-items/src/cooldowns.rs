@@ -98,11 +98,22 @@ impl Cooldowns {
         };
         let duration = end.wrapping_sub(*start) as f32;
         let remaining = *end as f32 - (self.tick_count as f32 + partial_tick);
-        (remaining / duration).clamp(0.0, 1.0)
+        // Vanilla 26.4 clamps with java.lang.Math.clamp (max(min, min(max, v))),
+        // whose signed-zero handling maps a -0.0 quotient to +0.0.
+        let value = remaining / duration;
+        if value == 0.0 {
+            0.0
+        } else {
+            value.clamp(0.0, 1.0)
+        }
     }
     /// `isOnCooldown`: whether the group still has time to run.
     pub fn is_on_cooldown(&self, group: &str) -> bool {
         self.percent(group, 0.0) > 0.0
+    }
+    /// Largest non-negative duration `add` can store without `tick_count + ticks` wrapping.
+    pub fn max_duration(&self) -> i32 {
+        i32::MAX.saturating_sub(self.tick_count.max(0))
     }
     /// `addCooldown`.
     pub fn add(&mut self, group: Arc<str>, ticks: i32) {

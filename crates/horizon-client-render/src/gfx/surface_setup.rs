@@ -30,7 +30,6 @@ pub(super) const MEMORY_HINTS: wgpu::MemoryHints = wgpu::MemoryHints::Manual {
 /// are the surface's capabilities on `adapter`. Errs, instead of wgpu's panic, when the surface can't be configured on
 /// this device: a hybrid laptop's discrete GPU under Wayland accepts the surface in
 /// `request_adapter` and fails only here (#13493).
-#[allow(clippy::too_many_arguments)]
 pub(super) fn set_up_surface(
     surface: &wgpu::Surface<'_>,
     adapter: &wgpu::Adapter,
@@ -68,15 +67,22 @@ pub(super) fn set_up_surface(
     if caps.usages.contains(wgpu::TextureUsages::COPY_DST) {
         config.usage |= wgpu::TextureUsages::COPY_DST;
     }
+    // Never configure a mode the surface does not offer: on a surface
+    // with neither Mailbox nor Fifo that forced Fifo and failed the setup
+    // on this adapter (#21436).
     config.present_mode = keep_mode
         .filter(|mode| caps.present_modes.contains(mode))
-        .unwrap_or_else(|| {
-            if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
-                wgpu::PresentMode::Mailbox
-            } else {
-                wgpu::PresentMode::Fifo
-            }
-        });
+        .or_else(|| {
+            [
+                wgpu::PresentMode::Mailbox,
+                wgpu::PresentMode::Fifo,
+                wgpu::PresentMode::Immediate,
+            ]
+            .into_iter()
+            .find(|mode| caps.present_modes.contains(mode))
+        })
+        .or_else(|| caps.present_modes.first().copied())
+        .unwrap_or(wgpu::PresentMode::Fifo);
     config.desired_maximum_frame_latency =
         super::output_apply::frame_latency(config.present_mode, direct_scanout);
     if log_step {
@@ -225,7 +231,8 @@ pub(super) async fn open_adapter(
     // stand-in neither clamps nor drops NaN. Subgroups: shader packs' compute programs
     // (`MC_GL_KHR_shader_subgroup_*`); storage buffers in vertex shaders, clearing and
     // atomics on images: their buffers and images. Filtering 32-bit float textures: shader
-    // packs' RGBA32F buffers, which GL filters and mipmaps. Count draws: GPU culling's (`gpu_culling`).
+    // packs' RGBA32F buffers, which GL filters and mipmaps. Atomics on floats: native packs'
+    // `atomic<f32>` buffers. Count draws: GPU culling's (`gpu_culling`).
     let features = timing::GpuTimer::features(adapter)
         | pack_timing::PassTiming::features(adapter)
         | cull::Cull::features(adapter)
@@ -244,6 +251,7 @@ pub(super) async fn open_adapter(
                 | wgpu::Features::CLEAR_TEXTURE
                 | wgpu::Features::TEXTURE_ATOMIC
                 | wgpu::Features::FLOAT32_FILTERABLE
+                | wgpu::Features::SHADER_FLOAT32_ATOMIC
                 | wgpu::Features::PIPELINE_CACHE));
     let driver = format!("{} {}", info.driver, info.driver_info);
     startup_step(format_args!(
@@ -267,7 +275,10 @@ pub(super) async fn open_adapter(
     };
     #[cfg(not(target_os = "macos"))]
     let opened = match info.backend {
-        wgpu::Backend::Vulkan => horizon_hdr::open_vulkan_device(adapter, &desc),
+        wgpu::Backend::Vulkan => {
+            let extra = crate::render_slots::vulkan_device::collect_once().device_extensions();
+            horizon_hdr::vulkan_interop::open_vulkan_device_with_extensions(adapter, &desc, extra)
+        }
         _ => None,
     };
     #[cfg(target_os = "macos")]
@@ -280,6 +291,9 @@ pub(super) async fn open_adapter(
         Ok(opened) => opened,
         Err(e) => return Err(AdapterFailure::Failed(format!("{name} device: {e}"))),
     };
+    if info.backend == wgpu::Backend::Vulkan {
+        horizon_hdr::vulkan_interop::record_granted_from_device(&device);
+    }
     let device_lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let lost = device_lost.clone();
     device.set_device_lost_callback(move |reason, message| {

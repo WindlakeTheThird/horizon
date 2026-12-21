@@ -83,23 +83,40 @@ impl Game<'_> {
         if !host.hub.recording() {
             return;
         }
-        let (tolerance, blatant_speed) =
+        if !host.hub.anticheat_has_budget() {
+            host.hub.anticheat_note_budget_skip();
+            return;
+        }
+        let jitter_ms = host.hub.guest(conn).map_or(0, |g| g.jitter_ms);
+        let (tolerance, blatant_speed, skip_jitter) =
             host.hub
                 .anticheat
                 .as_deref()
-                .map_or((f64::INFINITY, f64::INFINITY), |ac| {
+                .map_or((f64::INFINITY, f64::INFINITY, false), |ac| {
+                    let skip = ac.config.jitter.should_skip(jitter_ms);
                     let tol = if ac.config.runs(horizon_anticheat::Check::Prediction) {
-                        ac.config.prediction.tolerance
+                        let base = ac.config.prediction.tolerance
+                            + (f64::from(jitter_ms) / 100.0)
+                                * ac.config.prediction.jitter_tolerance_blocks;
+                        base * ac.config.jitter.tolerance_scale(jitter_ms)
                     } else {
                         f64::INFINITY
                     };
                     let speed = if ac.config.runs(horizon_anticheat::Check::Blatant) {
-                        ac.config.blatant.speed
+                        ac.config.blatant.speed * ac.config.jitter.tolerance_scale(jitter_ms)
                     } else {
                         f64::INFINITY
                     };
-                    (tol, speed)
+                    (tol, speed, skip)
                 });
+        let (tolerance, blatant_speed) = if skip_jitter {
+            if let Some(ac) = host.hub.anticheat.as_deref_mut() {
+                ac.skips.unstable_jitter = ac.skips.unstable_jitter.saturating_add(1);
+            }
+            (f64::INFINITY, f64::INFINITY)
+        } else {
+            (tolerance, blatant_speed)
+        };
         // What the log says of it: the item and the server's ticks of the use.
         let mut using = host
             .play
@@ -145,6 +162,11 @@ impl Game<'_> {
         if let Some(recorder) = recorder.as_deref_mut() {
             recorder.heard_blocks(dim, &mut self.world);
         }
+        // `mob_suffocation`, from the fields themselves: the host is borrowed.
+        let suffocation = self
+            .world_tables
+            .as_ref()
+            .map_or_else(|| self.res.suffocation(), |t| &t.suffocation);
         let over = host
             .hub
             .update_guest(conn, |g| {
@@ -181,7 +203,7 @@ impl Game<'_> {
                 }
                 let run = |body: &mut PlayerMotion, keys, sprinting| {
                     // Game.sync_player_body's part that depends on the blocks.
-                    body.nudge = super::closest_space_nudge(body, &self.world, self.res.facts());
+                    body.nudge = super::closest_space_nudge(body, &self.world, suffocation);
                     MotionWorld {
                         entities: &[],
                         player: body,
@@ -255,6 +277,7 @@ impl Game<'_> {
         let Some(over) = over else {
             return;
         };
+        host.hub.anticheat_record_replay_ticks(over.ticks.max(1));
         if excused {
             let _ = host.hub.update_guest(conn, |g| {
                 if let Some(replay) = g.replay.as_deref_mut() {
@@ -396,8 +419,7 @@ impl Game<'_> {
                 }
             })
             .filter(|stack| {
-                &*stack.item == "minecraft:trident"
-                    && stack.damage < self.trident_max_damage(stack).saturating_sub(1)
+                &*stack.item == "minecraft:trident" && !self.trident_next_damage_will_break(stack)
             })
             .map_or(0, |stack| stack.enchantment_level("minecraft:riptide"));
         let wet = level > 0 && self.guest_may_be_wet(conn);
@@ -437,7 +459,7 @@ impl Game<'_> {
             .and_then(|host| host.hub.guest(conn))
             .filter(|g| charge.wet && g.vehicle.is_none())
             .and_then(|g| Self::charged_trident(g, &charge))
-            .filter(|stack| stack.damage < self.trident_max_damage(stack).saturating_sub(1))
+            .filter(|stack| !self.trident_next_damage_will_break(stack))
             .map_or(0, |stack| stack.enchantment_level("minecraft:riptide"));
         if level == 0 || !self.guest_may_be_wet(conn) {
             return;

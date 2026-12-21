@@ -57,7 +57,9 @@ pub trait EffectsClientHost {
     /// (`SimpleSoundInstance.forUI`); `SoundPlay::at` at a position in the client's level,
     /// fading with distance (`volume` past 1 carries farther, 16 blocks times the volume), as
     /// thunder heard after the flash or a blast heard when its shock wave arrives. Its
-    /// `SoundRef` follows and controls this play: `state`, `stop`, `fade` and `set_pitch`. None, with nothing
+    /// `SoundRef` follows and controls this play: `state`, `stop`, `fade` and `set_pitch`.
+    /// `sound.effects` sets per-sound gain, filtering and shared reverb sends from the first
+    /// buffer (validated with `SoundEffects::valid`). None, with nothing
     /// played, on a server or for a value out of range; an event the resources don't have plays
     /// nothing, as vanilla's, and its handle reads `Stopped` once the update has tried it.
     #[access(ClientSetup)]
@@ -135,6 +137,19 @@ pub trait EffectsClientHost {
     #[access(WorldOnly)]
     fn add_particle(&mut self, options: &ParticleOptions, at: [f64; 3], velocity: [f64; 3])
     -> bool;
+    /// Side: client.
+    /// `add_particle` for a mod's own particle type (`options` names it) with four numbers of
+    /// its own: a provider reads them as `ModParticle::state` when the particle spawns. False
+    /// for a type that is not a mod's, and for a non-finite number, as for what `add_particle`
+    /// refuses.
+    #[access(WorldOnly)]
+    fn add_particle_data(
+        &mut self,
+        options: &ParticleOptions,
+        data: [f32; 4],
+        at: [f64; 3],
+        velocity: [f64; 3],
+    ) -> bool;
     /// Side: client.
     /// `ClientLevel.createFireworks`: draws a firework's explosions in this client's world as a
     /// bursting rocket draws them (`FireworkParticles.Starter`): each explosion's shape, colours,

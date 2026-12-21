@@ -8,8 +8,10 @@ use horizon_client_core::{
 };
 use horizon_items::{banner_layer::BannerLayer, items::ItemStack};
 mod mod_models;
+mod published_shapes;
 pub use mod_api::item::containers::{ModContainer, ModEnergyBuffer, ModFluidTanks};
 pub use mod_models::{ModBlockEntity, ModBlockEntityFields, ModRevision};
+pub use published_shapes::{MAX_BOXES, PublishedShapes, SHAPES_KEY, ShapesRefusal};
 use std::{collections::HashMap, sync::Arc};
 use {
     horizon_core::nbt::{Compound, Tag},
@@ -297,6 +299,10 @@ pub struct Jukebox {
     /// A clock a save brought back, not playing yet: `setSongWithoutPlaying`
     /// keeps the song and its clock without the sound's level event 1010.
     pub loaded_clock: bool,
+    /// The slot in the playlist container above the last queued disc came
+    /// from (26.4 jukebox playlists). Not saved: a reload starts from the
+    /// container's first slot.
+    pub playlist_slot: Option<usize>,
 }
 impl Jukebox {
     /// `JukeboxBlockEntity.getTheItem`: the disc it holds.

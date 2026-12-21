@@ -119,12 +119,28 @@ fn alpha_float(p: [u8; 4]) -> f32 {
 /// subsampled 4x4 per texel) whose scaled alpha passes `alpha_ref`.
 fn alpha_test_coverage(image: &Image, alpha_ref: f32, alpha_scale: f32) -> f32 {
     let (width, height) = (image.width as i32, image.height as i32);
+    // Each texel's scaled alpha, computed once: the bilinear taps below read
+    // every interior texel four times.
+    let alphas: Vec<f32> = image
+        .pixels
+        .iter()
+        .map(|p| (alpha_float(*p) * alpha_scale).clamp(0.0, 1.0))
+        .collect();
+    let row = |y: i32| &alphas[y as usize * image.width as usize..];
     let mut coverage = 0.0f32;
-    let a =
-        |x: i32, y: i32| (alpha_float(image.get(x as u32, y as u32)) * alpha_scale).clamp(0.0, 1.0);
     for y in 0..height - 1 {
+        let (top, bottom) = (row(y), row(y + 1));
         for x in 0..width - 1 {
-            let (a00, a10, a01, a11) = (a(x, y), a(x + 1, y), a(x, y + 1), a(x + 1, y + 1));
+            let xu = x as usize;
+            let (a00, a10, a01, a11) = (top[xu], top[xu + 1], bottom[xu], bottom[xu + 1]);
+            // Skip uniform 2x2 cells that are entirely above or at/below `alpha_ref`.
+            if a00.min(a10).min(a01).min(a11) > alpha_ref {
+                coverage += 1.0;
+                continue;
+            }
+            if a00.max(a10).max(a01).max(a11) <= alpha_ref {
+                continue;
+            }
             let mut texel = 0.0f32;
             for sy in 0..4 {
                 let fy = (sy as f32 + 0.5) / 4.0;
@@ -298,6 +314,57 @@ pub fn generate(base: Image, levels: u32, settings: Settings) -> Vec<Image> {
     generate_native(base, levels, settings)
 }
 
+/// The base level and `levels` mean reductions of a square power-of-two image,
+/// written straight into `out` (exactly the chain's bytes, level by level)
+/// without the per-level `Image`s [`generate`] builds. `false` when
+/// [`generate`] would enlarge from the native size or use a cutout strategy,
+/// so the caller keeps using it; nothing is written then.
+pub(crate) fn generate_mean_into(
+    pixels: &[u8],
+    size: u32,
+    levels: u32,
+    settings: Settings,
+    out: &mut [u8],
+) -> bool {
+    let native = settings.native_size;
+    if !size.is_power_of_two() || (native.is_power_of_two() && native < size) {
+        return false;
+    }
+    let strategy = match settings.strategy {
+        Strategy::Auto if settings.has_transparent => Strategy::Cutout,
+        Strategy::Auto => Strategy::Mean,
+        strategy => strategy,
+    };
+    if strategy != Strategy::Mean {
+        return false;
+    }
+    let layer_bytes = (size * size * 4) as usize;
+    let chain_bytes: usize = (0..=levels).map(|level| layer_bytes >> (2 * level)).sum();
+    if pixels.len() < layer_bytes || out.len() != chain_bytes {
+        return false;
+    }
+    out[..layer_bytes].copy_from_slice(&pixels[..layer_bytes]);
+    let (mut src_side, mut src_offset) = (size as usize, 0usize);
+    for _ in 0..levels {
+        let dst_side = src_side / 2;
+        let src_bytes = src_side * src_side * 4;
+        let dst_bytes = dst_side * dst_side * 4;
+        let (src, dst) =
+            out[src_offset..src_offset + src_bytes + dst_bytes].split_at_mut(src_bytes);
+        let src = src.as_chunks::<4>().0;
+        let dst = dst.as_chunks_mut::<4>().0;
+        for y in 0..dst_side {
+            for x in 0..dst_side {
+                let at = |dx: usize, dy: usize| src[(2 * y + dy) * src_side + 2 * x + dx];
+                dst[y * dst_side + x] = mean_linear([at(0, 0), at(1, 0), at(0, 1), at(1, 1)]);
+            }
+        }
+        src_offset += src_bytes;
+        src_side = dst_side;
+    }
+    true
+}
+
 fn generate_native(mut base: Image, levels: u32, settings: Settings) -> Vec<Image> {
     let Settings {
         strategy,
@@ -469,6 +536,63 @@ mod dither_tests {
             let passing = level.pixels.iter().filter(|p| p[3] >= 128).count() as f32;
             let coverage = passing / level.pixels.len() as f32;
             assert!((0.15..0.35).contains(&coverage), "{coverage}");
+        }
+    }
+
+    #[test]
+    fn alpha_test_coverage_early_out_matches_4x4_reference() {
+        fn reference(image: &Image, alpha_ref: f32, alpha_scale: f32) -> f32 {
+            let (width, height) = (image.width as usize, image.height as usize);
+            let mut coverage = 0.0f32;
+            for y in 0..height - 1 {
+                for x in 0..width - 1 {
+                    let a = |px: usize, py: usize| {
+                        (alpha_float(image.pixels[py * width + px]) * alpha_scale).clamp(0.0, 1.0)
+                    };
+                    let (a00, a10, a01, a11) = (a(x, y), a(x + 1, y), a(x, y + 1), a(x + 1, y + 1));
+                    let mut texel = 0.0f32;
+                    for sy in 0..4 {
+                        let fy = (sy as f32 + 0.5) / 4.0;
+                        for sx in 0..4 {
+                            let fx = (sx as f32 + 0.5) / 4.0;
+                            let alpha = a00 * (1.0 - fx) * (1.0 - fy)
+                                + a10 * fx * (1.0 - fy)
+                                + a01 * (1.0 - fx) * fy
+                                + a11 * fx * fy;
+                            if alpha > alpha_ref {
+                                texel += 1.0;
+                            }
+                        }
+                    }
+                    coverage += texel / 16.0;
+                }
+            }
+            coverage / ((width - 1) * (height - 1)) as f32
+        }
+
+        // Uniform above (255), uniform below (0), and threshold-crossing (0/255, 80/180) cells.
+        let image = Image {
+            width: 4,
+            height: 2,
+            pixels: vec![
+                [0, 0, 0, 255],
+                [0, 0, 0, 255],
+                [0, 0, 0, 0],
+                [0, 0, 0, 0],
+                [0, 0, 0, 255],
+                [0, 0, 0, 255],
+                [0, 0, 0, 80],
+                [0, 0, 0, 180],
+            ],
+        };
+        for alpha_ref in [0.3f32, 0.5f32] {
+            for scale in [0.5f32, 1.0, 1.5, 2.0] {
+                assert_eq!(
+                    alpha_test_coverage(&image, alpha_ref, scale),
+                    reference(&image, alpha_ref, scale),
+                    "alpha_ref={alpha_ref} scale={scale}"
+                );
+            }
         }
     }
 }

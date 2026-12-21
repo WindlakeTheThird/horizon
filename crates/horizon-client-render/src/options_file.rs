@@ -1,4 +1,4 @@
-//! `options.txt` exactly as `Options.load`/`Options.save` handle it in 26.3:
+//! `options.txt` exactly as `Options.load`/`Options.save` handle it in 26.4:
 //! the processing order, per-option codecs and validation (`OptionInstance`),
 //! plain fields, key mappings, sound volumes and model parts. Typed access for
 //! the game lives in `settings`.
@@ -143,6 +143,7 @@ static TABLE: LazyLock<Vec<Def>> = LazyLock::new(|| {
         u("glintSpeed", 0.5),
         u("glintStrength", 0.75),
         n("preferredGraphicsBackend", GRAPHICS_BACKEND, 0),
+        b("preferDXGIPresent", false),
         n("graphicsPreset", GRAPHICS_PRESET, 1),
         id("prioritizeChunkUpdates", 3, 0),
         b("fullscreen", false),
@@ -154,6 +155,7 @@ static TABLE: LazyLock<Vec<Def>> = LazyLock::new(|| {
         i("maxAnisotropyBit", 1, 3, 2),
         id("textureFiltering", 3, 0),
         def("maxFps", O(FrameLimit), V::Int(120)),
+        b("improvedFog", true),
         b("improvedTransparency", false),
         n("inactivityFpsLimit", INACTIVITY, 1),
         i("mipmapLevels", 0, 4, 4),
@@ -190,6 +192,7 @@ static TABLE: LazyLock<Vec<Def>> = LazyLock::new(|| {
         b("darkMojangStudiosBackground", false),
         b("hideLightningFlashes", false),
         b("hideSplashTexts", false),
+        b("horizonAllowModScreenReplacement", true),
         u("mouseSensitivity", 0.5),
         u("damageTiltStrength", 1.0),
         b("highContrast", false),
@@ -386,6 +389,21 @@ impl Spec {
             (Spec::Clouds, V::Int(x)) => (0..3).contains(x).then(|| v.clone()),
             (Spec::AnyStr, V::Str(_)) => Some(v.clone()),
             _ => None,
+        }
+    }
+
+    /// Whether a raw input is inside the option's effective bounds, before
+    /// `validate` snaps it to a step. A value outside them is refused instead
+    /// of silently clamped (e.g. `maxFps` 261 or a negative GUI scale).
+    fn accepts_raw(self, v: &V) -> bool {
+        match (self, v) {
+            (Spec::LazyInt(lo), V::Int(x)) => *x >= lo,
+            (Spec::Scaled(.., lo, hi), V::Double(x)) => double_range(*x, lo, hi).is_some(),
+            (Spec::FrameLimit, V::Int(x)) => (10..=260).contains(x),
+            (Spec::WheelSensitivity, V::Double(x)) => {
+                double_range(*x, log_mouse(-200), log_mouse(100)).is_some()
+            }
+            _ => self.validate(v).is_some(),
         }
     }
 
@@ -838,7 +856,12 @@ impl OptionsFile {
             }
         };
         self.values[i] = match d.kind {
-            Kind::Option(spec) => spec.validate(&candidate).ok_or_else(refused)?,
+            Kind::Option(spec) => {
+                if !spec.accepts_raw(&candidate) {
+                    return Err(refused());
+                }
+                spec.validate(&candidate).ok_or_else(refused)?
+            }
             _ => candidate,
         };
         Ok(())

@@ -14,7 +14,8 @@ player list, as vanilla's client does.
 Two servers, each run on vanilla then on Horizon:
 - offline mode (enforce-secure-profile is then off): signed chat with the
   last-seen window and the signature cache, unsigned chat beside it, /say,
-  /me and /msg with signed and unsigned arguments, a signed argument under
+  /me, /msg and /teammsg with signed and unsigned arguments, pack chat types,
+  a signed argument under
   the wrong name, a forged signature and the broken chain after it, and an
   acknowledgement past the window;
 - online mode with enforce-secure-profile: the status and the login packet
@@ -168,7 +169,7 @@ def status(port):
                 return value
     with socket.create_connection(('127.0.0.1', port), timeout=10) as s:
         host = b'127.0.0.1'
-        s.sendall(packet(b'\x00' + lab.varint(777) + lab.varint(len(host)) + host + port.to_bytes(2, 'big') + b'\x01'))
+        s.sendall(packet(b'\x00' + lab.varint(lab.version_info()['protocol_version']) + lab.varint(len(host)) + host + port.to_bytes(2, 'big') + b'\x01'))
         s.sendall(packet(b'\x00'))
         length = read_varint(s)
         data = b''
@@ -200,9 +201,33 @@ def chat_lines(lines):
         if HORIZON_ONLY_CHAT_GUARD_WARNING in line:
             continue
         if m := CHAT_LINE.match(line):
+            # Horizon's startup notice that no chat_guard mod is installed matches CHAT_LINE
+            # only through its "[chat_filter] " wording; it is Horizon's own notice, not a
+            # chat log line vanilla has, so it is left out like the kicked-reason wording.
+            if "Horizon's own filter moved to the chat_guard" in m.group(2):
+                continue
             text = re.sub(r'/127\.0\.0\.1:\d+', '/127.0.0.1:_', m.group(2))
             out.append(f'[{m.group(1).rsplit("/", 1)[-1]}] {text}')
     return out
+
+
+def install_chat_types(directory):
+    """Override both team decorations and append a namespaced type after the
+    built-ins (the test client's play codec uses the vanilla holder order)."""
+    pack = directory / 'world/datapacks/chat'
+    pack.mkdir(parents=True)
+    (pack / 'pack.mcmeta').write_text(json.dumps({'pack': {
+        'description': 'Chat types', 'min_format': [121, 0], 'max_format': [121, 0]}}))
+    for namespace, name, key, params in [
+            ('minecraft', 'team_msg_command_incoming', 'chat.type.announcement', ['target', 'content']),
+            ('minecraft', 'team_msg_command_outgoing', 'chat.type.emote', ['sender', 'content']),
+            ('test', 'z_custom', 'chat.type.text', ['content', 'sender'])]:
+        path = pack / 'data' / namespace / 'chat_type' / f'{name}.json'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({
+            'chat': {'translation_key': key, 'parameters': params,
+                     'style': {'italic': True, 'color': 'gold', 'text': 'ignored', 'extra': ['ignored']}},
+            'narration': {'translation_key': 'chat.type.text.narrate', 'parameters': ['sender', 'content']}}))
 
 
 def run_side(label, scenario, command, directory, client):
@@ -221,9 +246,16 @@ def run_side(label, scenario, command, directory, client):
     ops = [{'uuid': dashed(player_id(name, scenario)), 'name': name, 'level': 4, 'bypassesPlayerLimit': False}
            for name in ('Alice', 'Carol')]
     (directory / 'ops.json').write_text(json.dumps(ops, indent=2))
+    if scenario == 'offline':
+        install_chat_types(directory)
     server = Server(command, directory, f'{label}-{scenario}')
     try:
         server.wait_for(r'Done \(', timeout=600)
+        if scenario == 'offline':
+            server.console('team add red')
+            server.console('team join red Alice')
+            server.console('team join red Bob')
+            server.wait_for(r'Bob.*red', timeout=30)
         # A server can drop a ping in its first moments (the network thread still starting): try again.
         for attempt in range(5):
             try:
@@ -311,7 +343,8 @@ def main():
         schema=1, minecraft=lock['minecraft']['version'], platform=platform.platform(),
         java=subprocess.check_output(['java', '--version'], text=True).splitlines()[0],
         scope='Secure chat against vanilla\'s dedicated server: chat sessions validated against mock services keys, '
-              'signed chat with last seen and the signature cache, unsigned chat, /say /me /msg with signed and '
+              'signed chat with last seen and the signature cache, unsigned chat, pack chat types, '
+              '/say /me /msg /teammsg with signed and '
               'unsigned arguments, mismatched and forged signatures, the broken chain, a bad acknowledgement; '
               'enforce-secure-profile in online mode (status, login, refusals, a borrowed key); the chat log lines.'))
     print('secure chat: transcripts and chat log lines identical')

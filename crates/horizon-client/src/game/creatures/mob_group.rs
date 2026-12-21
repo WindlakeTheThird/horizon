@@ -15,7 +15,7 @@ pub(super) struct Shared<'a> {
     pub uuid: Option<[i32; 4]>,
     pub level_id: &'static str,
     /// The blocks whose collision changed since the last tick: mobs re-path around them.
-    pub path_changes: &'a [[i32; 3]],
+    pub path_changes: &'a [([i32; 3], i64)],
     /// The guests' entity ids by connection, for the shulker bullets fired at the guest a mob
     /// sees.
     pub guest_ids: &'a [(u32, u32)],
@@ -271,7 +271,8 @@ impl<M: MobSlot> Group<M> {
         }
         let m = self.mobs[i].mob();
         let bound = self.bindings.get(&m.id).copied();
-        let conn = super::super::lan_mobs::player_for(m, self.player.as_ref(), &self.guests, bound);
+        let (conn, _) =
+            super::super::lan_mobs::player_for(m, self.player.as_ref(), &self.guests, bound);
         match conn {
             Some(conn) => self.bindings.insert(m.id, conn),
             None => self.bindings.remove(&m.id),
@@ -322,7 +323,6 @@ impl<M: MobSlot> Group<M> {
     ) {
         let m = self.mobs[i].mob_mut();
         horizon_client::mobs::apply_mob_pushes(m, &mut self.pushes);
-        horizon_client::mobs::blocks_changed(m, shared.path_changes);
         let from = self.events.len();
         // The guest's view is lent to the mob for its tick, not copied:
         // the tick only reads it (`&MobWorld`), and it goes back to the
@@ -352,8 +352,10 @@ impl<M: MobSlot> Group<M> {
             ..*base
         };
         w.controlling_player_movement = controlling_player_movement;
+        horizon_client::mobs::blocks_changed(m, &w, shared.path_changes);
         self.ticked.insert(self.mobs[i].mob().id);
-        let sampled = super::super::tick_profile::start_mob(&self.mobs[i].mob().kind);
+        let mob = self.mobs[i].mob();
+        let sampled = super::super::tick_profile::start_mob(&mob.kind, mob.position);
         // The level's stream is one for every lane: a turn that draws from it waits for the
         // turns before it. On its own stream it waits for none.
         let mut own = self.own_random.then(|| {

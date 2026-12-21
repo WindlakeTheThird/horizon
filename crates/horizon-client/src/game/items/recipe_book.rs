@@ -18,7 +18,9 @@ use horizon_client::{
     items::ItemStack,
     menu::place::{CraftScratch, PostPlace, Stacked},
     random_source,
-    recipe_book::{Book, BookType, ClientBook, Collection, Entry, GhostTarget, Tab},
+    recipe_book::{
+        Book, BookType, ClientBook, Collection, Entry, GhostTarget, RecipeBookView, Tab,
+    },
     recipe_book_screen::{
         self as screen, ButtonView, Call, Drawn, GhostView, ItemCall, OverlayRecipe, OverlayView,
         Screen as Layout, Search, TabView,
@@ -89,14 +91,17 @@ pub(super) struct RecipeUi {
     /// Single player: the station tables of the server this window runs,
     /// which its world's packs are part of (`Integrated::stations`).
     pub(super) integrated_stations: Option<std::sync::Arc<horizon_client::stations::StationData>>,
-    book: Option<Book>,
+    pub(in crate::game) book: Option<Book>,
     tab: Option<Tab>,
     pub(super) search: Option<EditBox>,
     page: usize,
     /// Ticks, for the ghost and button cycling (`RecipeBookComponent.time`).
     time: f32,
     ghost: Vec<Ghost>,
-    last_placed: Option<String>,
+    /// `lastPlacedRecipe`: the placed recipe's id and display id (the display
+    /// alone is the vanilla identity; the id keeps entries whose display is
+    /// not numbered yet distinct).
+    last_placed: Option<(String, i32)>,
     overlay: Option<Overlay>,
     /// A press landed in the search box, so a drag selects text in it.
     search_drag: bool,
@@ -114,8 +119,8 @@ pub(super) struct RecipeUi {
     /// made with them over its own (`Book::use_server_entries`).
     server_entries:
         std::collections::BTreeMap<i32, horizon_protocol::packets::recipes::RecipeBookEntry>,
-    /// The display a click last placed (`lastRecipe`), which Enter and Space
-    /// place again; slot clicks keep it.
+    /// The display a click last placed (`lastRecipe`), which Enter, Space and
+    /// the Repeat Recipe/Trade key place again; slot clicks keep it.
     last_clicked: Option<i32>,
     /// The server's checks of viewer transfers (`transfer_recipe_check`).
     checks: TransferChecks,
@@ -327,6 +332,13 @@ impl Game<'_> {
             s.reset_blink();
         }
     }
+    /// The keyboard focus left the search box: it lets go of the typing.
+    pub(super) fn recipe_search_blur(&mut self) {
+        if let Some(search) = self.recipe_ui.search.as_mut() {
+            search.focused = false;
+        }
+        self.recipe_ui.search_drag = false;
+    }
     /// Text typed (or one backspace) into the search box.
     pub(super) fn recipe_text(&mut self, text: Option<&str>, backspace: bool) {
         let Some(search) = self.recipe_ui.search.as_mut() else {
@@ -346,25 +358,32 @@ impl Game<'_> {
     }
     /// A key press while the search box has focus.
     pub(super) fn recipe_key(&mut self, event: &winit::event::KeyEvent) {
-        use winit::keyboard::PhysicalKey;
         if let Some(shortcut) = self.edit_shortcut(event) {
             self.recipe_shortcut(shortcut);
             return;
         }
-        let ctrl = self.has_control_down();
+        self.recipe_key_code(event.physical_key, event.text.as_deref());
+    }
+    /// `recipe_key`'s press on `physical_key` (`text`: what it types).
+    fn recipe_key_code(
+        &mut self,
+        physical_key: winit::keyboard::PhysicalKey,
+        text: Option<&str>,
+    ) {
+        use winit::keyboard::PhysicalKey;
+        // `EditBox.keyPressed` (the recipe book's search box): the word
+        // modifier is `hasControlDownWithQuirk`.
+        let ctrl = self.has_control_down_with_quirk();
         let shift = self.has_shift_down();
         let types_text = self.types_text();
         let Some(search) = self.recipe_ui.search.as_mut() else {
             return;
         };
-        let handled = match event.physical_key {
+        let handled = match physical_key {
             PhysicalKey::Code(code) => search.key(code, ctrl, shift),
             _ => false,
         };
-        if !handled
-            && types_text
-            && let Some(text) = &event.text
-        {
+        if !handled && types_text && let Some(text) = text {
             let text: String = text.chars().filter(|c| !c.is_control()).collect();
             search.insert_text(&text);
         }
@@ -432,9 +451,12 @@ impl Game<'_> {
     }
     /// The items the book counts (`RecipeBookComponent.updateStackedContents`):
     /// the inventory and the menu's crafting slots, as the menu engine counts them.
-    fn book_available(&mut self, _book: BookType) -> Stacked {
-        if self.remote.is_some() {
-            // A server's menu: the slots it last sent, counted the same way.
+    fn book_available(&mut self, book: BookType) -> Stacked {
+        if self.remote.is_some() && book == BookType::Crafting {
+            // A server's crafting or inventory menu: the slots it last sent,
+            // counted the same way. A server's furnace menu has a furnace
+            // container (and so a furnace book), so it falls through to
+            // `menu_session`, which counts its 300+ slots instead.
             use horizon_client::menu::{Env, Kind, Menu};
             let table = self.craft_size == 3;
             let grid: Vec<_> = (0..self.craft_size * self.craft_size)
@@ -518,6 +540,9 @@ impl Game<'_> {
         }
         ui.client_known = Some(known.clone());
         ui.client_version += 1;
+        // Local changes reach mods where the client book catches up, once per
+        // sync that changed it.
+        self.recipe_book_changed_now();
     }
     /// Every entry of the book, in its order (`native_recipes`).
     pub(super) fn recipe_book_entries(&mut self) -> Vec<Entry> {
@@ -837,7 +862,7 @@ impl Game<'_> {
     fn swap_index(&self) -> usize {
         (self.recipe_ui.time / SWAP_TICKS).floor() as usize
     }
-    fn batch_for_size(&self) -> Option<HudBatch> {
+    pub(super) fn batch_for_size(&self) -> Option<HudBatch> {
         #[cfg(test)]
         if let Some(size) = self.recipe_ui.test_viewport {
             return Some(HudBatch::new(size, self.settings.gui_scale_inputs()));
@@ -864,7 +889,7 @@ impl Game<'_> {
             return false;
         };
         self.ensure_book();
-        let cursor = self.cursor;
+        let cursor = self.cursor.input();
         let (ox, _) = self.inventory_origin(&batch);
         // Clicking a crafting slot drops the ghost recipe (`slotClicked`).
         if let Some(slot) = self.slot_at(&batch, cursor.0, cursor.1)
@@ -907,10 +932,11 @@ impl Game<'_> {
                 let y = overlay.y + 5.0 + 25.0 * (n / maxrow) as f32;
                 if !right && inside(cursor, x, y, 24.0, 24.0) {
                     let shift = self.shift_down();
-                    if self.try_place(*entry, shift) {
-                        self.remember_click(*entry);
-                        self.close_narrow_book(book_type, &batch);
+                    if !self.try_place(*entry, shift) {
+                        return false;
                     }
+                    self.remember_click(*entry);
+                    self.close_narrow_book(book_type, &batch);
                     return true;
                 }
             }
@@ -951,10 +977,11 @@ impl Game<'_> {
                 let step = self.swap_index();
                 let (entry, _) = button.entries[step % button.entries.len()];
                 let shift = self.shift_down();
-                if self.try_place(entry, shift) {
-                    self.remember_click(entry);
-                    self.close_narrow_book(book_type, &batch);
+                if !self.try_place(entry, shift) {
+                    return false;
                 }
+                self.remember_click(entry);
+                self.close_narrow_book(book_type, &batch);
             }
             return true;
         }
@@ -1012,12 +1039,61 @@ impl Game<'_> {
             .and_then(|b| b.entries.get(entry))
             .map(|e| e.display_id);
     }
-    /// `RecipeBookComponent.keyPressed`: Enter or Space (`isSelection`) places
+    /// Whether `key` is the Repeat Recipe/Trade binding (`key.repeatRecipeOrTrade`,
+    /// R by default): it repeats the last placed recipe, and the focused trade.
+    pub(super) fn repeat_recipe_trade(&self, key: winit::keyboard::KeyCode) -> bool {
+        horizon_client::keybinds::key_name(key)
+            .is_some_and(|name| self.settings.keys.get("key.repeatRecipeOrTrade") == name)
+    }
+    /// Ctrl+Enter consumes a focused recipe button, as right-click does.
+    /// Only buttons with alternatives open the selection overlay.
+    pub(super) fn recipe_book_ctrl_enter(
+        &mut self,
+        focus: horizon_client::widgets::Target,
+    ) -> bool {
+        if !self.has_control_down() || self.recipe_ui.overlay.is_some() {
+            return false;
+        }
+        let Some(book_type) = self.active_book() else {
+            return false;
+        };
+        if !self.book_open(book_type) || self.spectator() || self.recipe_search_focused() {
+            return false;
+        }
+        let Some(batch) = self.batch_for_size() else {
+            return false;
+        };
+        self.refresh_book_view(book_type);
+        let (xo, yo) = self.book_origin(&batch);
+        let first = self.recipe_ui.page * 20;
+        for n in 0..20 {
+            let (x, y) = Self::button_pos(xo, yo, n);
+            if !focus
+                .rect
+                .iter()
+                .zip([x, y, 25.0, 25.0])
+                .all(|(a, b)| (a - b).abs() < 0.5)
+            {
+                continue;
+            }
+            let Some(button) = self.recipe_ui.view.buttons.get(first + n).cloned() else {
+                return false;
+            };
+            if button.entries.len() <= 1 {
+                return true;
+            }
+            self.open_overlay(&button, x, y, xo, yo);
+            return true;
+        }
+        false
+    }
+    /// `RecipeBookComponent.keyPressed`: the Repeat Recipe/Trade key (26.4) places
     /// the recipe clicked last again, key repeats included, as many as fit
     /// with Shift. The focused search box takes the key first.
     pub(super) fn recipe_book_key(&mut self, key: winit::keyboard::KeyCode) -> bool {
-        use winit::keyboard::KeyCode;
-        if !matches!(key, KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space) {
+        // 26.4 moved the repeat off Space and Enter onto its own key (R by default);
+        // a focused recipe button still takes Space and Enter as any button does.
+        if !self.repeat_recipe_trade(key) {
             return false;
         }
         let Some(book_type) = self.active_book() else {
@@ -1052,7 +1128,7 @@ impl Game<'_> {
         {
             return;
         }
-        let x = self.cursor.0;
+        let x = self.cursor.input().0;
         if let Some(search) = self.recipe_ui.search.as_mut()
             && search.focused
         {
@@ -1118,7 +1194,7 @@ impl Game<'_> {
         if !self.book_open(book_type) || self.spectator() {
             return None;
         }
-        let cursor = self.cursor;
+        let cursor = self.cursor.input();
         if let Some(overlay) = &self.recipe_ui.overlay {
             let maxrow = if overlay.entries.len() <= 16 { 4 } else { 5 };
             return overlay.entries.iter().enumerate().find_map(|(n, e)| {
@@ -1148,7 +1224,7 @@ impl Game<'_> {
         let first = self.recipe_ui.page * 20;
         (0..20).any(|n| {
             let (x, y) = Self::button_pos(xo, yo, n);
-            inside(self.cursor, x, y, 25.0, 25.0)
+            inside(self.cursor.input(), x, y, 25.0, 25.0)
                 && self
                     .recipe_ui
                     .view
@@ -1161,45 +1237,17 @@ impl Game<'_> {
     pub(super) fn recipe_book_under_pointer(&self) -> bool {
         self.recipe_book_targets().iter().any(|t| {
             let [x, y, w, h] = t.rect;
-            inside(self.cursor, x, y, w, h)
+            inside(self.cursor.input(), x, y, w, h)
         })
     }
-    /// Whether the crafting book's entry can be crafted from what the menu holds now.
-    pub(super) fn recipe_craftable(&mut self, entry_index: usize) -> bool {
-        let available = self.book_available(BookType::Crafting);
-        self.recipe_ui.book.as_ref().is_some_and(|book| {
-            book.entries
-                .get(entry_index)
-                .is_some_and(|entry| book.can_craft(entry, &available))
-        })
+    /// The stock the open menu offers the book's craftable test.
+    pub(super) fn pad_recipe_stock(&mut self) -> Stacked {
+        self.book_available(BookType::Crafting)
     }
-    /// The crafting book's entry by what a rebuilt book keeps of it (`pad_craft::RecipeKey`).
-    pub(super) fn recipe_stable_key(
-        &self,
-        entry_index: usize,
-    ) -> Option<super::pad_craft::RecipeKey> {
-        let entry = self.recipe_ui.book.as_ref()?.entries.get(entry_index)?;
-        Some(super::pad_craft::RecipeKey {
-            id: entry.id.clone(),
-            display: entry.display_id,
-        })
-    }
-    /// Where the crafting book holds the recipe now: none once the book has it no more.
-    pub(super) fn recipe_entry_index(&self, key: &super::pad_craft::RecipeKey) -> Option<usize> {
-        self.recipe_ui
-            .book
-            .as_ref()?
-            .entries
-            .iter()
-            .position(|e| e.id == key.id && e.display_id == key.display)
-    }
-    /// What the crafting book's entry makes: none when the book has no such entry.
-    pub(super) fn recipe_results(&self, entry_index: usize) -> &[ItemStack] {
-        self.recipe_ui
-            .book
-            .as_ref()
-            .and_then(|book| book.entries.get(entry_index))
-            .map_or(&[], Entry::results)
+    /// The recipe book as the pad reads it: its entries by stable key and what each makes; with
+    /// `pad_recipe_stock`, also what the menu can make.
+    pub(super) fn pad_recipe_view(&self) -> RecipeBookView<'_> {
+        RecipeBookView::new(self.recipe_ui.book.as_ref())
     }
     /// Places one set of the crafting book's entry, as a click on its button places it.
     pub(super) fn recipe_place_once(&mut self, entry_index: usize) {
@@ -1208,7 +1256,7 @@ impl Game<'_> {
             .book
             .as_ref()
             .and_then(|b| b.entries.get(entry_index))
-            .map(|e| e.id.clone());
+            .map(|e| (e.id.clone(), e.display_id));
         self.recipe_ui.ghost.clear();
         self.recipe_ui.overlay = None;
         self.place_book_recipe(BookType::Crafting, entry_index, false);
@@ -1301,7 +1349,7 @@ impl Game<'_> {
         let selected = self.recipe_ui.tab.unwrap_or(Tab::Search);
         let hovered = tabs.iter().position(|t| *t == selected).is_some_and(|n| {
             let (x, y) = self.tab_pos(xo, yo, n);
-            inside(self.cursor, x, y, 35.0, 27.0)
+            inside(self.cursor.input(), x, y, 35.0, 27.0)
         });
         Some((true, hovered))
     }
@@ -1341,6 +1389,11 @@ impl Game<'_> {
     /// screen, while it covers a narrow menu; a wide window's Escape reaches
     /// the container.
     pub(super) fn recipe_book_escape(&mut self) -> bool {
+        // The alternatives overlay takes Escape first, as a click outside it does.
+        if self.recipe_ui.overlay.is_some() {
+            self.recipe_ui.overlay = None;
+            return true;
+        }
         let Some(book_type) = self.active_book() else {
             return false;
         };
@@ -1353,20 +1406,39 @@ impl Game<'_> {
         self.close_narrow_book(book_type, &batch);
         true
     }
+    /// Whether the alternatives overlay is open.
+    pub(super) fn recipe_overlay_open(&self) -> bool {
+        self.recipe_ui.overlay.is_some()
+    }
+    /// Close the alternatives overlay (Tab or Escape, as a click outside it does).
+    pub(super) fn close_recipe_overlay(&mut self) {
+        self.recipe_ui.overlay = None;
+    }
     /// `RecipeBookComponent.tryPlaceRecipe`: false when the click is refused.
+    /// A recipe that cannot be crafted any more is refused when it is the one
+    /// last placed (`!isCraftable && recipe == lastPlacedRecipe`): nothing is
+    /// placed or sent, and the caller leaves the click (and a narrow book)
+    /// alone. Craftable is the view's own test (`selected && canCraft`).
     fn try_place(&mut self, entry_index: usize, use_max: bool) -> bool {
         let Some(book_type) = self.active_book() else {
             return false;
         };
-        let Some(id) = self
-            .recipe_ui
-            .book
-            .as_ref()
-            .and_then(|b| b.entries.get(entry_index))
-            .map(|e| e.id.clone())
-        else {
+        let available = self.book_available(book_type);
+        let (gw, gh) = self.book_grid();
+        let Some((id, craftable)) = self.recipe_ui.book.as_ref().and_then(|b| {
+            b.entries.get(entry_index).map(|e| {
+                (
+                    (e.id.clone(), e.display_id),
+                    (book_type != BookType::Crafting || e.fits(gw, gh))
+                        && b.can_craft(e, &available),
+                )
+            })
+        }) else {
             return false;
         };
+        if !craftable && self.recipe_ui.last_placed.as_ref() == Some(&id) {
+            return false;
+        }
         self.recipe_ui.last_placed = Some(id);
         self.recipe_ui.ghost.clear();
         self.place_book_recipe(book_type, entry_index, use_max);
@@ -1756,6 +1828,11 @@ impl Game<'_> {
             return;
         };
         if self.remote.is_some() {
+            // No server number for this entry yet: a vanilla client sends
+            // no placement it cannot name (#21435).
+            if entry.display_id < 0 {
+                return;
+            }
             // The server places it and answers with the slots, or a ghost.
             let container = self.remote_menu_id();
             self.send(horizon_protocol::packets::play::Serverbound::PlaceRecipe(
@@ -1839,7 +1916,12 @@ impl Game<'_> {
             self.server_entries_over(&mut book, p.entries.iter());
             self.recipe_ui.book = Some(book);
         }
+        // A replacing packet cleared the book above: rebuild it now, so
+        // remote crafting prediction reads the confirmed set instead of
+        // the empty fallback until the book panel next opens (#21435).
+        self.ensure_book();
         self.recipe_toast(&toast);
+        self.recipe_book_changed_now();
     }
     /// ClientboundRecipeBookRemovePacket.
     pub(super) fn remote_recipe_book_remove(
@@ -1854,6 +1936,7 @@ impl Game<'_> {
             }
         }
         self.recipe_ui.client_version += 1;
+        self.recipe_book_changed_now();
     }
     /// ClientboundRecipeBookSettingsPacket: each book's open and filter flags.
     pub(super) fn remote_recipe_book_settings(
@@ -1879,10 +1962,18 @@ impl Game<'_> {
         if p.container != open {
             return;
         }
-        let entry = self.recipe_ui.last_placed.as_ref().and_then(|id| {
-            let book = self.recipe_ui.book.as_ref()?;
-            book.entry(id).cloned()
-        });
+        let entry = self
+            .recipe_ui
+            .last_placed
+            .as_ref()
+            .and_then(|(id, display)| {
+                let book = self.recipe_ui.book.as_ref()?;
+                book.entries
+                    .iter()
+                    .find(|e| &e.id == id && (*display < 0 || e.display_id == *display))
+                    .or_else(|| book.entry(id))
+                    .cloned()
+            });
         if let Some(entry) = entry {
             self.recipe_ui.ghost.clear();
             self.fill_ghost(book_type, &entry);
@@ -1933,7 +2024,7 @@ impl Game<'_> {
             self.recipe_ui.time += self.clock.game_time_delta_ticks();
         }
         let (ox, _) = self.inventory_origin(batch);
-        let cursor = self.cursor;
+        let cursor = self.cursor.pixel();
         let (bx, by) = self.book_button_pos(book_type, ox, batch);
         let hover = inside(cursor, bx, by, 20.0, 18.0);
         draw_book_button(batch, &self.gui.atlas, bx, by, hover);
@@ -1968,6 +2059,31 @@ impl Game<'_> {
         }
         let in_book = |n: Narratable, i: usize| n.key(key_of(&(group, i))).in_group(group);
         let ui = &self.recipe_ui;
+        if let Some(overlay) = &ui.overlay {
+            // The alternatives overlay takes the book's clicks and its
+            // narration: its entries, with their place and the hint that
+            // closes it.
+            if let Some(book) = ui.book.as_ref() {
+                let maxrow = if overlay.entries.len() <= 16 { 4 } else { 5 };
+                for (n, (entry, _)) in overlay.entries.iter().enumerate() {
+                    widgets::narratable(|| {
+                        let item = self.stack_hover_name(&book.entries[*entry].result);
+                        let x = overlay.x + 4.0 + 25.0 * (n % maxrow) as f32;
+                        let y = overlay.y + 5.0 + 25.0 * (n / maxrow) as f32;
+                        in_book(
+                            Narratable::recipe(item, false, [x, y, 24.0, 24.0])
+                                .recipe_grid(n % maxrow + 1, n / maxrow + 1)
+                                .hint(horizon_client::screen_narrator::translate(
+                                    "narration.recipe.overlay_hint",
+                                    &[],
+                                )),
+                            100 + n,
+                        )
+                    });
+                }
+            }
+            return;
+        }
         let first = ui.page * 20;
         let shown = ui.view.buttons.iter().skip(first).take(20);
         if let Some(book) = ui.book.as_ref() {
@@ -1983,7 +2099,8 @@ impl Game<'_> {
                     let item = self.stack_hover_name(&stack);
                     let (x, y) = Self::button_pos(xo, yo, n);
                     in_book(
-                        Narratable::recipe(item, b.entries.len() > 1, [x, y, 25.0, 25.0]),
+                        Narratable::recipe(item, b.entries.len() > 1, [x, y, 25.0, 25.0])
+                            .recipe_grid(n % 5 + 1, n / 5 + 1),
                         n,
                     )
                 });
@@ -2034,11 +2151,46 @@ impl Game<'_> {
         });
         for n in 0..ui.view.tabs.len() {
             let (x, y) = self.tab_pos(xo, yo, n);
+            let index = (n + 1).to_string();
+            let total = ui.view.tabs.len().to_string();
+            let pos = tr("narrator.position.tab", &[&index, &total]);
             widgets::narratable(|| {
                 Narratable::button("", [x, y, 35.0, 27.0], true)
+                    .hint(pos.clone())
                     .key(key_of(&(group, "tab", n)))
                     .in_group(group)
             });
+        }
+        // The page buttons narrate the current page.
+        let pages = ui.view.buttons.len().div_ceil(20);
+        if pages > 1 {
+            let current = (ui.page + 1).to_string();
+            let total = pages.to_string();
+            let here = tr("gui.recipebook.page", &[&current, &total]);
+            if ui.page > 0 {
+                widgets::narratable(|| {
+                    Narratable::button(
+                        tr("gui.recipebook.previous_page", &[]),
+                        [xo + 38.0, yo + 137.0, 12.0, 17.0],
+                        true,
+                    )
+                    .hint(here.clone())
+                    .key(key_of(&(group, "page_previous")))
+                    .in_group(group)
+                });
+            }
+            if ui.page + 1 < pages {
+                widgets::narratable(|| {
+                    Narratable::button(
+                        tr("gui.recipebook.next_page", &[]),
+                        [xo + 93.0, yo + 137.0, 12.0, 17.0],
+                        true,
+                    )
+                    .hint(here.clone())
+                    .key(key_of(&(group, "page_next")))
+                    .in_group(group)
+                });
+            }
         }
     }
     fn shift_down_or_ctrl(&self) -> bool {
@@ -2055,6 +2207,7 @@ impl Game<'_> {
             .recipe_ui
             .ghost
             .iter()
+            .filter(|g| !self.screen_slot_hidden(g.slot))
             .map(|g| {
                 let (sx, sy) = self.slot_position(g.slot);
                 GhostView {
@@ -2095,7 +2248,7 @@ impl Game<'_> {
         book_type: BookType,
     ) -> Option<Vec<(Text, u32)>> {
         let (xo, yo) = self.book_origin(batch);
-        let cursor = self.cursor;
+        let cursor = self.cursor.pixel();
         let atlas = &self.gui.atlas;
         let search = match self.recipe_ui.search.as_mut() {
             Some(edit) => {
@@ -2500,6 +2653,143 @@ mod tests {
             assert_eq!(open(game, "minecraft:cartography_table"), None);
         });
     }
+
+    /// `remote_recipe_book_add` and `remote_recipe_book_remove` each deliver
+    /// `recipe_book_changed` exactly once per packet, not once per entry. A
+    /// packet applied before the player exists is delivered once on the
+    /// retry, and not again after.
+    #[test]
+    #[ignore = "daily"]
+    fn remote_recipe_book_add_remove_fires_once_per_packet() {
+        use crate::game::Screen;
+        use mod_api::{ClientHost, Hooks, ModEntry, RecipeBookChangedEvent};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        struct Listener(Arc<AtomicUsize>);
+        #[mod_api::__subscriptions]
+        impl Hooks for Listener {
+            fn recipe_book_changed(&self, _: &mut dyn ClientHost, _: &mut RecipeBookChangedEvent) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let delivered = Arc::new(AtomicUsize::new(0));
+        let mods: mod_api::Mods = vec![ModEntry::new(
+            "listener",
+            Box::new(Listener(delivered.clone())),
+        )]
+        .into();
+        mod_platform::testing::with_mods(mods, || {
+            crate::game::native_entity_refs::tests::with_client_game(|game| {
+                let (pipe, _server) = horizon_protocol::connection::Pipe::pair();
+                game.connect_local(pipe, "Crafter").unwrap();
+                game.screen = Screen::Inventory;
+                game.container = None;
+                let entry = |id| horizon_protocol::packets::recipes::RecipeBookEntry {
+                    id,
+                    display: horizon_protocol::packets::recipes::RecipeDisplay::Shapeless {
+                        ingredients: Vec::new(),
+                        result: horizon_protocol::packets::recipes::SlotDisplay::Empty,
+                        station: horizon_protocol::packets::recipes::SlotDisplay::Empty,
+                    },
+                    group: 0,
+                    category: 0,
+                    requirements: None,
+                    flags: 0,
+                };
+                let version_before = game.recipe_ui.client_version;
+
+                // Applied before the player exists: held, not delivered.
+                game.remote_recipe_book_add(horizon_protocol::packets::recipes::RecipeBookAdd {
+                    replace: false,
+                    entries: vec![entry(0), entry(1)],
+                });
+                assert_eq!(game.recipe_ui.client.displays().len(), 2);
+                assert_eq!(delivered.load(Ordering::Relaxed), 0);
+
+                // The retry delivers the held update once, and only once.
+                game.player = Some(
+                    horizon_client::motion::PlayerMotion::new(
+                        game.motion,
+                        horizon_core::geometry::Vec3::new(0.5, 100.0, 0.5),
+                    )
+                    .unwrap(),
+                );
+                game.recipes_received_now();
+                assert_eq!(delivered.load(Ordering::Relaxed), 1);
+                game.recipes_received_now();
+                assert_eq!(delivered.load(Ordering::Relaxed), 1);
+
+                // With a player, each packet delivers once.
+                game.remote_recipe_book_add(horizon_protocol::packets::recipes::RecipeBookAdd {
+                    replace: false,
+                    entries: vec![entry(2)],
+                });
+                assert_eq!(game.recipe_ui.client.displays().len(), 3);
+                assert_eq!(delivered.load(Ordering::Relaxed), 2);
+                game.remote_recipe_book_remove(
+                    horizon_protocol::packets::recipes::RecipeBookRemove { ids: vec![1] },
+                );
+                assert_eq!(game.recipe_ui.client.displays().len(), 2);
+                assert_eq!(delivered.load(Ordering::Relaxed), 3);
+                assert_eq!(game.recipe_ui.client_version, version_before + 3);
+            });
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn local_recipe_book_sync_fires_once_per_change() {
+        use crate::game::Screen;
+        use mod_api::{ClientHost, Hooks, ModEntry, RecipeBookChangedEvent};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        struct Listener(Arc<AtomicUsize>);
+        #[mod_api::__subscriptions]
+        impl Hooks for Listener {
+            fn recipe_book_changed(&self, _: &mut dyn ClientHost, _: &mut RecipeBookChangedEvent) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let delivered = Arc::new(AtomicUsize::new(0));
+        let mods: mod_api::Mods = vec![ModEntry::new(
+            "listener",
+            Box::new(Listener(delivered.clone())),
+        )]
+        .into();
+        mod_platform::testing::with_mods(mods, || {
+            crate::game::native_entity_refs::tests::with_client_game(|game| {
+                game.screen = Screen::Inventory;
+                game.container = None;
+                game.player = Some(
+                    horizon_client::motion::PlayerMotion::new(
+                        game.motion,
+                        horizon_core::geometry::Vec3::new(0.5, 100.0, 0.5),
+                    )
+                    .unwrap(),
+                );
+                game.level.recipe_book.recipes.remove("minecraft:stick");
+                let (_, initial) = game.recipe_book_displays();
+                assert_eq!(delivered.load(Ordering::Relaxed), 1);
+                game.level
+                    .recipe_book
+                    .recipes
+                    .insert("minecraft:stick".to_owned());
+                let (_, displays) = game.recipe_book_displays();
+                assert_eq!(delivered.load(Ordering::Relaxed), 2);
+                assert!(displays.len() > initial.len());
+                game.recipe_book_displays();
+                assert_eq!(delivered.load(Ordering::Relaxed), 2);
+                game.level.recipe_book.recipes.remove("minecraft:stick");
+                let (_, displays) = game.recipe_book_displays();
+                assert_eq!(delivered.load(Ordering::Relaxed), 3);
+                assert_eq!(displays.len(), initial.len());
+            });
+        });
+    }
 }
 
 #[cfg(test)]
@@ -2579,5 +2869,43 @@ mod screen_room_tests {
                 assert_eq!(game.inventory_origin(&batch), (194.0, 37.0));
             });
         });
+    }
+}
+
+#[cfg(test)]
+mod quirk_tests {
+    use super::Game;
+    use std::sync::Arc;
+    use winit::keyboard::{KeyCode, PhysicalKey};
+
+    fn test_game(resources: &mut Option<Arc<crate::game::Resources>>) -> Option<Game<'_>> {
+        std::env::var_os("HORIZON_TEST_RESOURCES")?;
+        Some(crate::game::game_tests::tests::server_game(resources))
+    }
+
+    /// `EditBox.keyPressed` word-steps on `hasControlDownWithQuirk`, so a
+    /// physically held edit modifier (no modifiers word bit) deletes the
+    /// word from the recipe book's search box, where plain Ctrl would
+    /// delete one character.
+    #[test]
+    fn a_word_modifier_backspace_deletes_the_word_on_the_recipe_search() {
+        let mut resources = None;
+        let Some(mut game) = test_game(&mut resources) else {
+            return;
+        };
+        let mut search = horizon_client::ui::EditBox::new(0.0, 0.0, 174.0, 15.0);
+        search.set_value("hello world");
+        game.recipe_ui.search = Some(search);
+        game.modifiers = winit::keyboard::ModifiersState::empty();
+        if cfg!(target_os = "macos") {
+            game.physical_keys.insert(KeyCode::SuperLeft);
+        } else {
+            game.physical_keys.insert(KeyCode::ControlLeft);
+        }
+        game.recipe_key_code(PhysicalKey::Code(KeyCode::Backspace), None);
+        assert_eq!(
+            game.recipe_ui.search.as_ref().unwrap().value,
+            "hello "
+        );
     }
 }

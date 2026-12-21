@@ -24,6 +24,28 @@ pub trait CombatEnvironment<A: HealthAttributes = EntityAttributes>:
 {
     /// Direct death flag, read only after health fails the native <= zero test.
     fn dead_flag(&self) -> bool;
+    /// `HurtWorld::hurt_start` with live read-only player attributes, health and absorption.
+    fn hurt_start_with_body(
+        &mut self,
+        state: &mut HurtState<Self::Source>,
+        _attributes: &A,
+        _health: f32,
+        _absorption: f32,
+        container: &mut DamageContainer,
+    ) -> Result<bool, Error<Self>> {
+        HurtWorld::hurt_start(self, state, container)
+    }
+    /// `HurtWorld::damage_post` with live read-only player attributes, health and absorption.
+    fn damage_post_with_body(
+        &mut self,
+        state: &mut HurtState<Self::Source>,
+        _attributes: &A,
+        _health: f32,
+        _absorption: f32,
+        container: &DamageContainer,
+    ) -> Result<(), Error<Self>> {
+        HurtWorld::damage_post(self, state, container)
+    }
 }
 pub struct ServerPlayerCombat<'a, E, A: HealthAttributes = EntityAttributes> {
     attributes: &'a mut A,
@@ -179,7 +201,16 @@ impl<A: HealthAttributes, E: CombatEnvironment<A>> HurtWorld for ServerPlayerCom
         state: &mut HurtState<Self::Source>,
         container: &mut DamageContainer,
     ) -> Result<bool, Self::Error> {
-        HurtWorld::hurt_start(self.environment, state, container)
+        let health = self
+            .data
+            .get(self.ids.health)
+            .map_err(|id| ServerDamageError::Data(DataError::UnknownId(id)))?;
+        let absorption = self
+            .data
+            .get(self.ids.absorption)
+            .map_err(|id| ServerDamageError::Data(DataError::UnknownId(id)))?;
+        self.environment
+            .hurt_start_with_body(state, self.attributes, health, absorption, container)
             .map_err(ServerDamageError::Environment)
     }
     fn sleeping(&mut self, state: &mut HurtState<Self::Source>) -> Result<bool, Self::Error> {
@@ -200,6 +231,14 @@ impl<A: HealthAttributes, E: CombatEnvironment<A>> HurtWorld for ServerPlayerCom
         damage: f32,
     ) -> Result<f32, Self::Error> {
         HurtWorld::apply_blocking(self.environment, state, damage)
+            .map_err(ServerDamageError::Environment)
+    }
+    fn apply_blocking_optional(
+        &mut self,
+        state: &mut HurtState<Self::Source>,
+        damage: f32,
+    ) -> Result<Option<f32>, Self::Error> {
+        HurtWorld::apply_blocking_optional(self.environment, state, damage)
             .map_err(ServerDamageError::Environment)
     }
     fn freeze_hurts_extra(
@@ -322,7 +361,16 @@ impl<A: HealthAttributes, E: CombatEnvironment<A>> HurtWorld for ServerPlayerCom
         state: &mut HurtState<Self::Source>,
         container: &DamageContainer,
     ) -> Result<(), Self::Error> {
-        HurtWorld::damage_post(self.environment, state, container)
+        let health = self
+            .data
+            .get(self.ids.health)
+            .map_err(|id| ServerDamageError::Data(DataError::UnknownId(id)))?;
+        let absorption = self
+            .data
+            .get(self.ids.absorption)
+            .map_err(|id| ServerDamageError::Data(DataError::UnknownId(id)))?;
+        self.environment
+            .damage_post_with_body(state, self.attributes, health, absorption, container)
             .map_err(ServerDamageError::Environment)
     }
 }
@@ -355,6 +403,13 @@ impl<A: HealthAttributes, E: CombatEnvironment<A>> PlayerHurtWorld
         state: &mut HurtState<Self::Source>,
     ) -> Result<Difficulty, Self::Error> {
         PlayerHurtWorld::difficulty(self.environment, state).map_err(ServerDamageError::Environment)
+    }
+    fn weapon_knocks_back_on_zero_hit(
+        &mut self,
+        state: &mut HurtState<Self::Source>,
+    ) -> Result<bool, Self::Error> {
+        PlayerHurtWorld::weapon_knocks_back_on_zero_hit(self.environment, state)
+            .map_err(ServerDamageError::Environment)
     }
 }
 impl<A: HealthAttributes, E: CombatEnvironment<A>> ServerPlayerHurtWorld

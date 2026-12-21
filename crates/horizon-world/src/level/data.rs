@@ -12,6 +12,7 @@ use crate::{
     worldgen::tags::TagDefinitions,
 };
 pub(crate) use cache::keyed as keyed_snapshots;
+use horizon_core::fast_hash::FxHashMap;
 use horizon_core::geometry::{Aabb, Direction, ShapeOp, Vec3, VoxelShape};
 use serde_json::Value;
 use std::{
@@ -241,6 +242,10 @@ pub struct BlockData {
     pub sounds: Arc<Sounds>,
     pub item: Arc<str>,
     pub dynamic_shape: bool,
+    /// `BlockBehaviour.Properties.noLootTable()` (26.3: `BlockBehaviour.drops`
+    /// is `Optional.empty()`): destroying or dropping the block asks for no
+    /// loot table and drops nothing.
+    pub no_loot: bool,
 }
 impl BlockData {
     pub fn is(&self, class: Class) -> bool {
@@ -249,6 +254,37 @@ impl BlockData {
     pub fn implements(&self, interface: Interface) -> bool {
         self.interfaces & interface.mask() != 0
     }
+}
+
+/// Vanilla 26.3 blocks built with `BlockBehaviour.Properties.noLootTable()`:
+/// their `BlockBehaviour.drops` is `Optional.empty()`, so `BlockBehaviour.getDrops`
+/// returns an empty list without consulting the loot-table registry.
+fn is_no_loot_block(name: &str) -> bool {
+    matches!(
+        name,
+        "minecraft:air"
+            | "minecraft:bedrock"
+            | "minecraft:water"
+            | "minecraft:lava"
+            | "minecraft:piston_head"
+            | "minecraft:moving_piston"
+            | "minecraft:end_portal"
+            | "minecraft:end_portal_frame"
+            | "minecraft:command_block"
+            | "minecraft:barrier"
+            | "minecraft:light"
+            | "minecraft:end_gateway"
+            | "minecraft:repeating_command_block"
+            | "minecraft:chain_command_block"
+            | "minecraft:structure_void"
+            | "minecraft:void_air"
+            | "minecraft:cave_air"
+            | "minecraft:bubble_column"
+            | "minecraft:structure_block"
+            | "minecraft:jigsaw"
+            | "minecraft:test_block"
+            | "minecraft:test_instance_block"
+    )
 }
 
 /// Item-to-block placement bindings (BlockItem and its subclasses).
@@ -298,6 +334,8 @@ named_blocks! {
     obsidian = "obsidian",
     basalt = "basalt",
     soul_soil = "soul_soil",
+    wither_skeleton_skull = "wither_skeleton_skull",
+    wither_skeleton_wall_skull = "wither_skeleton_wall_skull",
     blue_ice = "blue_ice",
     ice = "ice",
     frosted_ice = "frosted_ice",
@@ -443,6 +481,7 @@ tags! {
     rails = "rails",
     beds = "beds",
     wall_post_override = "wall_post_override",
+    wall_side_shape_override = "wall_side_shape_override",
     replaceable = "replaceable",
     dirt = "dirt",
     sand = "sand",
@@ -505,6 +544,7 @@ tags! {
     copper = "copper",
     copper_chests = "copper_chests",
     copper_golem_statues = "copper_golem_statues",
+    jukebox_containers = "jukebox_containers",
 }
 
 /// Property keys interned at load.
@@ -592,6 +632,7 @@ props! {
     cracked = "cracked",
     has_book = "has_book",
     has_record = "has_record",
+    playlist_mode = "playlist_mode",
     signal_fire = "signal_fire",
     orientation = "orientation",
     crafting = "crafting",
@@ -613,17 +654,25 @@ fn fail(message: &str) -> io::Error {
     invalid(message)
 }
 
-fn interned(cache: &mut HashMap<String, Arc<str>>, text: &str) -> Arc<str> {
-    cache
-        .entry(text.to_owned())
-        .or_insert_with(|| Arc::from(text))
-        .clone()
+fn interned(cache: &mut FxHashMap<String, Arc<str>>, text: &str) -> Arc<str> {
+    if let Some(hit) = cache.get(text) {
+        return hit.clone();
+    }
+    let value: Arc<str> = Arc::from(text);
+    cache.insert(text.to_owned(), value.clone());
+    value
 }
 
-fn set_type(value: &Value, cache: &mut HashMap<String, Arc<str>>) -> Option<SetType> {
+fn set_type(value: &Value, cache: &mut FxHashMap<String, Arc<str>>) -> Option<SetType> {
     let text = |key: &str| value.get(key).and_then(Value::as_str).unwrap_or("");
     Some(SetType {
-        name: value.get("name")?.as_str()?.into(),
+        // 26.4's BlockSetType record has no name component (a blockSoundSet
+        // key instead); nothing reads the name.
+        name: value
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .into(),
         can_open_by_hand: value.get("canOpenByHand")?.as_bool()?,
         can_open_by_wind_charge: value.get("canOpenByWindCharge")?.as_bool()?,
         arrows: value.get("canButtonBeActivatedByArrows")?.as_bool()?,
@@ -657,6 +706,14 @@ pub fn load_registry_with_flags(root: &Path) -> io::Result<(BlockRegistry, Vec<(
     Ok(loaded)
 }
 
+/// A state's fluid as the behaviour exporter writes it: `FLUID.getId` in 26.4's registry, where
+/// water and lava are one entry for all their levels, the amount and `FlowingFluid.isFalling`. A
+/// source is full and not falling (`isFalling`: not a source, amount 8).
+fn exported_fluid(id: i64, amount: u8, falling: bool) -> Option<FluidState> {
+    let kind = FluidKind::from_registry_id(u8::try_from(id).ok()?, amount == 8 && !falling)?;
+    Some(FluidState::new(kind, amount, falling))
+}
+
 pub(super) fn load(registry: &BlockRegistry, root: &Path) -> io::Result<Behaviours> {
     cached(registry, root, || load_uncached(registry, root))
 }
@@ -681,7 +738,33 @@ pub(super) fn load_with_gameplay<G: GameplayStateSource>(
     gameplay_states: &[G],
 ) -> io::Result<Behaviours> {
     cached(registry, root, || {
-        build_with_gameplay(registry, root, behaviour, gameplay_states)
+        build_with_gameplay(registry, root, behaviour, gameplay_states, None)
+    })
+}
+
+/// [`load`] with the collision shapes already read by the caller: the game's
+/// collision registry resolved `cached-collision.nbt` before this load.
+pub(super) fn load_with_shapes(
+    registry: &BlockRegistry,
+    root: &Path,
+    shapes: &CachedCollisionRegistry<'_>,
+) -> io::Result<Behaviours> {
+    cached(registry, root, || {
+        let behaviour = crate::json_file::read(&root.join("block-behaviours.json"))?;
+        build_with_behaviour_json_and_shapes(registry, root, &behaviour, Some(shapes))
+    })
+}
+
+/// [`load_with_gameplay`] with the collision shapes already read by the caller.
+pub(super) fn load_with_gameplay_and_shapes<G: GameplayStateSource>(
+    registry: &BlockRegistry,
+    root: &Path,
+    behaviour: &Value,
+    gameplay_states: &[G],
+    shapes: &CachedCollisionRegistry<'_>,
+) -> io::Result<Behaviours> {
+    cached(registry, root, || {
+        build_with_gameplay(registry, root, behaviour, gameplay_states, Some(shapes))
     })
 }
 
@@ -709,9 +792,46 @@ fn build_with_behaviour_json(
     root: &Path,
     behaviour: &Value,
 ) -> io::Result<Behaviours> {
+    build_with_behaviour_json_and_shapes(registry, root, behaviour, None)
+}
+
+fn build_with_behaviour_json_and_shapes(
+    registry: &BlockRegistry,
+    root: &Path,
+    behaviour: &Value,
+    shapes: Option<&CachedCollisionRegistry<'_>>,
+) -> io::Result<Behaviours> {
     crate::gameplay_facts::with_states(root, false, |states| {
-        build_with_gameplay(registry, root, behaviour, states)
+        build_with_gameplay(registry, root, behaviour, states, shapes)
     })
+}
+
+/// A fingerprint of a shape's boxes (order-independent): shapes `same_identity` joins
+/// fingerprint alike, and lookalikes only share a bucket to be told apart there, so the
+/// dedup in `build_with_gameplay` assigns ids exactly as the linear scan did.
+fn shape_fingerprint(shape: &VoxelShape) -> u64 {
+    use horizon_core::geometry::Axis;
+    let mut boxes: Vec<u64> = shape
+        .boxes()
+        .iter()
+        .map(|b| {
+            let mut hash = 0xcbf2_9ce4_8422_2325u64;
+            for axis in [Axis::X, Axis::Y, Axis::Z] {
+                for value in [b.min(axis), b.max(axis)] {
+                    hash ^= value.to_bits();
+                    hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+            }
+            hash
+        })
+        .collect();
+    boxes.sort_unstable();
+    let mut hash = (boxes.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    for value in boxes {
+        hash ^= value;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
 }
 
 fn build_with_gameplay<G: GameplayStateSource>(
@@ -719,6 +839,7 @@ fn build_with_gameplay<G: GameplayStateSource>(
     root: &Path,
     behaviour: &Value,
     gameplay_states: &[G],
+    shared_shapes: Option<&CachedCollisionRegistry<'_>>,
 ) -> io::Result<Behaviours> {
     let mut table = StateTable::new(registry)?;
     let props = Props::resolve(&mut table);
@@ -745,7 +866,7 @@ fn build_with_gameplay<G: GameplayStateSource>(
     if fluids
         .iter()
         .copied()
-        .ne(FluidKind::ALL.iter().map(|k| k.name()))
+        .ne(FluidKind::REGISTRY.iter().map(|k| k.name()))
     {
         return Err(fail("fluid registry order differs from Horizon's"));
     }
@@ -771,15 +892,15 @@ fn build_with_gameplay<G: GameplayStateSource>(
     let built = definitions
         .build(|name, _| table.block_by_name(name).map(|_| name.to_owned()))
         .map_err(|e| invalid(e.to_string()))?;
-    let mut all_tags = HashMap::new();
-    for (name, members) in &built.tags {
+    let mut all_tags = HashMap::with_capacity(built.tags.len());
+    for (name, members) in built.tags {
         let mut set = BlockSet::with_capacity(table.block_count());
-        for member in members {
+        for member in &members {
             if let Some(block) = table.block_by_name(member) {
                 set.insert(block);
             }
         }
-        all_tags.insert(name.clone(), Arc::new(set));
+        all_tags.insert(name, Arc::new(set));
     }
     let tags = Tags::resolve(&all_tags);
     let hot_tags = HotTags::resolve(&all_tags);
@@ -789,21 +910,54 @@ fn build_with_gameplay<G: GameplayStateSource>(
             .cloned()
     };
 
-    // Collision shapes.
-    let collision_file = BlockTableFile::open(&root.join("cached-collision.nbt"), registry)?;
-    let cached = CachedCollisionRegistry::from_table(collision_file.table("collision")?)?;
+    // Collision shapes: the game's own registry when it already resolved
+    // them, else this root's table.
+    let loaded;
+    let cached = match shared_shapes {
+        Some(shapes) => shapes,
+        None => {
+            let collision_file =
+                BlockTableFile::open(&root.join("cached-collision.nbt"), registry)?;
+            loaded = CachedCollisionRegistry::from_table(collision_file.table("collision")?)?;
+            &loaded
+        }
+    };
     let mut shapes: Vec<VoxelShape> = Vec::new();
     let mut shape_ids = Vec::with_capacity(table.state_count());
+    // `cached_shape` returns a reference into the collision table, so every
+    // state using one entry yields the same pointer, and a clone of that
+    // entry keeps its identity. Memoize the dedup result per entry pointer
+    // so repeats skip even the fingerprint; a first-seen entry still takes
+    // the fingerprint bucket scan below, which assigns ids exactly as the
+    // linear scan did.
+    let mut by_entry: FxHashMap<usize, usize> = FxHashMap::default();
+    let mut by_fingerprint: HashMap<u64, Vec<usize>> = HashMap::new();
     for id in 0..table.state_count() {
         let Some(shape) = cached.cached_shape(BlockStateId(id as u32))? else {
             shape_ids.push(-1);
             continue;
         };
-        let index = match shapes.iter().position(|s| s.same_identity(shape)) {
-            Some(index) => index,
+        let entry = shape as *const VoxelShape as usize;
+        let index = match by_entry.get(&entry) {
+            Some(&index) => index,
             None => {
-                shapes.push(shape.clone());
-                shapes.len() - 1
+                let fingerprint = shape_fingerprint(shape);
+                let index = match by_fingerprint.get(&fingerprint).and_then(|candidates| {
+                    candidates
+                        .iter()
+                        .copied()
+                        .find(|&index| shapes[index].same_identity(shape))
+                }) {
+                    Some(index) => index,
+                    None => {
+                        let index = shapes.len();
+                        shapes.push(shape.clone());
+                        by_fingerprint.entry(fingerprint).or_default().push(index);
+                        index
+                    }
+                };
+                by_entry.insert(entry, index);
+                index
             }
         };
         shape_ids.push(index as i32);
@@ -876,15 +1030,12 @@ fn build_with_gameplay<G: GameplayStateSource>(
             .ok_or_else(|| fail("invalid behaviour state row"))?;
         let int = |i: usize| row.get(i).and_then(Value::as_i64).unwrap_or(0);
         let flags = (int(1) as u32 & 0x7f) | game.gameplay_flags();
-        let fluid_kind = FluidKind::ALL
-            .get(int(2) as usize)
-            .copied()
-            .ok_or_else(|| fail("invalid exported fluid"))?;
-        let fluid = FluidState::new(
-            fluid_kind,
+        let fluid = exported_fluid(
+            int(2),
             int(3) as u8,
             row.get(4).and_then(Value::as_bool).unwrap_or(false),
-        );
+        )
+        .ok_or_else(|| fail("invalid exported fluid"))?;
         let fluid = registry
             .state(BlockStateId(id as u32))
             .map(crate::fluid::mod_fluid_of_block)
@@ -922,7 +1073,10 @@ fn build_with_gameplay<G: GameplayStateSource>(
             .and_then(Value::as_i64)
             .unwrap_or(0) as i32
     };
-    let mut strings = HashMap::new();
+    let mut strings = FxHashMap::with_capacity_and_hasher(
+        table.block_count().saturating_mul(2),
+        Default::default(),
+    );
     let mut blocks = Vec::with_capacity(table.block_count());
     for (index, json) in blocks_json.iter().enumerate() {
         let block = BlockId(index as u16);
@@ -970,7 +1124,7 @@ fn build_with_gameplay<G: GameplayStateSource>(
             None => field("type").and_then(|t| set_type(t, &mut strings)),
         }
         .map(Arc::new);
-        let text = |value: Option<&Value>, strings: &mut HashMap<String, Arc<str>>| {
+        let text = |value: Option<&Value>, strings: &mut FxHashMap<String, Arc<str>>| {
             value.and_then(Value::as_str).map(|s| interned(strings, s))
         };
         let gate_open = text(wood.and_then(|w| w.get("fenceGateOpen")), &mut strings);
@@ -1078,15 +1232,16 @@ fn build_with_gameplay<G: GameplayStateSource>(
                 json["item"].as_str().unwrap_or("minecraft:air"),
             ),
             dynamic_shape: json["dynamic_shape"].as_bool().unwrap_or(false),
+            no_loot: is_no_loot_block(name),
         });
     }
 
     // Item bindings.
-    let mut items = HashMap::new();
-    for (item, binding) in behaviour["items"]
+    let item_bindings = behaviour["items"]
         .as_object()
-        .ok_or_else(|| fail("missing item bindings"))?
-    {
+        .ok_or_else(|| fail("missing item bindings"))?;
+    let mut items = HashMap::with_capacity(item_bindings.len());
+    for (item, binding) in item_bindings {
         let fields = &binding["fields"];
         let Some(block) = fields
             .get("block")
@@ -1278,6 +1433,29 @@ impl GameplayStateSource for Value {
             .and_then(|s| s.get("id"))
             .and_then(Value::as_str)
             .unwrap_or("")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 26.4's water (fluid id 1) and lava (2) at their levels: `water[level=0]` is a full source,
+    /// `level=3` flows with amount 5, `level=8` falls with amount 8 (`LiquidBlock.getFluidState`,
+    /// `FlowingFluid.isFalling`).
+    #[test]
+    fn exported_fluids_split_sources_from_flowing_levels() {
+        let kind = |id, amount, falling| {
+            let state = exported_fluid(id, amount, falling).unwrap();
+            (state.kind(), state.amount(), state.falling())
+        };
+        assert_eq!(kind(0, 0, false), (FluidKind::Empty, 0, false));
+        assert_eq!(kind(1, 8, false), (FluidKind::Water, 8, false));
+        assert_eq!(kind(1, 5, false), (FluidKind::FlowingWater, 5, false));
+        assert_eq!(kind(1, 8, true), (FluidKind::FlowingWater, 8, true));
+        assert_eq!(kind(2, 8, false), (FluidKind::Lava, 8, false));
+        assert_eq!(kind(2, 2, false), (FluidKind::FlowingLava, 2, false));
+        assert_eq!(exported_fluid(3, 8, false), None);
     }
 }
 

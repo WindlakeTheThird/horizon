@@ -96,6 +96,12 @@ fn reg() -> Registries {
             "minecraft:stone",
         ],
     );
+    registry("minecraft:recipe", &["minecraft:stick"]);
+    registry("minecraft:advancement", &["minecraft:story/root"]);
+    registry(
+        "minecraft:worldgen/structure",
+        &["minecraft:village_plains"],
+    );
     r
 }
 fn run(input: &str) -> CmdResult<(String, Vec<String>)> {
@@ -746,6 +752,10 @@ fn local_coordinates_follow_view() {
         },
     ]);
     assert_eq!(w.position([10.0, 64.0, 3.0], [0.0, 0.0]), [11.0, 5.0, 3.0]);
+    // `Coordinates.parseXZ` (26.4): '^' pairs are local XZ, turned by yaw alone.
+    assert_eq!(run("forceload add ^ ^").unwrap().0, "forceload.add");
+    let p = Coordinates::LocalXZ([0.0, 2.0]).position([0.0, 64.0, 0.0], [0.0, 45.0]);
+    assert!((p[2] - 2.0).abs() < 1e-6 && p[1] == 64.0, "{p:?}");
 }
 
 #[test]
@@ -1197,6 +1207,13 @@ fn restart_is_only_on_a_supervised_dedicated_server_and_asks_for_stop_permission
                 d.parse("restart", &reg()).executable().unwrap().1,
                 "restart"
             );
+            assert_eq!(
+                d.parse("restart to fix mob targeting", &reg())
+                    .executable()
+                    .unwrap()
+                    .1,
+                "restart"
+            );
         }
     }
 }
@@ -1204,7 +1221,7 @@ fn restart_is_only_on_a_supervised_dedicated_server_and_asks_for_stop_permission
 fn only_a_dedicated_server_has_the_dedicated_commands() {
     // Commands.CommandSelection: an integrated server (single player, a LAN
     // world) registers no /op, /ban, /ban-ip, /banlist, /pardon, /pardon-ip,
-    // /deop, /setidletimeout, /transfer, /whitelist, /save-all, /save-off, /save-on or /stop,
+    // /perf, /deop, /setidletimeout, /transfer, /whitelist, /save-all, /save-off, /save-on or /stop,
     // so /help and Tab don't offer them.
     let dedicated = [
         "ban",
@@ -1214,6 +1231,7 @@ fn only_a_dedicated_server_has_the_dedicated_commands() {
         "op",
         "pardon",
         "pardon-ip",
+        "perf",
         "save-all",
         "save-off",
         "save-on",
@@ -1301,6 +1319,34 @@ fn a_dedicated_servers_admins_send_players_to_another_server() {
         .executable()
         .unwrap_err();
     assert_eq!(e.message.plain(), "argument.integer.big");
+}
+#[test]
+fn perf_is_dedicated_only_and_needs_owners() {
+    // PerfCommand.register: LEVEL_OWNERS on the literal, `start` and
+    // `stop` argument-free, both registered only for a dedicated server.
+    let server = vanilla::game_tree(false, false, true);
+    let at = |level: u8| Registries {
+        permission: level,
+        ..reg()
+    };
+    for (line, id) in [("perf start", "perf.start"), ("perf stop", "perf.stop")] {
+        assert_eq!(
+            server.parse(line, &at(4)).executable().unwrap().1,
+            id,
+            "{line}"
+        );
+        // Below LEVEL_OWNERS the node is not there at all.
+        for level in [0, 2, 3] {
+            let e = server.parse(line, &at(level)).executable().unwrap_err();
+            assert_eq!(
+                e.message.plain(),
+                "command.unknown.command",
+                "{line} at level {level}"
+            );
+        }
+    }
+    assert!(server.parse("perf", &at(4)).executable().is_err());
+    assert!(server.parse("perf start now", &at(4)).executable().is_err());
 }
 /// The root literals a player at `level` is offered (the chat's, client tree).
 fn root_commands(d: &Dispatcher, level: u8) -> Vec<String> {
@@ -1407,7 +1453,7 @@ fn a_dedicated_servers_admins_set_the_idle_timeout() {
 }
 
 #[test]
-fn time_argument_rounds_like_math_round_float() {
+fn time_argument_rounds_like_math_round_double() {
     let ticks = |input: &str| {
         let reg = reg();
         let parse = vanilla::dispatcher().parse(input, &reg);
@@ -1417,10 +1463,67 @@ fn time_argument_rounds_like_math_round_float() {
             ref other => panic!("{other:?}"),
         }
     };
-    // 0.49999997 + 0.5 rounds up to 1.0 in f32, but Java's float rounding is exact.
+    // 26.4 reads a double and rounds with Math.round(double): 0.49999997 + 0.5 stays below 1.
     assert_eq!(ticks("time set 0.49999997t"), 0);
     assert_eq!(ticks("time set 0.5t"), 1);
     assert_eq!(ticks("time add -2.5t"), -2);
+}
+
+#[test]
+fn time_argument_errors_are_the_double_ones() {
+    // No number at all: Brigadier's readDouble, not readFloat.
+    let e = vanilla::dispatcher()
+        .parse("weather clear abc", &reg())
+        .executable()
+        .unwrap_err();
+    assert_eq!(e.message.plain(), "parsing.double.expected");
+    // The tick count is a long: 2147483648 is past the i32 bound, not clamped to it.
+    let e = vanilla::dispatcher()
+        .parse("weather clear 2147483648", &reg())
+        .executable()
+        .unwrap_err();
+    assert_eq!(e.message.plain(), "argument.time.tick_count_too_high");
+}
+
+#[test]
+fn recipe_advancement_and_structure_arguments_check_the_registry_at_parse() {
+    // 26.4 removed resource_key and resource_or_tag_key: these arguments are
+    // ResourceArgument / ResourceOrTagArgument, so an unknown id (or tag, for
+    // locate structure) fails while parsing, not when the command runs.
+    for (line, key) in [
+        (
+            "recipe give @s minecraft:nope",
+            "argument.resource.not_found",
+        ),
+        (
+            "advancement grant @s only minecraft:nope",
+            "argument.resource.not_found",
+        ),
+        (
+            "locate structure minecraft:nope",
+            "argument.resource.not_found",
+        ),
+        (
+            "locate structure #minecraft:nope",
+            "argument.resource_tag.not_found",
+        ),
+    ] {
+        let e = vanilla::dispatcher()
+            .parse(line, &reg())
+            .executable()
+            .unwrap_err();
+        assert_eq!(e.message.plain(), key, "{line}");
+    }
+    assert_eq!(
+        run("locate structure minecraft:village_plains").unwrap().0,
+        "locate.structure"
+    );
+    assert_eq!(
+        run("advancement grant @s only minecraft:story/root")
+            .unwrap()
+            .0,
+        "advancement"
+    );
 }
 
 #[test]
@@ -1566,10 +1669,12 @@ fn h149_oblique_local_offsets_are_grouped_before_the_origin() {
     let got = Coordinates::Local([0.1, 0.1, 0.1])
         .position([8.5, 202.25, 8.5], [37.5f32, -22.25f32])
         .map(f64::to_bits);
+    // 26.4's `Mth` rounds to the nearest sine-table entry; bits computed on
+    // the 26.4 client jar with vanilla's angles and grouping.
     let want = [
-        0x402117934a6314b9u64,
-        0x40694c2c5ee98f58u64,
-        0x40213562572e889au64,
+        0x40211791fae2d883u64,
+        0x40694c2c5eea1f71u64,
+        0x40213562eb1740c6u64,
     ];
     if got != want {
         failures.push(("oblique", got, want));
@@ -1578,9 +1683,9 @@ fn h149_oblique_local_offsets_are_grouped_before_the_origin() {
         .position([8.5, 202.25, 8.5], [123.75f32, 47.125f32])
         .map(f64::to_bits);
     let want = [
-        0x4020a7648c7aa86bu64,
-        0x406947d514129374u64,
-        0x4021025e8b180036u64,
+        0x4020a764335037f9u64,
+        0x406947d506629374u64,
+        0x4021025f108a2dfbu64,
     ];
     if got != want {
         failures.push(("positioned_oblique", got, want));
@@ -1883,6 +1988,117 @@ fn a_quotable_custom_completion_replaces_the_partly_quoted_prefix() {
 }
 
 #[test]
+fn an_id_custom_argument_reads_vanilla_identifier_preserves_spelling_and_suggests() {
+    let parse_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let argument_parse_calls = parse_calls.clone();
+    let argument = ArgType::Custom(CustomArgument::new(
+        "tconstruct:modifier",
+        CustomArgumentKind::Id,
+        move |input| {
+            argument_parse_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match input {
+                "tconstruct:haste" | "haste" | ":haste" | "a:b:c" => Ok(format!("parsed:{input}")),
+                _ => Err(Text::literal(format!("unknown modifier: {input}"))),
+            }
+        },
+        |_, prefix| {
+            ["tconstruct:haste", "tconstruct:luck"]
+                .into_iter()
+                .filter(|id| id.starts_with(prefix))
+                .map(|id| CustomSuggestion {
+                    text: id.to_owned(),
+                    tooltip: None,
+                    replace_start: None,
+                })
+                .collect()
+        },
+    ));
+    let mut dispatcher = Dispatcher::new();
+    let root = dispatcher.literal(0, "modifier");
+    let id = dispatcher.argument(root, "modifier", argument);
+    let level = dispatcher.argument(
+        id,
+        "level",
+        ArgType::Integer {
+            min: 1,
+            max: i32::MAX,
+        },
+    );
+    dispatcher.executes(level, "test");
+
+    let registries = reg();
+    // Original spelling is passed to mod code (no default `minecraft:` added before `parse`)
+    // and following arguments still parse.
+    for (line, expected) in [
+        ("modifier tconstruct:haste 2", "parsed:tconstruct:haste"),
+        ("modifier haste 2", "parsed:haste"),
+        ("modifier :haste 2", "parsed::haste"),
+    ] {
+        let parsed = dispatcher.parse(line, &registries);
+        let (context, _) = parsed
+            .executable()
+            .unwrap_or_else(|e| panic!("{line}: {e:?}"));
+        assert_eq!(
+            context.get("modifier"),
+            Some(&Arg::Custom {
+                kind: "tconstruct:modifier".into(),
+                value: expected.into(),
+            }),
+            "{line}"
+        );
+        assert_eq!(context.get("level"), Some(&Arg::Int(2)), "{line}");
+    }
+
+    // Stops at the first invalid character (`!`), so the trailing `!` fails parsing.
+    assert!(
+        dispatcher
+            .parse("modifier tconstruct:haste!2", &registries)
+            .executable()
+            .is_err()
+    );
+
+    // Invalid vanilla identifier syntax fails with `argument.id.invalid` at the argument start,
+    // before the mod's parser runs: the callback would accept `a:b:c`, so only identifier
+    // validation can refuse it here.
+    let calls_before = parse_calls.load(std::sync::atomic::Ordering::SeqCst);
+    let invalid = dispatcher
+        .parse("modifier a:b:c 2", &registries)
+        .executable()
+        .unwrap_err();
+    assert_eq!(invalid.message.plain(), "argument.id.invalid");
+    assert_eq!(invalid.cursor, "modifier ".len());
+    assert_eq!(
+        parse_calls.load(std::sync::atomic::Ordering::SeqCst),
+        calls_before,
+        "the mod parser must not run for an invalid identifier"
+    );
+
+    // Mod refusal resets the cursor to the start of the argument.
+    let refused = dispatcher
+        .parse("modifier tconstruct:unknown 2", &registries)
+        .executable()
+        .unwrap_err();
+    assert_eq!(refused.cursor, "modifier ".len());
+    assert_eq!(
+        refused.message.plain(),
+        "unknown modifier: tconstruct:unknown"
+    );
+
+    // Suggestions still reach the custom provider.
+    let typed = "modifier tconstruct:h";
+    let parse = dispatcher.parse(typed, &registries);
+    let (range, suggestions) = dispatcher.suggestions(&parse, typed.len(), &registries);
+    assert_eq!(range, ("modifier ".len(), typed.len()));
+    assert_eq!(
+        suggestions
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect::<Vec<_>>(),
+        ["tconstruct:haste"]
+    );
+}
+
+#[test]
 fn read_token_stops_at_a_space_and_is_empty_at_one() {
     let mut reader = Reader::new("a*:/b rest");
     assert_eq!(reader.read_token(), "a*:/b");
@@ -2067,6 +2283,65 @@ fn a_free_identifier_keeps_vanillas_empty_paths_and_rejects_invalid_namespaces()
             dispatcher.parse(&typed, &registries).executable().is_err(),
             "{raw}"
         );
+    }
+}
+
+/// A loot table entry's `#tag` value is read with `Identifier.read` on the
+/// substring (`TagKey.hashedCodec`): an invalid name fails the holder-set
+/// either (a list or one inline table second), and a readable name the
+/// registry does not hold as a loot-table tag fails as missing, measured
+/// on vanilla 26.3 by tools/test_inline_loot_reference_parity.py.
+#[test]
+fn a_loot_table_tag_name_is_read_as_an_identifier() {
+    let decode = |registries: &Registries, value: &str| {
+        let text = format!(
+            "{{pools:[{{rolls:1,entries:[{{type:\"minecraft:loot_table\",value:\"{value}\"}}]}}]}}"
+        );
+        let tag = crate::snbt::parse_fully(&text).unwrap();
+        crate::codec::decode("minecraft:loot_table", &tag, registries)
+    };
+    let registries = reg();
+    assert_eq!(
+        decode(&registries, "#bad id!").unwrap_err(),
+        "Failed to parse either. First: Not a valid resource location: bad id! \
+         Non [a-z0-9/._-] character in path of location: minecraft:bad id!; \
+         Second: Failed to parse either. First: Not a list: \"#bad id!\"; \
+         Second: Not a map: \"#bad id!\""
+    );
+    assert_eq!(
+        decode(&registries, "#..:x").unwrap_err(),
+        "Failed to parse either. First: Not a valid resource location: ..:x \
+         Non [a-z0-9_.-] character in namespace of identifier: ..:x; \
+         Second: Failed to parse either. First: Not a list: \"#..:x\"; \
+         Second: Not a map: \"#..:x\""
+    );
+    for (value, id) in [
+        ("#", "minecraft:"),
+        ("#:planks", "minecraft:planks"),
+        ("#planks", "minecraft:planks"),
+        ("#minecraft:", "minecraft:"),
+        ("#a:b/c", "a:b/c"),
+        ("#..", "minecraft:.."),
+    ] {
+        assert_eq!(
+            decode(&registries, value).unwrap_err(),
+            format!("Missing tag: '{id}' in 'minecraft:loot_table'"),
+            "{value}"
+        );
+    }
+    let mut tagged = reg();
+    tagged
+        .by_registry
+        .entry("minecraft:loot_table".into())
+        .or_default()
+        .tags = vec![
+        "minecraft:".into(),
+        "minecraft:planks".into(),
+        "a:b/c".into(),
+        "minecraft:..".into(),
+    ];
+    for value in ["#", "#:planks", "#planks", "#minecraft:", "#a:b/c", "#.."] {
+        assert!(decode(&tagged, value).is_ok(), "{value}");
     }
 }
 

@@ -70,10 +70,8 @@ fn with_client(name: &str, test: impl FnOnce(&mut Game<'_>, &Observer, BlockStat
             let spawn = play::SpawnInfo {
                 dimension_type: 0,
                 dimension: "minecraft:overworld".into(),
-                seed: 0,
                 game_type: 1,
                 previous_game_type: None,
-                debug: false,
                 flat: true,
                 last_death: None,
                 portal_cooldown: 0,
@@ -325,6 +323,38 @@ fn predicted_break_of_a_watery_block_leaves_its_water() {
             game.world.set(1, 64, 1, dry).unwrap();
             game.predict_break([1, 64, 1], dry, 7);
             assert_eq!(game.world.block(1, 64, 1), game.world.air);
+        },
+    );
+}
+
+/// `RedStoneOreBlock.attack` on the client lights the ore in the prediction
+/// (`interact`'s `setBlockAndUpdate`), for the deepslate variant too; an ack
+/// without the server's lit update (a refused break) puts the unlit ore back.
+#[test]
+#[ignore = "daily"]
+fn attack_prediction_lights_redstone_ore_and_refusal_reverts() {
+    with_client(
+        "attack_prediction_lights_redstone_ore_and_refusal_reverts",
+        |game, _, _| {
+            for name in ["minecraft:redstone_ore", "minecraft:deepslate_redstone_ore"] {
+                let ore = game.pack.assets.registry.default_state(name).unwrap();
+                let lit = game.block_state_id(&format!("{name}[lit=true]")).unwrap();
+                game.world.set(1, 64, 1, ore).unwrap();
+                game.predict_redstone_ore_lit([1, 64, 1], ore, 7);
+                assert_eq!(game.world.block(1, 64, 1), lit, "{name} previews lit");
+                ack(game);
+                assert_eq!(game.world.block(1, 64, 1), ore, "{name} refusal reverts");
+                assert!(game.remote.as_ref().unwrap().predictions.is_empty());
+                game.predict_redstone_ore_lit([1, 64, 1], ore, 7);
+                update(game, [1, 64, 1], lit);
+                ack(game);
+                assert_eq!(
+                    game.world.block(1, 64, 1),
+                    lit,
+                    "{name} confirmed lit stays"
+                );
+                assert!(game.remote.as_ref().unwrap().predictions.is_empty());
+            }
         },
     );
 }

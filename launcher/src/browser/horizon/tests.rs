@@ -355,6 +355,114 @@ fn removing_native_mod_does_not_remove_a_separate_content_file() {
 }
 
 #[test]
+fn companions_group_under_their_primary_card() {
+    let mut index = sample();
+    {
+        let glow = index.projects.iter_mut().find(|p| p.id == "glow").unwrap();
+        glow.companion_of = Some("coords_hud".into());
+        glow.downloads = 30;
+    }
+    index
+        .projects
+        .iter_mut()
+        .find(|p| p.id == "coords_hud")
+        .unwrap()
+        .downloads = 70;
+    // The primary's kind lists one card, with the group's downloads.
+    let found = search(&index, &Query::new("", Kind::Mod));
+    assert_eq!(
+        found.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+        ["coords_hud"]
+    );
+    assert_eq!(found[0].downloads, 100);
+    // The companion's kind lists none of its own, even showing everything.
+    assert!(search(&index, &Query::new("", Kind::Shader)).is_empty());
+    let mut everything = Query::new("", Kind::Shader);
+    everything.everything = true;
+    assert!(search(&index, &everything).is_empty());
+    // The companion's own words find the primary's card in its kind.
+    assert_eq!(
+        search(&index, &Query::new("glow", Kind::Mod))
+            .iter()
+            .map(|p| p.id.as_str())
+            .collect::<Vec<_>>(),
+        ["coords_hud"]
+    );
+    // Each companion is still its own project, looked up by id as before.
+    assert_eq!(
+        companion_projects_in(&index, "coords_hud")
+            .iter()
+            .map(|p| p.id.as_str())
+            .collect::<Vec<_>>(),
+        ["glow"]
+    );
+    let body = details_body(&index, index.project("coords_hud").unwrap());
+    assert!(body.contains("## Components"), "{body}");
+    assert!(
+        body.contains(&format!("Soft Glow (shader) 1.0.0 for {GAME}")),
+        "{body}"
+    );
+    let body = details_body(&index, index.project("glow").unwrap());
+    assert!(body.starts_with("Part of Coordinates HUD."), "{body}");
+    // A group stays listed while any member supports the game: with the
+    // primary's only version gone, the companion's keeps the card.
+    let mut unavailable = sample();
+    unavailable
+        .projects
+        .iter_mut()
+        .find(|p| p.id == "coords_hud")
+        .unwrap()
+        .versions
+        .clear();
+    unavailable
+        .projects
+        .iter_mut()
+        .find(|p| p.id == "glow")
+        .unwrap()
+        .companion_of = Some("coords_hud".into());
+    assert_eq!(
+        search(&unavailable, &Query::new("", Kind::Mod))
+            .iter()
+            .map(|p| p.id.as_str())
+            .collect::<Vec<_>>(),
+        ["coords_hud"]
+    );
+    // A primary whose version for this game is taken down still lists the
+    // group when a companion installs; the card reads as usable.
+    with_game(&["0.2"], || {
+        let mut taken_down = sample();
+        taken_down
+            .projects
+            .iter_mut()
+            .find(|p| p.id == "glow")
+            .unwrap()
+            .companion_of = Some("coords_hud".into());
+        let sha = taken_down
+            .projects
+            .iter()
+            .find(|p| p.id == "coords_hud")
+            .unwrap()
+            .versions[0]
+            .file
+            .sha256
+            .clone();
+        taken_down.revoked.push(index::Revoked {
+            id: "coords_hud".into(),
+            sha256: Some(sha),
+            reason: "Test.".into(),
+            date: String::new(),
+        });
+        let found = search(&taken_down, &Query::new("", Kind::Mod));
+        assert_eq!(
+            found.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            ["coords_hud"]
+        );
+        assert!(found[0].support().installable(), "{:?}", found[0].support());
+        assert!(found[0].blocked.is_none(), "{:?}", found[0].blocked);
+    });
+}
+
+#[test]
 fn searches_by_category_and_tag() {
     let mut index = sample();
     let glow = index.projects.iter().position(|p| p.id == "glow").unwrap();
@@ -520,12 +628,21 @@ fn installs_combined_native_content_as_one_hmod() {
     let b = "b".repeat(40);
     let mut zip = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
     for (name, text) in [
-        ("Cargo.toml", "[package]\nname='coords_hud'\nversion='0.1.0'\n".into()),
+        (
+            "Cargo.toml",
+            "[package]\nname='coords_hud'\nversion='0.1.0'\n".into(),
+        ),
         ("src/lib.rs", "fn hook() {}".into()),
-        ("horizon-mod.toml", format!("id='coords_hud'\nname='Sound proof'\nversion='0.1.0'\napi='0.2'\ncapabilities=['registries']\n[native]\ngame='{GAME}'\nhorizon='{a}'\nmixins='{b}'\n")),
+        (
+            "horizon-mod.toml",
+            format!(
+                "id='coords_hud'\nname='Sound proof'\nversion='0.1.0'\napi='0.2'\ncapabilities=['registries']\n[native]\ngame='{GAME}'\nhorizon='{a}'\nmixins='{b}'\n"
+            ),
+        ),
         ("assets/coords_hud/sounds.json", "{}".into()),
     ] {
-        zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        zip.start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
         zip.write_all(text.as_bytes()).unwrap();
     }
     zip.finish().unwrap();
@@ -2334,4 +2451,721 @@ fn a_refresh_commits_only_after_the_copy_is_written() {
         new
     );
     assert_eq!(index::record::read(home, None).unwrap(), new);
+}
+
+#[test]
+fn a_published_mod_installs_its_required_manifest_dependency_first() {
+    use std::io::Write;
+    let home = scratch("published-dependency");
+    let archive = home.join("overlay.hmod");
+    let mut zip = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
+    zip.start_file("horizon-mod.toml", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    zip.write_all(
+        b"id='overlay'\nname='Overlay'\nversion='0.1.0'\napi='0.2'\nside='client'\n\
+          capabilities=['registries']\n[dependencies]\ncoords_hud='*'\nextra={version='*',optional=true}",
+    )
+    .unwrap();
+    zip.finish().unwrap();
+    let mut index = sample();
+    let mut overlay = index.project("coords_hud").unwrap().clone();
+    overlay.id = "overlay".into();
+    overlay.name = "Overlay".into();
+    overlay.key = None;
+    let v = &mut overlay.versions[0];
+    v.dependencies = index::inspect(&overlay.kind, &archive)
+        .unwrap()
+        .dependencies;
+    v.file = index::File {
+        name: "overlay.hmod".into(),
+        url: format!("file://{}", archive.display()),
+        size: fs::metadata(&archive).unwrap().len(),
+        sha256: index::sha256_file(&archive).unwrap(),
+        signature: None,
+    };
+    index.projects.push(overlay);
+    let project = project_of(&index, index.project("overlay").unwrap()).unwrap();
+    let done = install_from(&index, &Files::LOCAL, &project, &home, &|_, _| {}).unwrap();
+    assert_eq!(done.len(), 2);
+    assert_eq!(done[0].project, "coords_hud");
+    assert!(done[0].dependency);
+    assert!(home.join(&done[0].file).is_file());
+    assert_eq!(done[1].required_deps, ["coords_hud"]);
+    fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn plan_install_resolves_transitively_skips_installed_handles_cycles_and_enforces_max_depth() {
+    let base = sample();
+    let template = base.project("coords_hud").unwrap().clone();
+    let make_mod = |id: &str, name: &str, requires: &[&str]| -> index::Project {
+        let mut p = template.clone();
+        p.id = id.into();
+        p.name = name.into();
+        p.versions[0].version = "1.0.0".into();
+        p.versions[0].requires = requires
+            .iter()
+            .map(|r| index::Requirement {
+                id: (*r).into(),
+                version: "1.0.0".into(),
+                sha256: String::new(),
+            })
+            .collect();
+        p
+    };
+
+    // 1. Transitive chain: app -> mid -> core
+    let mut index = base.clone();
+    index.projects = vec![
+        make_mod("app", "App", &["mid"]),
+        make_mod("mid", "Mid", &["core"]),
+        make_mod("core", "Core Lib", &[]),
+    ];
+    let home = scratch("dep-plan");
+    let empty = installed::Installed::default();
+    let planned: Vec<(String, bool)> = {
+        let app = index.project("app").unwrap();
+        let mut planner = InstallPlanner::new(&index, &home, &empty);
+        planner.add(app, &app.versions[0], false, 0).unwrap();
+        planner
+            .steps
+            .iter()
+            .map(|s| (s.project.id.clone(), s.dependency))
+            .collect()
+    };
+    assert_eq!(
+        planned,
+        [
+            ("core".into(), true),
+            ("mid".into(), true),
+            ("app".into(), false)
+        ]
+    );
+
+    // Structured dependencies resolve project names from the index.
+    let deps = dependencies_of(&index, &index.project("mid").unwrap().versions[0]);
+    assert_eq!(
+        deps,
+        vec![Dependency {
+            id: "core".into(),
+            name: Some("Core Lib".into()),
+            kind: DependencyKind::Required,
+            version_req: Some("1.0.0".into()),
+        }]
+    );
+
+    // 2. Skip already-installed dependency only when version, digest, file, and enabled state match.
+    let core_file = home.join("horizon-mods/core.hmod");
+    fs::create_dir_all(core_file.parent().unwrap()).unwrap();
+    fs::copy(fixtures().join("coords_hud-0.1.0.hmod"), &core_file).unwrap();
+    java::set_enabled(&home, "core", true).unwrap();
+    let core_sha = index.project("core").unwrap().versions[0]
+        .file
+        .sha256
+        .clone();
+    let already = installed::Installed {
+        entries: vec![installed::Entry {
+            source: SourceId::Horizon,
+            project: "core".into(),
+            slug: "core".into(),
+            title: "Core Lib".into(),
+            kind: Kind::Mod,
+            version: "1.0.0".into(),
+            number: "1.0.0".into(),
+            file: "horizon-mods/core.hmod".into(),
+            checksum: format!("SHA-256:{core_sha}"),
+            page: String::new(),
+            dependency: false,
+            verdict: None,
+            skipped: Vec::new(),
+            namespaces: Vec::new(),
+            required_deps: Vec::new(),
+        }],
+    };
+    let planned: Vec<(String, bool)> = {
+        let app = index.project("app").unwrap();
+        let mut planner = InstallPlanner::new(&index, &home, &already);
+        planner.add(app, &app.versions[0], false, 0).unwrap();
+        planner
+            .steps
+            .iter()
+            .map(|s| (s.project.id.clone(), s.dependency))
+            .collect()
+    };
+    assert_eq!(planned, [("mid".into(), true), ("app".into(), false)]);
+
+    // Mismatched installed version or digest is NOT skipped.
+    let mut wrong_ver = installed::Installed {
+        entries: already.entries.clone(),
+    };
+    wrong_ver.entries[0].version = "0.9.0".into();
+    let planned_wrong_ver: Vec<(String, bool)> = {
+        let app = index.project("app").unwrap();
+        let mut planner = InstallPlanner::new(&index, &home, &wrong_ver);
+        planner.add(app, &app.versions[0], false, 0).unwrap();
+        planner
+            .steps
+            .iter()
+            .map(|s| (s.project.id.clone(), s.dependency))
+            .collect()
+    };
+    assert_eq!(
+        planned_wrong_ver,
+        [
+            ("core".into(), true),
+            ("mid".into(), true),
+            ("app".into(), false)
+        ]
+    );
+
+    // Conflicting versions of the same dependency (app -> left -> core 1.0, app -> right -> core 2.0) are rejected.
+    let mut core_multi = make_mod("core", "Core Lib", &[]);
+    let mut core_v2 = core_multi.versions[0].clone();
+    core_v2.version = "2.0.0".into();
+    core_multi.versions.push(core_v2);
+    let left = make_mod("left", "Left", &["core"]);
+    let mut right = make_mod("right", "Right", &["core"]);
+    right.versions[0].requires[0].version = "2.0.0".into();
+    let app_conflict = make_mod("app", "App", &["left", "right"]);
+    let mut conflict_index = base.clone();
+    conflict_index.projects = vec![app_conflict, left, right, core_multi];
+    let err = {
+        let app = conflict_index.project("app").unwrap();
+        let mut planner = InstallPlanner::new(&conflict_index, &home, &empty);
+        planner.add(app, &app.versions[0], false, 0).unwrap_err()
+    };
+    assert!(err.contains("conflicting versions"), "{err}");
+
+    // Exact sha256 pin mismatch fails without falling back to a version-only match.
+    let mut bad_pin = index.clone();
+    bad_pin.projects[0].versions[0].requires[0].sha256 = "0".repeat(64);
+    let err = {
+        let app = bad_pin.project("app").unwrap();
+        let mut planner = InstallPlanner::new(&bad_pin, &home, &empty);
+        planner.add(app, &app.versions[0], false, 0).unwrap_err()
+    };
+    assert!(err.contains("isn't in Horizon's registry"), "{err}");
+
+    // 3. Cycle protection: a -> b -> a terminates cleanly.
+    index.projects = vec![
+        make_mod("a", "Mod A", &["b"]),
+        make_mod("b", "Mod B", &["a"]),
+    ];
+    let planned: Vec<(String, bool)> = {
+        let mod_a = index.project("a").unwrap();
+        let mut planner = InstallPlanner::new(&index, &home, &empty);
+        planner.add(mod_a, &mod_a.versions[0], false, 0).unwrap();
+        planner
+            .steps
+            .iter()
+            .map(|s| (s.project.id.clone(), s.dependency))
+            .collect()
+    };
+    assert_eq!(planned, [("b".into(), true), ("a".into(), false)]);
+
+    // 4. MAX_DEPTH = 4 enforcement: depth 5 chain fails.
+    index.projects = vec![
+        make_mod("m0", "M0", &["m1"]),
+        make_mod("m1", "M1", &["m2"]),
+        make_mod("m2", "M2", &["m3"]),
+        make_mod("m3", "M3", &["m4"]),
+        make_mod("m4", "M4", &["m5"]),
+        make_mod("m5", "M5", &[]),
+    ];
+    let err = {
+        let m0 = index.project("m0").unwrap();
+        let mut planner = InstallPlanner::new(&index, &home, &empty);
+        planner.add(m0, &m0.versions[0], false, 0).unwrap_err()
+    };
+    assert!(err.contains("too deep"), "{err}");
+    fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn plan_install_honours_a_mods_version_requirement() {
+    let base = sample();
+    let template = base.project("coords_hud").unwrap().clone();
+    let sha = template.versions[0].file.sha256.clone();
+    let mod_with = |id: &str, versions: &[&str], requires: &[(&str, &str)]| {
+        let mut p = template.clone();
+        p.id = id.into();
+        p.name = id.into();
+        p.versions = versions
+            .iter()
+            .map(|v| {
+                let mut w = template.versions[0].clone();
+                w.version = (*v).into();
+                w.requires = requires
+                    .iter()
+                    .map(|(r, version)| index::Requirement {
+                        id: (*r).into(),
+                        version: (*version).into(),
+                        sha256: String::new(),
+                    })
+                    .collect();
+                w
+            })
+            .collect();
+        p
+    };
+    let planned = |index: &Index, installed: &installed::Installed, home: &Path| {
+        let app = index.project("app").unwrap();
+        let mut planner = InstallPlanner::new(index, home, installed);
+        planner.add(app, &app.versions[0], false, 0).unwrap();
+        planner
+            .steps
+            .iter()
+            .map(|s| (s.project.id.clone(), s.version.version.clone()))
+            .collect::<Vec<_>>()
+    };
+    let core = mod_with("core", &["2.0.0", "1.9.0", "1.5.0"], &[]);
+    let installed_entry = |version: &str| installed::Entry {
+        source: SourceId::Horizon,
+        project: "core".into(),
+        slug: "core".into(),
+        title: "core".into(),
+        kind: Kind::Mod,
+        version: version.into(),
+        number: version.into(),
+        file: "horizon-mods/core.hmod".into(),
+        checksum: format!("SHA-256:{sha}"),
+        page: String::new(),
+        dependency: false,
+        verdict: None,
+        skipped: Vec::new(),
+        namespaces: Vec::new(),
+        required_deps: Vec::new(),
+    };
+    let with_core_file = |home: &Path| {
+        let f = home.join("horizon-mods/core.hmod");
+        fs::create_dir_all(f.parent().unwrap()).unwrap();
+        fs::copy(fixtures().join("coords_hud-0.1.0.hmod"), &f).unwrap();
+    };
+
+    // A manifest-style requirement ("^1", no file hash) resolves the newest version
+    // satisfying it, not the newest version overall.
+    let index = {
+        let mut i = base.clone();
+        i.projects = vec![mod_with("app", &["1.0.0"], &[("core", "^1")]), core.clone()];
+        i
+    };
+    let home = scratch("dep-req-newest");
+    let empty = installed::Installed::default();
+    assert_eq!(
+        planned(&index, &empty, &home),
+        [
+            ("core".into(), "1.9.0".into()),
+            ("app".into(), "1.0.0".into())
+        ]
+    );
+    fs::remove_dir_all(&home).unwrap();
+
+    // An installed, enabled version satisfying the requirement is kept, not replaced by the newest.
+    let home = scratch("dep-req-installed");
+    with_core_file(&home);
+    java::set_enabled(&home, "core", true).unwrap();
+    let already = installed::Installed {
+        entries: vec![installed_entry("1.5.0")],
+    };
+    assert_eq!(
+        planned(&index, &already, &home),
+        [("app".into(), "1.0.0".into())]
+    );
+    // When the installed satisfying dependency is switched off, the planner schedules it so
+    // installation turns it back on instead of leaving the dependent broken.
+    java::set_enabled(&home, "core", false).unwrap();
+    assert_eq!(
+        planned(&index, &already, &home),
+        [
+            ("core".into(), "1.5.0".into()),
+            ("app".into(), "1.0.0".into()),
+        ]
+    );
+    fs::remove_dir_all(&home).unwrap();
+
+    // Short version strings like "1.5" satisfy "^1" just like `parse_version` in manifests.
+    let short_index = {
+        let mut i = base.clone();
+        i.projects = vec![
+            mod_with("app", &["1.0.0"], &[("core", "^1")]),
+            mod_with("core", &["2", "1.5"], &[]),
+        ];
+        i
+    };
+    let home = scratch("dep-req-short-ver");
+    assert_eq!(
+        planned(&short_index, &empty, &home),
+        [
+            ("core".into(), "1.5".into()),
+            ("app".into(), "1.0.0".into()),
+        ]
+    );
+    fs::remove_dir_all(&home).unwrap();
+
+    // Two requirements satisfied by the installed version plan it once, with no conflict:
+    // left wants ^1, right wants >=1.5 <2; the newest (^1) would be 1.9.0 for one of them.
+    let index = {
+        let mut i = base.clone();
+        i.projects = vec![
+            mod_with("app", &["1.0.0"], &[("left", "^1"), ("right", "^1")]),
+            mod_with("left", &["1.0.0"], &[("core", "^1")]),
+            mod_with("right", &["1.0.0"], &[("core", ">=1.5, <2")]),
+            core.clone(),
+        ];
+        i
+    };
+    let home = scratch("dep-req-selected");
+    with_core_file(&home);
+    java::set_enabled(&home, "core", true).unwrap();
+    assert_eq!(
+        planned(&index, &already, &home),
+        [
+            ("left".into(), "1.0.0".into()),
+            ("right".into(), "1.0.0".into()),
+            ("app".into(), "1.0.0".into()),
+        ]
+    );
+    fs::remove_dir_all(&home).unwrap();
+
+    // A requirement nothing satisfies, and one that does not parse, fail before any install.
+    for (name, want) in [("dep-req-none", "^3"), ("dep-req-bad", "not a req!!")] {
+        let index = {
+            let mut i = base.clone();
+            i.projects = vec![mod_with("app", &["1.0.0"], &[("core", want)]), core.clone()];
+            i
+        };
+        let home = scratch(name);
+        let app = index.project("app").unwrap();
+        let mut planner = InstallPlanner::new(&index, &home, &empty);
+        let err = planner.add(app, &app.versions[0], false, 0).unwrap_err();
+        assert!(
+            err.contains("isn't in Horizon's registry") && err.contains(want),
+            "{err}"
+        );
+        fs::remove_dir_all(&home).unwrap();
+    }
+}
+
+#[test]
+fn details_dependencies_uses_newest_installable_version() {
+    let mut index = sample();
+    let template = index.project("coords_hud").unwrap().clone();
+    let mut core = template.clone();
+    core.id = "core".into();
+    core.name = "Core Lib".into();
+    let mut new_lib = template.clone();
+    new_lib.id = "new_lib".into();
+    new_lib.name = "New Lib".into();
+
+    let mut app = template.clone();
+    app.id = "app".into();
+    app.name = "App".into();
+    let mut v2_other_game = template.versions[0].clone();
+    v2_other_game.version = "2.0.0".into();
+    v2_other_game.game = "99.9".into();
+    v2_other_game.dependencies = vec![index::Requirement {
+        id: "new_lib".into(),
+        version: "^1".into(),
+        sha256: String::new(),
+    }];
+    let mut v1_installable = template.versions[0].clone();
+    v1_installable.version = "1.0.0".into();
+    v1_installable.dependencies = vec![index::Requirement {
+        id: "core".into(),
+        version: "^1".into(),
+        sha256: String::new(),
+    }];
+    app.versions = vec![v2_other_game, v1_installable];
+    index.projects = vec![app, core, new_lib];
+
+    let deps = details_dependencies(&index, index.project("app").unwrap());
+    assert_eq!(deps.len(), 1);
+    assert_eq!(deps[0].id, "core");
+    assert_eq!(deps[0].name.as_deref(), Some("Core Lib"));
+}
+
+#[test]
+fn older_registry_packs_remain_selectable_with_a_warning() {
+    use super::super::{pick, Support};
+    let index = sample();
+    let mut p = index.project("coords_hud").unwrap().clone();
+    p.versions[0].game = "26.3".into();
+    for kind in [index::Kind::ResourcePack, index::Kind::DataPack] {
+        p.kind = kind;
+        let project = project_of(&index, &p).unwrap();
+        assert!(matches!(project.support(), Support::Partial(_)));
+        let versions = [version_of(&index, &p, &p.versions[0])];
+        assert_eq!(
+            pick(project.kind, &versions, false).unwrap().game_versions,
+            ["26.3"]
+        );
+    }
+}
+
+#[test]
+fn search_page_reports_total_before_slicing() {
+    let mut index = sample();
+    let base = index.projects[0].clone();
+    index.projects = (0..5)
+        .map(|i| {
+            let mut p = base.clone();
+            p.id = format!("mod_{i}");
+            p.name = format!("Mod {i}");
+            p.downloads = (5 - i) as u64;
+            p
+        })
+        .collect();
+
+    let mut query = Query::new("", Kind::Mod);
+    query.limit = 2;
+
+    let p0 = search_page(&index, &query);
+    assert_eq!(p0.total, Some(5));
+    assert_eq!(p0.projects.len(), 2);
+    assert_eq!(p0.next_offset, Some(2));
+
+    query.offset = 2;
+    let p1 = search_page(&index, &query);
+    assert_eq!(p1.total, Some(5));
+    assert_eq!(p1.projects.len(), 2);
+    assert_eq!(p1.next_offset, Some(4));
+
+    query.offset = 4;
+    let p2 = search_page(&index, &query);
+    assert_eq!(p2.total, Some(5));
+    assert_eq!(p2.projects.len(), 1);
+    assert_eq!(p2.next_offset, None);
+}
+
+#[test]
+fn works_with_my_build_hides_incompatible_wasm_mods_and_unfiltered_blocks_install() {
+    use super::super::Support;
+    let mut index = sample();
+    let template = index.project("coords_hud").unwrap().clone();
+
+    // A pre-Dec-7 Wasm mod whose newest version imports removed clipboard calls and whose
+    // previous version uses the pre-named-calls legacy transport (the `zoom` case).
+    let mut broken_wasm = template.clone();
+    broken_wasm.id = "zoom".into();
+    broken_wasm.name = "Zoom".into();
+    broken_wasm.downloads = 10_000;
+    let mut v_denied = template.versions[0].clone();
+    v_denied.version = "3.0.3".into();
+    v_denied.game = "26.3".into();
+    v_denied.wasm = Some(index::Wasm {
+        denied_calls: vec!["ClientHost::clipboard_text".into()],
+        legacy_transport: false,
+        sdk: None,
+    });
+    let mut v_legacy = template.versions[0].clone();
+    v_legacy.version = "3.0.2".into();
+    v_legacy.game = "26.3".into();
+    v_legacy.wasm = Some(index::Wasm {
+        denied_calls: Vec::new(),
+        legacy_transport: true,
+        sdk: None,
+    });
+    broken_wasm.versions = vec![v_denied, v_legacy];
+
+    // A compatible Wasm mod carried over from 26.3 stays visible and installable.
+    let mut clean_wasm = template.clone();
+    clean_wasm.id = "clean_wasm".into();
+    clean_wasm.name = "Clean Wasm".into();
+    clean_wasm.downloads = 50;
+    clean_wasm.versions[0].game = "26.3".into();
+    clean_wasm.versions[0].wasm = Some(index::Wasm::default());
+
+    index.projects = vec![template, broken_wasm, clean_wasm];
+
+    // Default ("Works with my build" on) hides the incompatible Wasm mod.
+    let works_query = Query::new("", Kind::Mod);
+    assert!(works_query.filters.works_on);
+    let visible: Vec<String> = search(&index, &works_query)
+        .into_iter()
+        .map(|p| p.id)
+        .collect();
+    assert!(visible.iter().any(|id| id == "coords_hud"), "{visible:?}");
+    assert!(visible.iter().any(|id| id == "clean_wasm"), "{visible:?}");
+    assert!(!visible.iter().any(|id| id == "zoom"), "{visible:?}");
+
+    // Turning "Works with my build" off lists it last as blocked and non-installable.
+    let mut unfiltered = Query::new("", Kind::Mod);
+    unfiltered.filters.works_on = false;
+    let all = search(&index, &unfiltered);
+    let zoom_card = all.iter().find(|p| p.id == "zoom").unwrap();
+    assert_eq!(all.last().unwrap().id, "zoom");
+    match zoom_card.support() {
+        Support::No(reason) => {
+            assert!(reason.contains("ClientHost::clipboard_text"), "{reason}");
+        }
+        other => panic!("expected Support::No for incompatible Wasm mod, got {other:?}"),
+    }
+    let zoom = index.project("zoom").unwrap();
+    assert!(newest(&index, zoom).is_err());
+    let versions: Vec<_> = zoom
+        .versions
+        .iter()
+        .map(|v| version_of(&index, zoom, v))
+        .collect();
+    assert!(versions[0].blocked.is_some());
+    assert!(versions[1].blocked.is_some());
+}
+
+#[test]
+fn version_picker_skips_incompatible_wasm_and_install_checks_legacy_index_downloads() {
+    let mut index = sample();
+    let template = index.project("coords_hud").unwrap().clone();
+
+    // Newest version is incompatible Wasm; older version is compatible -> pick the older one.
+    let mut mixed = template.clone();
+    mixed.id = "mixed_wasm".into();
+    mixed.name = "Mixed Wasm".into();
+    let mut v_bad = template.versions[0].clone();
+    v_bad.version = "2.0.0".into();
+    v_bad.wasm = Some(index::Wasm {
+        denied_calls: vec!["ClientHost::set_clipboard_text".into()],
+        legacy_transport: false,
+        sdk: None,
+    });
+    let mut v_good = template.versions[0].clone();
+    v_good.version = "1.0.0".into();
+    v_good.wasm = Some(index::Wasm::default());
+    mixed.versions = vec![v_bad, v_good];
+    assert_eq!(
+        installable(&index, &mixed).map(|v| v.version.as_str()),
+        Some("1.0.0")
+    );
+    assert_eq!(newest(&index, &mixed).unwrap().version, "1.0.0");
+
+    // Even when an older `index.json` omits `wasm`, installing a downloaded `.hmod` that
+    // imports a denied Wasm call is refused before writing to `horizon-mods/`.
+    let dir = scratch("wasm-legacy-index-install");
+    let home = dir.join("home");
+    fs::create_dir_all(&home).unwrap();
+    // Minimal valid Wasm module importing `ClientHost::clipboard_text#00000000000000ff`.
+    let module: Vec<u8> = {
+        let mut out = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        let mut section = |id: u8, body: &[u8]| {
+            out.push(id);
+            let mut len = body.len();
+            loop {
+                let mut byte = (len & 0x7f) as u8;
+                len >>= 7;
+                if len != 0 {
+                    byte |= 0x80;
+                }
+                out.push(byte);
+                if len == 0 {
+                    break;
+                }
+            }
+            out.extend_from_slice(body);
+        };
+        let encode_str = |s: &str, buf: &mut Vec<u8>| {
+            buf.push(s.len() as u8);
+            buf.extend_from_slice(s.as_bytes());
+        };
+        // Custom section `dylink.0` with MemInfo(0, 0, 0, 0).
+        let mut dylink = Vec::new();
+        encode_str("dylink.0", &mut dylink);
+        dylink.extend_from_slice(&[1, 4, 0, 0, 0, 0]);
+        section(0, &dylink);
+        // Type section: 1 func type `() -> ()`.
+        section(1, &[1, 0x60, 0, 0]);
+        // Import section: `env::memory` (memory 1) + `horizon::ClientHost::clipboard_text#00000000000000ff` (func 0).
+        let mut imports = vec![2];
+        encode_str("env", &mut imports);
+        encode_str("memory", &mut imports);
+        imports.extend_from_slice(&[0x02, 0x00, 0x01]);
+        encode_str("horizon", &mut imports);
+        encode_str("ClientHost::clipboard_text#00000000000000ff", &mut imports);
+        imports.extend_from_slice(&[0x00, 0x00]);
+        section(2, &imports);
+        // Function section: 3 functions of type 0.
+        section(3, &[3, 0, 0, 0]);
+        // Export section: `horizon_layout` (1), `horizon_in` (2), `horizon_hook` (3).
+        let mut exports = vec![3];
+        for (idx, name) in [
+            (1u8, "horizon_layout"),
+            (2, "horizon_in"),
+            (3, "horizon_hook"),
+        ] {
+            encode_str(name, &mut exports);
+            exports.extend_from_slice(&[0x00, idx]);
+        }
+        section(7, &exports);
+        // Code section: 3 empty bodies.
+        section(10, &[3, 2, 0, 0x0b, 2, 0, 0x0b, 2, 0, 0x0b]);
+        out
+    };
+    let manifest = format!(
+        "id = \"bad_wasm\"\nname = \"Bad Wasm\"\nversion = \"1.0.0\"\napi = \"0.2\"\n\
+         capabilities = [\"registries\"]\n[wasm]\nsha512 = \"{}\"\ntoolchain = \"1.99.1\"\n\
+         built_with = \"test\"\n",
+        horizon_platform::mod_package::manifest::sha512_of(&module)
+    );
+    let hmod_bytes =
+        horizon_platform::mod_package::Package::write_files(&manifest, &[("mod.wasm", &module)])
+            .unwrap();
+    let hmod_path = dir.join("bad_wasm-1.0.0.hmod");
+    fs::write(&hmod_path, &hmod_bytes).unwrap();
+
+    let mut bad_project = template;
+    bad_project.id = "bad_wasm".into();
+    bad_project.name = "Bad Wasm".into();
+    bad_project.key = None;
+    let mut v = bad_project.versions[0].clone();
+    v.version = "1.0.0".into();
+    v.api = "0.2".into();
+    v.side = Some(mod_vocab::Side::Client);
+    v.capabilities = vec![horizon_platform::mod_package::Capability::Registries].into();
+    v.game = GAME.into();
+    v.wasm = None; // Simulates an older `index.json` built before `wasm` metadata existed.
+    v.file = index::File {
+        name: "bad_wasm-1.0.0.hmod".into(),
+        url: format!("file://{}", hmod_path.display()),
+        size: hmod_bytes.len() as u64,
+        sha256: index::sha256(&hmod_bytes),
+        signature: None,
+    };
+    bad_project.versions = vec![v];
+    index.projects = vec![bad_project];
+
+    let project = project_of(&index, &index.projects[0]).unwrap();
+    let err = install_from(&index, &Files::LOCAL, &project, &home, &|_, _| {}).unwrap_err();
+    assert!(err.contains("ClientHost::clipboard_text"), "{err}");
+    assert!(!home.join("horizon-mods/bad_wasm.hmod").exists());
+
+    // Reusing an already-installed incompatible version with an older index must also refuse
+    // before re-enabling the mod.
+    fs::create_dir_all(home.join("horizon-mods")).unwrap();
+    fs::write(home.join("horizon-mods/bad_wasm.hmod"), &hmod_bytes).unwrap();
+    java::set_enabled(&home, "bad_wasm", false).unwrap();
+    let entry = serde_json::json!({
+        "source": "horizon",
+        "project": "bad_wasm",
+        "slug": "bad_wasm",
+        "title": "Bad Wasm",
+        "kind": "mod",
+        "version": "1.0.0",
+        "number": "1.0.0",
+        "file": "horizon-mods/bad_wasm.hmod",
+        "checksum": format!("SHA-256:{}", index::sha256(&hmod_bytes)),
+        "page": ""
+    });
+    installed::Installed {
+        entries: vec![serde_json::from_value(entry).unwrap()],
+    }
+    .save(&home)
+    .unwrap();
+    let reuse_err = install_from(&index, &Files::LOCAL, &project, &home, &|_, _| {}).unwrap_err();
+    assert!(
+        reuse_err.contains("ClientHost::clipboard_text"),
+        "{reuse_err}"
+    );
+    assert!(
+        !java::is_enabled(&home, "bad_wasm"),
+        "reused incompatible Wasm mod must not be re-enabled"
+    );
+    let _ = fs::remove_dir_all(&dir);
 }

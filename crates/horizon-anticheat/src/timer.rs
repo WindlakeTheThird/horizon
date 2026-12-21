@@ -30,8 +30,24 @@ impl Default for Balance {
 impl Balance {
     /// The start of a server tick that came `elapsed_ms` after the previous one.
     pub fn elapse(&mut self, elapsed_ms: f64, config: &TimerConfig) {
-        self.ms = self.ms.min(config.max_lag_ms) + elapsed_ms;
-        self.window_ms = (self.window_ms + elapsed_ms).min(FLAG_WINDOW_MS);
+        if !self.ms.is_finite() {
+            self.ms = 0.0;
+        }
+        if !self.window_ms.is_finite() {
+            self.window_ms = FLAG_WINDOW_MS;
+        }
+        let elapsed = if elapsed_ms.is_finite() && elapsed_ms > 0.0 {
+            elapsed_ms
+        } else {
+            0.0
+        };
+        let max_lag = if config.max_lag_ms.is_finite() && config.max_lag_ms >= 0.0 {
+            config.max_lag_ms
+        } else {
+            0.0
+        };
+        self.ms = self.ms.min(max_lag) + elapsed;
+        self.window_ms = (self.window_ms + elapsed).min(FLAG_WINDOW_MS);
     }
 
     /// Consumes the 10-second flag window if ready, returning whether this flag should count.
@@ -48,11 +64,42 @@ impl Balance {
     /// client is further ahead than the tolerance; the balance starts again from zero then, so a
     /// sustained speed-up is flagged again each time it gets that far ahead.
     pub fn tick_end(&mut self, tick_rate: f32, config: &TimerConfig) -> Option<f64> {
-        self.ms -= 1000.0 / f64::from(tick_rate.max(1.0));
-        if self.ms < -config.tolerance_ms {
+        self.tick_end_with_context(tick_rate, 0.0, 50.0, config)
+            .map(|(ahead, _)| ahead)
+    }
+
+    /// Context-aware `tick_end` that scales tolerance by measured connection `jitter_ms` and
+    /// server tick duration (`server_tick_ms`), returning `Some((ahead_ms, effective_tolerance_ms))`.
+    pub fn tick_end_with_context(
+        &mut self,
+        tick_rate: f32,
+        jitter_ms: f64,
+        server_tick_ms: f64,
+        config: &TimerConfig,
+    ) -> Option<(f64, f64)> {
+        let rate = if tick_rate.is_finite() {
+            tick_rate.max(1.0)
+        } else {
+            20.0
+        };
+        let jitter = if jitter_ms.is_finite() && jitter_ms > 0.0 {
+            jitter_ms
+        } else {
+            0.0
+        };
+        let tick_ms = if server_tick_ms.is_finite() && server_tick_ms > 50.0 {
+            server_tick_ms
+        } else {
+            50.0
+        };
+        let spike_extra = (tick_ms - 50.0).min(config.tick_spike_tolerance_ms.max(0.0));
+        let effective_tol =
+            config.tolerance_ms + jitter * config.jitter_factor.max(0.0) + spike_extra;
+        self.ms -= 1000.0 / f64::from(rate);
+        if self.ms < -effective_tol {
             let ahead = -self.ms;
             self.ms = 0.0;
-            return Some(ahead);
+            return Some((ahead, effective_tol));
         }
         None
     }
@@ -173,5 +220,15 @@ mod tests {
         }
         let flagged = (0..60).any(|_| b.tick_end(20.0, &c).is_some());
         assert!(flagged);
+    }
+
+    #[test]
+    fn non_finite_or_negative_elapsed_never_poisons_balance() {
+        let (mut b, c) = (Balance::default(), TimerConfig::default());
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -100.0] {
+            b.elapse(bad, &c);
+            assert!(b.ms.is_finite());
+        }
+        assert_eq!(b.tick_end(20.0, &c), None);
     }
 }

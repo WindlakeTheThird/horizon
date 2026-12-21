@@ -9,6 +9,7 @@ pub mod jigsaw;
 pub mod legacy;
 pub mod mansion;
 pub mod mineshaft;
+pub mod mod_candidates;
 pub mod mod_types;
 pub mod monument;
 pub mod monument_floor;
@@ -217,6 +218,12 @@ impl StateTransforms {
         rotation: Rotation,
     ) -> BlockStateId {
         crate::native_worldgen_hooks::rotate(state, pos, rotation, self.rotate(state, rotation))
+    }
+    /// `BlockState.mirror(mirror)` as a template places `state` at `pos`, before
+    /// [`Self::rotate_at`]: this table's mirrored state, or another state of the block its
+    /// parts answer (`mirror`). Every template placement mirrors its states through here.
+    pub fn mirror_at(&self, state: BlockStateId, pos: [i32; 3], mirror: Mirror) -> BlockStateId {
+        crate::native_worldgen_hooks::mirror(state, pos, mirror, self.mirror(state, mirror))
     }
     pub fn mirror(&self, state: BlockStateId, mirror: Mirror) -> BlockStateId {
         match mirror {

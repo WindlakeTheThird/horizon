@@ -21,12 +21,10 @@ impl Game<'_> {
         }
         self.player_broke_block(state);
         // Block.playerWillDestroy's destroy event (particles and the break
-        // sound), which BaseFireBlock skips: the server's extinguish sound
-        // is all a player hears.
-        if !self.res.facts().get(state).has_class("BaseFireBlock") {
-            self.play_break_sound(pos, state);
-            self.destroy_particles(pos, state);
-        }
+        // sound). 26.4 dropped BaseFireBlock's override, so fire predicts
+        // them too.
+        self.play_break_sound(pos, state);
+        self.destroy_particles(pos, state);
         // `level.setBlock(pos, fluidState.createLegacyBlock(), 11)`: a waterlogged block,
         // kelp or seagrass leaves its water, the state the server's update will carry,
         // and updates neighbour shapes locally while reconciling every resulting write
@@ -55,5 +53,35 @@ impl Game<'_> {
             }
         }
         self.mining = None;
+    }
+
+    /// `RedStoneOreBlock.attack` on this client: `interact` lights an unlit
+    /// ore locally (`setBlockAndUpdate(state.with(LIT, true))`) after the
+    /// dust. Recorded as predicted under the START sequence, so the ack
+    /// restores the server's state when the break was refused.
+    pub(super) fn predict_redstone_ore_lit(
+        &mut self,
+        pos: [i32; 3],
+        state: BlockStateId,
+        seq: i32,
+    ) {
+        if !matches!(
+            &*self.block_name(pos),
+            "minecraft:redstone_ore" | "minecraft:deepslate_redstone_ore"
+        ) {
+            return;
+        }
+        let registry = self.pack.assets.registry;
+        let Some(mut lit) = registry.state(state).cloned() else {
+            return;
+        };
+        if lit.properties.get("lit").map(String::as_str) == Some("true") {
+            return;
+        }
+        lit.properties.insert("lit".into(), "true".into());
+        if let Ok(lit_state) = registry.resolve(&lit) {
+            let at = horizon_core::position::BlockPos::new(pos[0], pos[1], pos[2]);
+            self.predict_blocks(&vec![(at, lit_state)], seq);
+        }
     }
 }

@@ -92,19 +92,17 @@ impl Game<'_> {
         let Some(guest) = guest else {
             return Err("command harness: owner is not connected".into());
         };
-        let (conn, dim, back) = (guest.conn, super::Dim::from_name(guest.dimension), self.dim);
-        self.enter_level(dim)?;
-        let swap = self
-            .enter_guest_in_dimension(conn, back)
-            .ok_or("command harness: owner is already acting")?;
-        let result = self.in_entered_turn(swap, f);
-        if let Some(host) = self.lan.as_mut() {
-            host.hub.sync_all_effects();
-        }
-        self.run_level_teleports();
-        let restored = self.enter_level(back);
-        restored?;
-        result
+        let conn = guest.conn;
+        self.in_guest_level(guest.dimension, |game, back| {
+            let swap = game.enter_guest_in_dimension(conn, back)?;
+            let result = game.in_entered_turn(swap, f);
+            if let Some(host) = game.lan.as_mut() {
+                host.hub.sync_all_effects();
+            }
+            game.run_level_teleports();
+            Some(result)
+        })
+        .ok_or("command harness: cannot enter the owner's turn")?
     }
 
     /// The connected owner's authoritative block/crafting menu, without
@@ -298,14 +296,17 @@ impl Game<'_> {
                         self.adv.announced.drain(earlier.min(len)..end).collect()
                     };
                     if let Some(host) = self.lan.as_mut() {
-                        for text in &earned {
-                            host.hub
-                                .system_message(horizon_client::lan::data::component_nbt(
-                                    &text.component(),
-                                ));
+                        for (player, text) in &earned {
+                            let content =
+                                horizon_client::lan::data::component_nbt(&text.component());
+                            if let Some(uuid) = *player {
+                                host.hub.system_message_about(uuid, content, |_| true);
+                            } else {
+                                host.hub.system_message(content);
+                            }
                         }
                     }
-                    let mut messages = earned;
+                    let mut messages: Vec<_> = earned.into_iter().map(|(_, text)| text).collect();
                     messages.extend(self.chat_capture.take().unwrap_or_default());
                     let results = self.cmds.results.take().unwrap_or_default();
                     if op["record"].as_bool() != Some(false) || op["trace"].as_bool() == Some(true)
@@ -358,6 +359,31 @@ impl Game<'_> {
                     let state = self.harness_owner(|g| g.raid_fixture_state(&op))?;
                     let row = json!({"cmd":format!("#raid_state {} {}",op["label"].as_str().unwrap_or(""),op["id"]),
                         "messages":[],"results":[],"state":state});
+                    out.push_str(&row.to_string());
+                    out.push('\n');
+                }
+                "mob_repellent" => {
+                    // NEAREST_REPELLENT is not serialized by Brain.Packed.
+                    let uuid = u128::from_str_radix(
+                        &op["uuid"]
+                            .as_str()
+                            .ok_or("repellent state: missing UUID")?
+                            .replace('-', ""),
+                        16,
+                    )?;
+                    let present = self.harness_owner(|g| {
+                        let Some(super::commands::Target::Mob(id)) = g.target_by_uuid(uuid) else {
+                            return Err("repellent state: UUID is not a loaded mob".into());
+                        };
+                        let m = g
+                            .mobs
+                            .iter()
+                            .find(|m| m.id == id && m.alive() && !m.removed)
+                            .ok_or("repellent state: missing live actor")?;
+                        Ok(m.extra.repellent.is_some())
+                    })?;
+                    let row = json!({"cmd":format!("#mob_repellent {uuid:032x}"),
+                        "messages":[],"results":[],"state":{"repellent":present}});
                     out.push_str(&row.to_string());
                     out.push('\n');
                 }
@@ -1163,6 +1189,22 @@ impl Game<'_> {
                         .as_ref()
                         .ok_or("command harness: no server")?
                         .owner;
+                    // The oracle's player has no connection, so a `/tp` never leaves it
+                    // waiting on a client. Let this guest's client accept the teleport
+                    // (handleAcceptTeleportPacket) on connection-only passes before it
+                    // clicks, since a click is refused while one is pending.
+                    while self.lan.as_ref().is_some_and(|h| {
+                        h.hub
+                            .guests
+                            .iter()
+                            .any(|g| g.uuid == owner && g.awaiting_teleport.is_some())
+                    }) {
+                        self.tick_server(true)?;
+                        if Instant::now() > deadline {
+                            return Err("command harness: owner never accepted its teleport".into());
+                        }
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
                     self.in_owner_level(|g| -> Result<()> {
                         let conn = g
                             .lan
@@ -1371,97 +1413,5 @@ fn parse_random_tick_op(op: &Value) -> Result<RandomTickOp> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use horizon_core::position::BlockPos;
-    use horizon_core::random::{LegacyRandom, LevelRandom, RandomSource};
-
-    #[test]
-    fn parse_random_tick_op_validates_pos_n_and_seed() {
-        let parsed = parse_random_tick_op(&json!({
-            "op": "random_tick",
-            "pos": [12, 64, -8],
-            "n": 7,
-            "seed": 123456789_i64,
-            "record": true,
-        }))
-        .unwrap();
-        assert_eq!(
-            parsed,
-            RandomTickOp {
-                pos: BlockPos::new(12, 64, -8),
-                n: 7,
-                seed: Some(123456789),
-                record: true,
-            }
-        );
-
-        let defaults = parse_random_tick_op(&json!({
-            "op": "random_tick",
-            "pos": [-30_000_000, -2032, 30_000_000],
-        }))
-        .unwrap();
-        assert_eq!(
-            defaults,
-            RandomTickOp {
-                pos: BlockPos::new(-30_000_000, -2032, 30_000_000),
-                n: 1,
-                seed: None,
-                record: false,
-            }
-        );
-
-        for invalid in [
-            json!({"op": "random_tick"}),
-            json!({"op": "random_tick", "pos": [1, 2]}),
-            json!({"op": "random_tick", "pos": [1.5, 2, 3]}),
-            json!({"op": "random_tick", "pos": [30_000_001, 0, 0]}),
-            json!({"op": "random_tick", "pos": [0, 2032, 0]}),
-            json!({"op": "random_tick", "pos": [0, -2033, 0]}),
-            json!({"op": "random_tick", "pos": [0, 0, 0], "n": -1}),
-            json!({"op": "random_tick", "pos": [0, 0, 0], "n": 4097}),
-            json!({"op": "random_tick", "pos": [0, 0, 0], "n": "1"}),
-            json!({"op": "random_tick", "pos": [0, 0, 0], "seed": 1.5}),
-            json!({"op": "random_tick", "pos": [0, 0, 0], "seed": null}),
-        ] {
-            assert!(
-                parse_random_tick_op(&invalid).is_err(),
-                "expected error for {invalid}"
-            );
-        }
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn seeded_random_tick_op_ticks_position_and_restores_level_random() {
-        super::super::native_entity_refs::tests::with_game(|game| {
-            let level_seed = 987654321_i64;
-            game.world.random = LevelRandom::for_level(LegacyRandom::new(level_seed));
-            let expected_next = LevelRandom::for_level(LegacyRandom::new(level_seed)).next_long();
-
-            let pos = BlockPos::new(5, 64, 5);
-            assert!(game.run_command("setblock 5 64 5 minecraft:farmland[moisture=7]"));
-            let before = game.world.block(pos.x, pos.y, pos.z);
-
-            let op = parse_random_tick_op(&json!({
-                "op": "random_tick",
-                "pos": [pos.x, pos.y, pos.z],
-                "n": 1,
-                "seed": 42,
-            }))
-            .unwrap();
-            game.run_random_tick_op(op).unwrap();
-
-            assert_eq!(
-                game.world.random.next_long(),
-                expected_next,
-                "seeded random_tick must not disturb the level random source"
-            );
-            assert_ne!(
-                game.world.block(pos.x, pos.y, pos.z),
-                before,
-                "seeded random_tick should advance farmland moisture at the chosen position"
-            );
-        });
-    }
-}
+#[path = "command_harness/tests.rs"]
+mod tests;

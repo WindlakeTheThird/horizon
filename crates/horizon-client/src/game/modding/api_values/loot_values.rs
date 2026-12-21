@@ -46,7 +46,12 @@ pub(crate) fn dispatch_loot_condition(
 
 struct LootAbilityHost;
 impl mod_api::Host for LootAbilityHost {}
-mod_api::impl_host_areas!(LootAbilityHost);
+mod_api::impl_host_areas!(LootAbilityHost, except(items));
+impl mod_api::prelude::ItemsHost for LootAbilityHost {
+    fn item_abilities(&self) -> Vec<String> {
+        crate::game::item_abilities::ability::names()
+    }
+}
 
 pub(crate) fn dispatch_loot_ability(tool: &engine::LootStack, ability: &str, holds: &mut bool) {
     if !mod_api::__private::item_listens(mod_api::HookId::CanPerformAction, &tool.item) {
@@ -111,6 +116,7 @@ mod tests {
             kind: "minecraft:arrow".into(),
             source: Some(engine::LootEntity::new("minecraft:skeleton")),
             direct: Some(engine::LootEntity::new("minecraft:arrow")),
+            is_direct: Some(false),
         };
         let value = engine::LootContext {
             queried_table_id: None,

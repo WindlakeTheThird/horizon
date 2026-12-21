@@ -11,10 +11,12 @@ use super::{
 };
 use crate::health::DamageLevel;
 use horizon_core::{geometry::Vec3, random::RandomSource};
-use horizon_world::attributes::{Modifier, Operation};
+use horizon_world::attributes::{Modifier, Operation, Packed};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
+mod registry;
+pub use registry::Archetypes;
 
 // Sulfur cube state (on top of `cube`'s `size`, `counter` jump delay,
 // `flag` aggressive, `flag2` was on ground, `vector[0]` direction):
@@ -265,14 +267,17 @@ fn test_archetype_items() {
 }
 /// `matchingArchetypes`: the last one wins (as `collectEquipmentChanges`
 /// leaves it), buoyancy if any.
-pub fn archetype_of(item: &str) -> Option<&'static Archetype> {
+pub fn archetype_of(item: &str) -> Option<Archetype> {
+    if let Some(table) = registry::current() {
+        return table.body(item);
+    }
     let items = ITEMS.get()?;
     ARCHETYPES
         .iter()
         .zip(items)
         .rev()
         .find(|(_, set)| set.contains(item))
-        .map(|(a, _)| a)
+        .map(|(a, _)| *a)
 }
 /// `matchingArchetypes`: every archetype whose tag holds the item, in
 /// registry order.
@@ -349,6 +354,29 @@ pub fn adopt_body(m: &mut Mob) {
         return;
     };
     let old = std::mem::replace(&mut m.extra.adopted_body, new.clone());
+    if let Some(table) = registry::current() {
+        for (attr, modifier) in old
+            .as_deref()
+            .into_iter()
+            .flat_map(|id| table.modifiers(id))
+        {
+            if let Some(key) = map.catalog().id(attr) {
+                let _ = map.edit(key, |inst, observer| inst.remove(modifier.id(), observer));
+            }
+        }
+        for (attr, modifier) in new
+            .as_deref()
+            .into_iter()
+            .flat_map(|id| table.modifiers(id))
+        {
+            if let Some(key) = map.catalog().id(attr) {
+                let _ = map.edit(key, |inst, observer| {
+                    inst.add_or_update_transient(modifier.clone(), observer)
+                });
+            }
+        }
+        return;
+    }
     for a in old.as_deref().into_iter().flat_map(matching) {
         for (attribute, id, _, _) in attribute_modifiers(a) {
             if let Some(key) = map.catalog().id(attribute) {
@@ -371,6 +399,9 @@ pub fn adopt_body(m: &mut Mob) {
 }
 /// `isSwallowableItem`: the `sulfur_cube_swallowable` tag.
 pub fn swallowable(m: &Mob, item: &str) -> bool {
+    if let Some(table) = registry::current() {
+        return table.swallowable(item);
+    }
     m.kind.tempt.iter().any(|t| t == item)
 }
 pub fn has_body(m: &Mob) -> bool {
@@ -603,8 +634,94 @@ pub(crate) mod adopt_body_tests {
         adopt_body(&mut other);
         assert_eq!(value(&mut other, KR), 0.0);
     }
+
+    /// `SulfurCube.knockback` reads `getAttributeValue(KNOCKBACK_RESISTANCE)`
+    /// on the cube's map: the archetype transient beside a permanent
+    /// modifier (a save's or `/attribute`'s), each scaling the launch by
+    /// `1 - resistance`, not the archetype amount alone.
+    #[test]
+    fn a_permanent_knockback_modifier_scales_the_launch_beside_the_archetype() {
+        fn launched(permanent: f64) -> Vec3 {
+            let mut m = cube(Some("minecraft:tnt"));
+            if permanent != 0.0 {
+                let key = map(&mut m).catalog().id(KR).unwrap();
+                let modifier = Modifier::new(
+                    "minecraft:test_permanent_knockback_resistance",
+                    permanent,
+                    Operation::AddValue,
+                )
+                .unwrap();
+                map(&mut m).edit(key, |i, o| i.add_permanent(modifier, o).unwrap());
+            }
+            adopt_body(&mut m);
+            assert!(super::knockback(
+                &mut m,
+                (1.0, 0.0),
+                Some([1.0, 0.0, 0.0]),
+                4.0,
+                None,
+            ));
+            m.velocity
+        }
+        let plain = launched(0.0);
+        let raised = launched(0.25);
+        // Explosive archetype resistance -1 beside the permanent +0.25:
+        // -0.75 against -1, so every component scales by 1.75/2.
+        for (got, want) in [raised.x, raised.y, raised.z]
+            .iter()
+            .zip([plain.x, plain.y, plain.z])
+        {
+            assert!(
+                (got - want * 0.875).abs() < 1e-6,
+                "{got} against {want} * 0.875"
+            );
+        }
+        assert!(plain.length_squared() > 0.0, "the launch moved the cube");
+    }
+
+    /// A reloaded cube's fresh map (created from the type's defaults on its
+    /// first tick) is seeded from what the load restored — knockback
+    /// resistance's permanent modifier from the finalize store beside the
+    /// archetype transient, another archetype attribute from its loaded
+    /// entry — instead of losing both at the reload.
+    #[test]
+    fn a_reloaded_cubes_map_keeps_its_saved_permanent_modifiers() {
+        use horizon_core::nbt::Tag;
+        let mut m = cube(Some("minecraft:tnt"));
+        crate::mobs::finalize::add_modifier(
+            &mut m,
+            crate::mobs::finalize::Attr::KnockbackResistance,
+            "minecraft:test_permanent_knockback_resistance",
+            0.25,
+            crate::mobs::finalize::Op::AddValue,
+        );
+        let saved = Tag::List(vec![Tag::compound([
+            ("id", Tag::String("minecraft:friction_modifier".into())),
+            ("base", Tag::Double(2.0f64.to_bits())),
+            (
+                "modifiers",
+                Tag::List(vec![Tag::compound([
+                    ("id", Tag::String("minecraft:test_friction".into())),
+                    ("amount", Tag::Double(0.5f64.to_bits())),
+                    ("operation", Tag::String("add_value".into())),
+                ])]),
+            ),
+        ])]);
+        m.extra.live.load(Some(&saved), |_| true);
+        let catalog = map(&mut m).catalog().clone();
+        let mut fresh = catalog.create("minecraft:sulfur_cube").unwrap();
+        seed_saved_attributes(&mut fresh, &m);
+        m.extra.armor_attributes = Some(Box::new(fresh));
+        assert_eq!(value(&mut m, FRICTION), 2.5, "the saved friction entry");
+        adopt_body(&mut m);
+        assert_eq!(
+            super::knockback_resistance(&m),
+            -0.75,
+            "explosive -1 beside the saved permanent +0.25, as before the reload"
+        );
+    }
 }
-pub fn archetype(m: &Mob) -> Option<&'static Archetype> {
+pub fn archetype(m: &Mob) -> Option<Archetype> {
     m.extra.body_id().and_then(archetype_of)
 }
 /// The explosion data `SulfurCube.explosionData` caches: the adopted body's,
@@ -618,7 +735,7 @@ pub fn adopted_explosion(m: &Mob) -> Option<(i32, f32, bool)> {
 }
 /// The archetype whose bounciness, friction and air drag attributes a
 /// sulfur cube's physics use (no other mob has those modifiers).
-pub fn physics(m: &Mob) -> Option<&'static Archetype> {
+pub fn physics(m: &Mob) -> Option<Archetype> {
     if m.species() == super::Species::SulfurCube {
         archetype(m)
     } else {
@@ -1247,11 +1364,106 @@ fn resistance(attribute: f64) -> f32 {
 fn push_factor(attribute: f64) -> f64 {
     (1.0 - attribute.clamp(-2.0, 1.0)).max(0.0)
 }
+/// `SulfurCube.knockback`'s and `playerPush`'s resistance:
+/// `getAttributeValue(KNOCKBACK_RESISTANCE)` on the cube's own map (the
+/// archetype's transient modifier with a save's or `/attribute`'s
+/// permanent ones beside it), falling back to the archetype's amount
+/// while no map stands, and to the mob's own value with no body.
+pub fn knockback_resistance(m: &Mob) -> f64 {
+    if let Some(map) = m.extra.armor_attributes.as_deref()
+        && let Some(key) = map.catalog().id("minecraft:knockback_resistance")
+        && let Some(instance) = map.instance(key)
+    {
+        return instance.value();
+    }
+    archetype(m).map_or_else(|| m.knockback_resistance(), |a| a.knockback_resistance)
+}
+/// Seeds a fresh archetype map with the saved base and permanent modifiers
+/// a load restored, before `adopt_body` adds the archetype's transient ones:
+/// knockback resistance from the finalize store (`read_attribute_modifiers`
+/// puts its permanent modifiers there; its base only when one was set), the
+/// other archetype attributes from the loaded entries the live map kept.
+/// Without this a reloaded cube loses a permanent `+0.25` knockback
+/// resistance (`-0.75` before the reload, the archetype's `-1` after it).
+pub fn seed_saved_attributes(
+    map: &mut horizon_world::attributes::entity::EntityAttributes,
+    m: &Mob,
+) {
+    use super::finalize::{Attr, Op};
+    use horizon_core::nbt::Tag;
+    for id in ARCHETYPE_ATTRIBUTES {
+        let (base, modifiers): (Option<f64>, Vec<Modifier>) =
+            if id == "minecraft:knockback_resistance" {
+                let Some(attrs) = m.extra.attributes.as_deref() else {
+                    continue;
+                };
+                let base = attrs
+                    .bases
+                    .iter()
+                    .find(|(attr, _)| *attr == Attr::KnockbackResistance)
+                    .map(|(_, value)| *value);
+                let modifiers: Vec<Modifier> = attrs
+                    .modifiers
+                    .iter()
+                    .filter(|x| x.attr == Attr::KnockbackResistance)
+                    .filter_map(|x| {
+                        let operation = match x.op {
+                            Op::AddValue => Operation::AddValue,
+                            Op::AddMultipliedBase => Operation::AddMultipliedBase,
+                            Op::AddMultipliedTotal => Operation::AddMultipliedTotal,
+                        };
+                        Modifier::new(&x.id, x.amount, operation).ok()
+                    })
+                    .collect();
+                if base.is_none() && modifiers.is_empty() {
+                    continue;
+                }
+                (base, modifiers)
+            } else if let Some(entry) = m.extra.live.saved_entry(id) {
+                let modifiers = match entry.get("modifiers") {
+                    Some(Tag::List(list)) => list
+                        .iter()
+                        .filter_map(|x| {
+                            let operation = match crate::save::text(x.get("operation")).as_deref() {
+                                Some("add_value") => Operation::AddValue,
+                                Some("add_multiplied_base") => Operation::AddMultipliedBase,
+                                Some("add_multiplied_total") => Operation::AddMultipliedTotal,
+                                _ => return None,
+                            };
+                            Modifier::new(
+                                &crate::save::text(x.get("id"))?,
+                                crate::save::float(x.get("amount"))?,
+                                operation,
+                            )
+                            .ok()
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                (crate::save::float(entry.get("base")), modifiers)
+            } else {
+                continue;
+            };
+        let Some(key) = map.catalog().id(id) else {
+            continue;
+        };
+        let base = base
+            .map(|value| {
+                map.catalog().definition(id).map_or(value, |definition| {
+                    crate::living_attributes::loaded_base(id, definition, value)
+                })
+            })
+            .or_else(|| map.base_value(key).ok())
+            .unwrap_or(0.0);
+        map.edit(key, |instance, observer| {
+            let _ = instance.apply(&Packed { base, modifiers }, observer);
+        });
+    }
+}
 /// What `SulfurCube.knockback` adds to the cube's movement for a blow of `damage`: the
 /// archetype's `powers` (horizontal, vertical) turned by where the blow came from (`from`, the
 /// direct entity: the direction of the knock) and, with the causing entity's `aim` (eye, view
 /// direction), by where it points; the rotation by height uses its feet (`attacker_feet`).
-#[allow(clippy::too_many_arguments)]
 fn launch(
     powers: (f32, f32),
     resistance: f32,
@@ -1338,7 +1550,7 @@ pub fn knockback(
     let from = from.unwrap_or([m.position.x, m.position.y, m.position.z]);
     let delta = launch(
         (a.horizontal_power, a.vertical_power),
-        resistance(a.knockback_resistance),
+        resistance(knockback_resistance(m)),
         damage,
         direction,
         aim.map_or(from, |a| a.feet),
@@ -1361,7 +1573,11 @@ pub fn knockback(
     true
 }
 /// `SulfurCube.tickFuse`: count down and discard at zero before the living
-/// tick, including NoAI cubes. Pickup and push cooldowns belong to AI instead.
+/// tick, including NoAI cubes. Pickup and push cooldowns belong to AI
+/// instead. At zero vanilla drops the lead and runs the death effects
+/// (`dropLeash`, `triggerOnDeathMobEffects(KILLED)`) before the discard;
+/// the marker (`fuse_discarded`) carries both to the game's corpses pass,
+/// the discarded cube keeping no death corpse or loot of its own.
 pub fn tick_fuse(m: &mut Mob, events: &mut Vec<MobEvent>) {
     if m.extra.counter2 > 1 {
         m.extra.counter2 -= 1;
@@ -1383,6 +1599,7 @@ pub fn tick_fuse(m: &mut Mob, events: &mut Vec<MobEvent>) {
                 name,
                 in_water: m.fluids.in_water,
                 kind: m.kind.id.clone(),
+                bounds: m.bounds(),
             });
             events.push(MobEvent::Explode(
                 [m.position.x, m.position.y + 0.0625, m.position.z],
@@ -1391,6 +1608,7 @@ pub fn tick_fuse(m: &mut Mob, events: &mut Vec<MobEvent>) {
                 m.silent,
             ));
         }
+        m.extra.fuse_discarded = true;
         m.removed = true;
     }
 }
@@ -1449,8 +1667,8 @@ pub fn ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
 /// Use the same overlap, pushability and team predicate as pushEntities; the
 /// contact still happens when Entity.push produces no impulse at equal centres.
 /// The built-in hot archetype has attribute_to_source=false for nonplayers.
-pub fn mob_contacts(m: &Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
-    let Some(amount) = archetype(m).and_then(|a| a.contact_damage) else {
+pub fn mob_contacts(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
+    if archetype(m).and_then(|a| a.contact_damage).is_none() {
         return;
     };
     let bounds = m.bounds();
@@ -1462,10 +1680,12 @@ pub fn mob_contacts(m: &Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
             && other.bounds.intersects(bounds)
             && crate::scoreboard::pushable_by(own_team, w.teams.of(super::Who::Mob(other.id)), true)
         {
-            events.push(MobEvent::DamageMob {
-                target: other.id,
-                amount,
-                source: Damage::of(DamageKind::SulfurCubeHot),
+            registry::contacts(m, |amount, source, _| {
+                events.push(MobEvent::DamageMob {
+                    target: other.id,
+                    amount,
+                    source,
+                });
             });
         }
     }
@@ -1474,7 +1694,7 @@ pub fn mob_contacts(m: &Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
 /// `playerTouch` / `playerPush`: a cube holding a block is shoved by a
 /// player walking into it (and burns them when hot).
 fn player_push(m: &mut Mob, p: &super::PlayerView, w: &MobWorld, events: &mut Vec<MobEvent>) {
-    if !p.alive || p.spectator {
+    if !p.alive || p.spectator || p.hidden {
         return;
     }
     let touch = p.bounds.inflate(Vec3::new(1.0, 0.5, 1.0));
@@ -1489,7 +1709,7 @@ fn player_push(m: &mut Mob, p: &super::PlayerView, w: &MobWorld, events: &mut Ve
         return;
     }
     let a = archetype(m);
-    let kb = push_factor(a.map_or(0.0, |a| a.knockback_resistance));
+    let kb = push_factor(knockback_resistance(m));
     let len = horizontal.max(1.0e-4);
     let speed = (p.velocity.length() * 2.0 * f64::from(0.3f32)).clamp(0.0, 0.5);
     let push = Vec3::new(
@@ -1512,15 +1732,17 @@ fn player_push(m: &mut Mob, p: &super::PlayerView, w: &MobWorld, events: &mut Ve
         }
     }
     m.velocity = m.velocity.add_vector(push);
-    if let Some(amount) = a.and_then(|a| a.contact_damage) {
+    let from = [m.position.x, m.position.y, m.position.z];
+    registry::contacts(m, |amount, _, kind| {
         events.push(w.route_player_event(MobEvent::DamagePlayer {
             amount,
-            from: [m.position.x, m.position.y, m.position.z],
-            kind: "minecraft:sulfur_cube_hot",
+            from,
+            kind,
             // `applyContactDamage`: `hurtServer` only.
             attack: false,
+            wielder: None,
         }));
-    }
+    });
 }
 /// `SulfurCubeRenderer.scale` (after the cube's size and squish, flat when
 /// holding a block): the fuse swell, half size for an adult and the lift.
@@ -1582,15 +1804,13 @@ pub fn inner(m: &Mob) -> Option<(&'static str, &'static str)> {
 /// holding slime balls (babies) or something to swallow (adults) and hop.
 #[derive(Clone, Debug)]
 struct SulfurTempt {
-    player: Option<[f64; 3]>,
+    /// `TemptGoal.player`.
+    player: Option<super::PlayerKey>,
 }
-impl Goal for SulfurTempt {
-    goal_clone!();
-    fn flags(&self) -> u8 {
-        LOOK
-    }
-    fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        let Some(p) = cx.w.selected_player() else {
+impl SulfurTempt {
+    /// The tempt conditions for the tick's player.
+    fn tempted_by(m: &Mob, w: &MobWorld) -> bool {
+        let Some(p) = w.selected_player() else {
             return false;
         };
         let wants = |i: &Option<std::sync::Arc<str>>| {
@@ -1604,15 +1824,25 @@ impl Goal for SulfurTempt {
         };
         // Attributes.TEMPT_RANGE 8, scaled by visibility (floor 2).
         let range = (8.0 * p.visibility_percent(m.species())).max(2.0);
-        let ok = p.alive
+        p.alive
             && !p.spectator
             && (wants(&p.main_hand) || wants(&p.off_hand))
-            && m.distance_sqr(p.position) <= range * range;
-        self.player = ok.then_some(p.eye);
-        ok
+            && m.distance_sqr(p.position) <= range * range
+    }
+}
+impl Goal for SulfurTempt {
+    goal_clone!();
+    fn flags(&self) -> u8 {
+        LOOK
+    }
+    fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
+        // The nearest of every player of the level that tempts it.
+        let at = m.position;
+        self.player = cx.w.nearest_player(m, at, |m, w| Self::tempted_by(m, w));
+        self.player.is_some()
     }
     fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
-        let Some(p) = cx.w.selected_player() else {
+        let Some(p) = self.player.and_then(|key| cx.w.player_view(key)) else {
             return;
         };
         if m.distance_sqr(p.position) < 1.0 {
@@ -1762,6 +1992,31 @@ mod tnt_rule_tests {
                 );
             }
         });
+    }
+
+    /// `SulfurCube.tickFuse` at zero marks the discard the corpses pass
+    /// reads: vanilla drops the lead and runs the death effects before
+    /// `discard()`, which a plain removal (`removed` alone) never reaches.
+    #[test]
+    #[ignore = "daily"]
+    fn a_fuse_at_zero_is_marked_for_its_death_effects_and_lead() {
+        let ran = crate::mobs::world::with_test_world(&[], |_, _| {
+            let mut events = Vec::new();
+            let mut m = tnt_cube();
+            m.extra.leash = Some(super::super::leash::Holder::Player);
+            m.extra.counter2 = 4; // fuse 3
+            tick_fuse(&mut m, &mut events);
+            assert!(!m.removed && !m.extra.fuse_discarded, "still counting");
+            // fuse 1, then 0: the discard tick.
+            tick_fuse(&mut m, &mut events);
+            assert!(!m.removed && !m.extra.fuse_discarded, "one tick left");
+            tick_fuse(&mut m, &mut events);
+            assert!(
+                m.removed && m.extra.fuse_discarded,
+                "discarded with its death effects and lead still to run"
+            );
+        });
+        assert!(ran, "vanilla data is missing");
     }
 
     #[test]
@@ -1969,8 +2224,9 @@ mod fuse_load_tests {
 mod launch_tests {
     use super::launch;
 
-    /// What vanilla 26.3's `SulfurCube.knockback` adds to the movement, computed by running its
-    /// three private helpers' bodies on the real `Vec2`, `Vec3` and `Mth` classes: four blows
+    /// What vanilla 26.4's `SulfurCube.knockback` adds to the movement, computed by running its
+    /// three private helpers' bodies on the real `Vec2`, `Vec3` and `Mth` classes (26.4's
+    /// nearest-entry `Mth` table moves cases 1, 2, 4 and 5): four blows
     /// with the attacker at the blow's position (a melee hit), one with no aim (an attacker that
     /// gives none) and two from an arrow, whose position is where the knock comes from while
     /// the owner's feet give the rotation by height.
@@ -2011,7 +2267,7 @@ mod launch_tests {
                 attacker_feet: [0.5, 64.0, 0.5],
                 position: [3.5, 64.0, 1.5],
                 aim: Some(([0.5, 65.62, 0.5], [0.95, -0.3, 0.2])),
-                expected: [0.7428210177564502, 0.5091168880462646, 0.41014247554144134],
+                expected: [0.7427817078874951, 0.5091168880462646, 0.41021366273166254],
             },
             Case {
                 powers: (2.0, 1.0),
@@ -2022,7 +2278,7 @@ mod launch_tests {
                 attacker_feet: [10.5, 70.0, -3.5],
                 position: [7.5, 64.0, -2.0],
                 aim: Some(([10.5, 71.62, -3.5], [-0.5, -0.7, 0.4])),
-                expected: [-1.1930282398964365, -2.939387798309326, 0.15109800367878837],
+                expected: [-1.1929407727201526, -2.939387798309326, 0.15097074302876648],
             },
             Case {
                 powers: (1.5, 0.8),
@@ -2044,7 +2300,7 @@ mod launch_tests {
                 attacker_feet: [-6.5, 64.0, 0.5],
                 position: [3.5, 64.0, 0.5],
                 aim: Some(([-6.5, 65.62, 0.5], [1.0, -0.05, 0.1])),
-                expected: [0.9786302987781631, 0.5878775954246521, -0.04777874198383045],
+                expected: [0.9786304145400577, 0.5878775954246521, -0.04777637082647719],
             },
             Case {
                 powers: (2.0, 1.0),
@@ -2055,7 +2311,7 @@ mod launch_tests {
                 attacker_feet: [-9.5, 64.0, 6.5],
                 position: [1.5, 64.0, -0.5],
                 aim: Some(([-9.5, 65.62, 6.5], [0.8, -0.2, -0.5])),
-                expected: [-0.38538593044563885, 2.012461280822754, 0.22688699055044273],
+                expected: [-0.38536417208735313, 2.012461280822754, 0.22692394483155873],
             },
         ];
         for (i, c) in cases.into_iter().enumerate() {

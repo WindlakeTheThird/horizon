@@ -63,6 +63,7 @@ pub const TRACKING: &[(&str, u8, u32, bool)] = &[
     ("minecraft:fishing_bobber", 4, 5, true),
     ("minecraft:fox", 8, 3, true),
     ("minecraft:frog", 10, 3, true),
+    ("minecraft:frostbite", 8, 3, true),
     ("minecraft:furnace_minecart", 8, 3, true),
     ("minecraft:ghast", 10, 3, true),
     ("minecraft:giant", 10, 3, true),
@@ -75,6 +76,7 @@ pub const TRACKING: &[(&str, u8, u32, bool)] = &[
     ("minecraft:hopper_minecart", 8, 3, true),
     ("minecraft:horse", 10, 3, true),
     ("minecraft:husk", 8, 3, true),
+    ("minecraft:ice_ball", 4, 10, true),
     ("minecraft:illusioner", 8, 3, true),
     ("minecraft:interaction", 10, 3, true),
     ("minecraft:iron_golem", 10, 3, true),
@@ -88,7 +90,7 @@ pub const TRACKING: &[(&str, u8, u32, bool)] = &[
     ("minecraft:lingering_potion", 4, 10, true),
     ("minecraft:llama", 10, 3, true),
     ("minecraft:llama_spit", 4, 10, false),
-    ("minecraft:magma_cube", 8, 3, true),
+    ("minecraft:magma_cube", 10, 3, true),
     ("minecraft:mangrove_boat", 10, 3, true),
     ("minecraft:mangrove_chest_boat", 10, 3, true),
     ("minecraft:mannequin", 32, 2, true),
@@ -203,12 +205,42 @@ fn template(kind: &str) -> Option<&'static str> {
     Some(types[i].1)
 }
 
+/// The tracking settings of a mod-declared general entity type: its declared
+/// tracking range in chunks (clamped to `>= 0`), its update interval (`i32::MAX`
+/// or `< 1` maps to `0`, vanilla's "never"), and deltas enabled.
+#[cold]
+#[inline(never)]
+pub fn general(kind: &str) -> Option<(i32, u32, bool)> {
+    let decl = mod_api::__private::general_entity_type_declarations()
+        .iter()
+        .find(|d| d.id == kind)?;
+    let range = decl.tracking_chunks.max(0);
+    let interval = if decl.update_interval == i32::MAX || decl.update_interval < 1 {
+        0
+    } else {
+        decl.update_interval as u32
+    };
+    Some((range, interval, true))
+}
+
+/// Apply `entity-broadcast-range-percentage` to a tracking range in blocks,
+/// doing the multiplication in `i64` before clamping to `i32::MAX` so a wide
+/// declared tracking range never overflows.
+pub fn scale_range_blocks(blocks: i64, percent: Option<i32>) -> i32 {
+    let scaled = match percent {
+        Some(p) => blocks.saturating_mul(i64::from(p.max(0))) / 100,
+        None => blocks,
+    };
+    scaled.clamp(0, i64::from(i32::MAX)) as i32
+}
+
 /// the settings of one entity type: a content mod's type takes its
-/// template's, other unknown types the builder defaults.
-pub fn settings(kind: &str) -> (u8, u32, bool) {
+/// template's, a declared general entity type takes its declaration's,
+/// other unknown types the builder defaults.
+pub fn settings(kind: &str) -> (i32, u32, bool) {
     let row = |kind: &str| TRACKING.binary_search_by(|row| row.0.cmp(kind)).ok();
-    let row = row(kind).or_else(|| template(kind).and_then(row));
-    row.map_or((5, 3, true), |i| {
-        (TRACKING[i].1, TRACKING[i].2, TRACKING[i].3)
-    })
+    if let Some(i) = row(kind).or_else(|| template(kind).and_then(row)) {
+        return (i32::from(TRACKING[i].1), TRACKING[i].2, TRACKING[i].3);
+    }
+    general(kind).unwrap_or((5, 3, true))
 }

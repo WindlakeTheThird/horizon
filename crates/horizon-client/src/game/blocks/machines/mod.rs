@@ -19,6 +19,8 @@ mod prepare_block_craft_tests;
 mod screen;
 #[cfg(test)]
 mod tank_reopen_tests;
+#[cfg(test)]
+mod faces_follow_facing_tests;
 use horizon_client::{
     Result,
     block_contact::sweep_movement_segments,
@@ -98,17 +100,19 @@ impl HopperState {
 
 impl Game<'_> {
     pub(super) fn hopper_cooldown(&self, pos: Pos) -> i32 {
-        self.hoppers.get(&pos).map_or_else(
-            || {
-                self.world
-                    .chunks
-                    .get(&(pos.0 >> 4, pos.2 >> 4))
-                    .and_then(|c| c.saved.as_deref())
-                    .and_then(|s| s.block_entity_sources.iter().find(|(p, _)| *p == pos))
-                    .map_or(-1, |(_, tag)| HopperState::load(tag).cooldown)
-            },
-            |s| s.cooldown,
-        )
+        self.hoppers
+            .get(&self.world.block_entities.stored(pos))
+            .map_or_else(
+                || {
+                    self.world
+                        .chunks
+                        .get(&(pos.0 >> 4, pos.2 >> 4))
+                        .and_then(|c| c.saved.as_deref())
+                        .and_then(|s| s.block_entity_sources.iter().find(|(p, _)| *p == pos))
+                        .map_or(-1, |(_, tag)| HopperState::load(tag).cooldown)
+                },
+                |s| s.cooldown,
+            )
     }
 }
 
@@ -234,7 +238,7 @@ impl Iterator for Slots<'_> {
 }
 impl ExactSizeIterator for Slots<'_> {}
 
-pub(super) fn dir_from_name(name: &str) -> Option<Direction> {
+pub(in crate::game) fn dir_from_name(name: &str) -> Option<Direction> {
     Some(match name {
         "down" => Direction::Down,
         "up" => Direction::Up,
@@ -245,6 +249,49 @@ pub(super) fn dir_from_name(name: &str) -> Option<Direction> {
         _ => return None,
     })
 }
+/// The side of a faces table written for the block facing north that world side `side` is, at a
+/// state facing `facing`: the table turned as a blockstate turns a north-facing model, `east`,
+/// `south` and `west` by `y` 90, 180 and 270, `up` and `down` by `x` 270 and 90 (vanilla's
+/// observer). Its inverse: the world side a table side is turned to, read back.
+pub(in crate::game) fn table_side(side: Direction, facing: Direction) -> Direction {
+    use Direction::{Down, East, North, South, Up, West};
+    match (facing, side) {
+        (North, side) => side,
+        // y 90: north to east, east to south, south to west, west to north.
+        (East, East) => North,
+        (East, South) => East,
+        (East, West) => South,
+        (East, North) => West,
+        // y 180.
+        (South, South) => North,
+        (South, North) => South,
+        (South, West) => East,
+        (South, East) => West,
+        // y 270: north to west, west to south, south to east, east to north.
+        (West, West) => North,
+        (West, North) => East,
+        (West, East) => South,
+        (West, South) => West,
+        // x 270: north to up, up to south, south to down, down to north.
+        (Up, Up) => North,
+        (Up, South) => Up,
+        (Up, Down) => South,
+        (Up, North) => Down,
+        // x 90: north to down, down to south, south to up, up to north.
+        (Down, Down) => North,
+        (Down, South) => Down,
+        (Down, Up) => South,
+        (Down, North) => Up,
+        // The axis a turn is about keeps its sides.
+        (_, side) => side,
+    }
+}
+
+/// A six-face table written for the block facing north, as a state facing `facing` reads it.
+pub(in crate::game) fn turned_faces<T: Clone>(table: &[T; 6], facing: Direction) -> [T; 6] {
+    std::array::from_fn(|world| table[table_side(Direction::ALL[world], facing) as usize].clone())
+}
+
 fn step(d: Direction) -> [i32; 3] {
     match d {
         Direction::Down => [0, -1, 0],
@@ -467,10 +514,18 @@ impl Containers<'_> {
             let Some(BlockEntity::Mod(entity)) = self.world.block_entities.get(&pos) else {
                 return true;
             };
+            if !mod_api::__private::block_entity_part_hooked(
+                mod_api::HookId::CanPlaceItem,
+                "can_place_item",
+                entity.id(),
+            ) {
+                return true;
+            }
             let mut allowed = None;
             if let Ok(api) = crate::game::api_values::TryIntoApi::try_into_api(entity.as_ref()) {
                 Game::native_can_place_item(
-                    [pos.0, pos.1, pos.2],
+                    BlockPos::new(pos.0, pos.1, pos.2),
+                    self.world.block(pos.0, pos.1, pos.2),
                     &api,
                     index as u32,
                     stack,
@@ -1079,12 +1134,19 @@ impl Game<'_> {
         {
             use horizon_client::furnace::FurnaceCooking;
             let input = furnace.items[0].take();
-            furnace.set_input(&self.loop_context, recipes, input);
+            furnace.set_input(&self.loop_context, recipes, world_items!(self), input);
         }
         if success && was_empty && view.kind == Kind::Hopper {
             let dest = view.parts[0].0;
-            let from_ticked = from_hopper.and_then(|p| self.hoppers.get(&p).map(|h| h.ticked));
-            let state = self.hoppers.entry(dest).or_default();
+            let from_ticked = from_hopper.and_then(|p| {
+                self.hoppers
+                    .get(&self.world.block_entities.stored(p))
+                    .map(|h| h.ticked)
+            });
+            let state = self
+                .hoppers
+                .entry(self.world.block_entities.stored(dest))
+                .or_default();
             if state.cooldown <= 8 {
                 let skip = i32::from(from_ticked.is_some_and(|t| state.ticked >= t));
                 state.cooldown = 8 - skip;
@@ -1240,7 +1302,10 @@ impl Game<'_> {
         // Every hopper keeps its cooldown and the tick it last ticked
         // (`HopperBlockEntity.tickedGameTime`), idle ones too: a hopper that
         // receives an item reads it for its cooldown (8, or 7 once it ticked).
-        let state = self.hoppers.entry(pos).or_default();
+        let state = self
+            .hoppers
+            .entry(self.world.block_entities.stored(pos))
+            .or_default();
         state.cooldown = state.cooldown.wrapping_sub(1);
         state.ticked = time;
         if state.cooldown > 0 {
@@ -1257,7 +1322,7 @@ impl Game<'_> {
                 .name,
         ) == "minecraft:hopper";
         if !hopper {
-            self.hoppers.remove(&pos);
+            self.hoppers.remove(&self.world.block_entities.stored(pos));
             return;
         }
         let state = self.world.block(pos.0, pos.1, pos.2);
@@ -1281,7 +1346,12 @@ impl Game<'_> {
         let Some(view) = c.view(pos, false) else {
             return;
         };
-        if self.hoppers.get(&pos).is_some_and(|h| h.cooldown > 0) || !enabled {
+        if self
+            .hoppers
+            .get(&self.world.block_entities.stored(pos))
+            .is_some_and(|h| h.cooldown > 0)
+            || !enabled
+        {
             return;
         }
         self.native_prepare_hopper_transfer([pos.0, pos.1, pos.2]);
@@ -1295,7 +1365,10 @@ impl Game<'_> {
             changed |= self.hopper_suck(pos, &view);
         }
         if changed {
-            self.hoppers.entry(pos).or_default().cooldown = 8;
+            self.hoppers
+                .entry(self.world.block_entities.stored(pos))
+                .or_default()
+                .cooldown = 8;
             self.container_changed(pos);
         }
     }
@@ -1374,7 +1447,11 @@ impl Game<'_> {
     /// `tryMoveItems(…, () -> addItem(hopper, itemEntity))`; true when the
     /// item entity was taken whole.
     fn hopper_take_item(&mut self, pos: Pos, i: usize) -> bool {
-        if self.hoppers.get(&pos).is_some_and(|h| h.cooldown > 0) {
+        if self
+            .hoppers
+            .get(&self.world.block_entities.stored(pos))
+            .is_some_and(|h| h.cooldown > 0)
+        {
             return false;
         }
         let state = self.world.block(pos.0, pos.1, pos.2);
@@ -1415,7 +1492,10 @@ impl Game<'_> {
             }
         }
         if changed {
-            self.hoppers.entry(pos).or_default().cooldown = 8;
+            self.hoppers
+                .entry(self.world.block_entities.stored(pos))
+                .or_default()
+                .cooldown = 8;
             self.container_changed(pos);
         }
         taken
@@ -2252,14 +2332,14 @@ impl Game<'_> {
         }
         let Some(slot) = slot else {
             self.dispenser_event(1001, key, 0);
-            if !dropper {
-                self.post_block_game_event(
-                    "minecraft:block_activate",
-                    [pos.x, pos.y, pos.z],
-                    None,
-                    Some(state),
-                );
-            }
+            // 26.4 `DispenserBlock.dispenseFrom` emits BLOCK_ACTIVATE on an empty
+            // dispense for droppers too.
+            self.post_block_game_event(
+                "minecraft:block_activate",
+                [pos.x, pos.y, pos.z],
+                None,
+                Some(state),
+            );
             return Ok(());
         };
         let Some(facing) = self
@@ -2545,8 +2625,10 @@ mod brewing_fuel_transfer_tests {
                 .unwrap();
             game.world.set(x, y, z, hopper).unwrap();
             game.world.set(x, y + 1, z, stone).unwrap();
-            game.hoppers
-                .insert((x, y, z), super::HopperState::default());
+            game.hoppers.insert(
+                game.world.block_entities.stored((x, y, z)),
+                super::HopperState::default(),
+            );
             game.world
                 .block_entities
                 .insert((x, y, z), BlockEntity::Chest(vec![None; 5]));
@@ -2579,7 +2661,10 @@ mod brewing_fuel_transfer_tests {
             .default_state("minecraft:hopper")
             .unwrap();
         game.world.set(pos.0, pos.1, pos.2, hopper).unwrap();
-        game.hoppers.insert(pos, HopperState::default());
+        game.hoppers.insert(
+            game.world.block_entities.stored(pos),
+            HopperState::default(),
+        );
         game.world
             .block_entities
             .insert(pos, BlockEntity::Chest(vec![None; HOPPER_SLOTS]));
@@ -2591,6 +2676,33 @@ mod brewing_fuel_transfer_tests {
         item.ticks = ticks;
         game.dropped.push(item);
         pos
+    }
+
+    /// On an aliased level a hopper keeps one cooldown, reached at any alias: caught at its stored
+    /// position, read and ticked at the alias 4 chunks east, and still one entry.
+    #[test]
+    #[ignore = "daily"]
+    fn a_hopper_keeps_one_cooldown_at_every_alias() {
+        #[derive(Debug)]
+        struct RepeatX4;
+        impl horizon_core::chunk_alias::ChunkAlias for RepeatX4 {
+            fn stored(&self, cx: i32, cz: i32) -> [i32; 2] {
+                [cx.rem_euclid(4), cz]
+            }
+        }
+        with_game(|game| {
+            game.world
+                .set_alias(horizon_core::chunk_alias::LevelAlias::new(Some(
+                    std::sync::Arc::new(RepeatX4),
+                )));
+            let pos = hopper_under_a_resting_item(game, 1);
+            game.hoppers_catch_items(&FxHashMap::from_iter([(2, None)]));
+            let alias = (pos.0 + 64, pos.1, pos.2);
+            assert_eq!(game.hopper_cooldown(alias), 8);
+            game.tick_hopper(alias);
+            assert_eq!(game.hopper_cooldown(pos), 7);
+            assert_eq!(game.hoppers.len(), 1);
+        });
     }
 
     /// An item resting in the bowl that ran its tick without moving is caught
@@ -2836,7 +2948,10 @@ mod brewing_fuel_transfer_tests {
             for ((x, y, z), state) in [(west, west_state), (east, enabled)] {
                 game.world.set(x, y, z, state).unwrap();
                 game.world.set(x, y + 1, z, stone).unwrap();
-                game.hoppers.insert((x, y, z), HopperState::default());
+                game.hoppers.insert(
+                    game.world.block_entities.stored((x, y, z)),
+                    HopperState::default(),
+                );
                 game.world
                     .block_entities
                     .insert((x, y, z), BlockEntity::Chest(vec![None; HOPPER_SLOTS]));
@@ -3033,19 +3148,14 @@ mod furnace_fuel_transfer_tests {
                 (fuel_bucket, true),
                 (ItemStack::new("minecraft:bucket", 1), false),
             ] {
-                game.world.block_entities.insert(
-                    hopper_pos,
-                    BlockEntity::Chest(vec![Some(stack.clone()); 5]),
-                );
+                game.world
+                    .block_entities
+                    .insert(hopper_pos, BlockEntity::Chest(vec![Some(stack.clone()); 5]));
                 game.world.block_entities.insert(
                     furnace_pos,
                     BlockEntity::Furnace(crate::containers::Furnace {
                         kind: crate::containers::FurnaceKind::Furnace,
-                        items: [
-                            None,
-                            Some(ItemStack::new("minecraft:bucket", 1)),
-                            None,
-                        ],
+                        items: [None, Some(ItemStack::new("minecraft:bucket", 1)), None],
                         lit_remaining: 0,
                         lit_total: 0,
                         cooking_timer: 0,
@@ -3096,6 +3206,7 @@ mod item_column_tests {
             previous: at,
             velocity: Vec3::ZERO,
             on_ground: true,
+            support: Default::default(),
             vertical_collision: false,
             horizontal_collision: false,
             age: 0,
@@ -3105,6 +3216,7 @@ mod item_column_tests {
             needs_sync: false,
             stuck: Vec3::ZERO,
             was_touching_water: false,
+            size_answer: None,
         }
     }
     /// `hopper_suck`'s test: some item box meets the hopper's SUCK_AABB.
@@ -3245,6 +3357,43 @@ mod mod_container_tests {
     use horizon_core::geometry::Direction;
     use std::sync::Arc;
 
+    /// A table written for the block facing north, read at each facing, lands where vanilla's
+    /// observer blockstate turns its north-facing model's faces (`y` 90/180/270 for
+    /// east/south/west, `x` 270 for up, `x` 90 for down): front, back and top as below, each
+    /// remaining side one of the table's four others, none twice.
+    #[test]
+    fn a_north_written_table_turns_as_the_observer_model() {
+        use Direction::{Down, East, North, South, Up, West};
+        let mut table = [""; 6];
+        table[North as usize] = "front";
+        table[South as usize] = "back";
+        table[Up as usize] = "top";
+        table[Down as usize] = "bottom";
+        table[West as usize] = "left";
+        table[East as usize] = "right";
+        // (facing, front, back, top, bottom), from observer.json; left and right follow.
+        for (facing, front, back, top, bottom) in [
+            (North, North, South, Up, Down),
+            (East, East, West, Up, Down),
+            (South, South, North, Up, Down),
+            (West, West, East, Up, Down),
+            (Up, Up, Down, South, North),
+            (Down, Down, Up, North, South),
+        ] {
+            let turned = super::turned_faces(&table, facing);
+            assert_eq!(turned[front as usize], "front", "{facing:?}");
+            assert_eq!(turned[back as usize], "back", "{facing:?}");
+            assert_eq!(turned[top as usize], "top", "{facing:?}");
+            assert_eq!(turned[bottom as usize], "bottom", "{facing:?}");
+            let mut seen = turned.to_vec();
+            seen.sort_unstable();
+            assert_eq!(seen, ["back", "bottom", "front", "left", "right", "top"]);
+        }
+        // The machine's own left (west while it faces north) is north when it faces east: the
+        // model's west face turned by `y` 90.
+        assert_eq!(super::turned_faces(&table, East)[North as usize], "left");
+    }
+
     /// A mod's container reaches the slots its block names for each face;
     /// without a face, every slot.
     #[test]
@@ -3262,6 +3411,7 @@ mod mod_container_tests {
                 inputs: vec![0, 1],
                 outputs: vec![2],
                 menu: None,
+                facing: None,
             })),
         };
         assert_eq!(
@@ -4852,6 +5002,196 @@ mod stack_size_tests {
                     game.containers().get(&view, 0).map(|s| (&*s.item, s.count)),
                     Some(("minecraft:iron_ore", 2))
                 );
+            });
+        });
+    }
+
+    /// A shared `BlockEntityPart::can_place_item` receives the receiving `BlockPos` and
+    /// current `BlockState` without a `Host`, so it can vary admission by block and state.
+    #[test]
+    fn can_place_item_receives_block_pos_and_state() {
+        if std::env::var_os("HORIZON_TEST_RESOURCES").is_none() {
+            return;
+        }
+        use crate::game::api_values::{TryIntoEngine, install_parts};
+        use horizon_client::containers::{ModBlockEntity, ModContainer};
+        use horizon_world::registry::BlockStateId;
+        use mod_api::{
+            BlockEntityPart, BlockKey, BlockPart, BlockPos as ApiBlockPos, CanPlaceItemEvent,
+            Hooks, ItemKey, ModEntry, Mods, Registrar, RegistrationContext,
+        };
+        use mod_api::BlockState as ApiBlockState;
+        use std::sync::{Arc, Mutex};
+
+        struct StateAwareFilter {
+            stone_block: BlockKey,
+            furnace_block: BlockKey,
+            ore: ItemKey,
+            coal: ItemKey,
+            seen: Arc<Mutex<Vec<(ApiBlockPos, ApiBlockState)>>>,
+        }
+        #[mod_api::horizon_part]
+        impl BlockPart for StateAwareFilter {}
+        #[mod_api::horizon_part]
+        impl BlockEntityPart for StateAwareFilter {
+            fn can_place_item(&self, event: &mut CanPlaceItemEvent<'_>) -> Option<bool> {
+                self.seen.lock().unwrap().push((event.pos, event.state));
+                if event.pos == ApiBlockPos::new(4, 4, 3) {
+                    return Some(false);
+                }
+                if event.state.block() == self.stone_block {
+                    Some(event.stack.item() == self.ore)
+                } else if event.state.block() == self.furnace_block {
+                    Some(event.stack.item() == self.coal)
+                } else {
+                    Some(false)
+                }
+            }
+        }
+
+        struct TestMod {
+            seen: Arc<Mutex<Vec<(ApiBlockPos, ApiBlockState)>>>,
+        }
+        #[mod_api::__subscriptions]
+        impl Hooks for TestMod {
+            fn register(&self, r: &mut dyn Registrar, _cx: &RegistrationContext) {
+                let stone_block = r.block_key("minecraft:stone");
+                let furnace_block = r.block_key("minecraft:furnace");
+                let ore = r.item_key("minecraft:iron_ore");
+                let coal = r.item_key("minecraft:coal");
+                let kind = r.block_entity_type("shared_machine").blocks(&[]).build();
+                r.block_entity_part(
+                    &kind,
+                    StateAwareFilter {
+                        stone_block,
+                        furnace_block,
+                        ore,
+                        coal,
+                        seen: Arc::clone(&self.seen),
+                    },
+                )
+                .unwrap();
+            }
+        }
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mods: Mods = vec![ModEntry::new(
+            "testmod",
+            Box::new(TestMod {
+                seen: Arc::clone(&seen),
+            }),
+        )]
+        .into();
+        mod_api::testing::with_parts_scope(|| {
+            mod_platform::testing::with_mods(mods.clone(), || {
+                install_parts(&mods).unwrap();
+                let mut resources = None;
+                let mut game = server_game(&mut resources);
+                let registry = game.pack.assets.registry;
+                let stone = registry.default_state("minecraft:stone").unwrap();
+                let unlit_furnace = registry.default_state("minecraft:furnace").unwrap();
+                let lit_furnace = {
+                    let mut info = registry.state(unlit_furnace).unwrap().clone();
+                    info.properties.insert("lit".into(), "true".into());
+                    registry.id(&info).unwrap()
+                };
+
+                let pos_stone = (2, 4, 3);
+                let pos_furnace = (3, 4, 3);
+                let pos_blocked = (4, 4, 3);
+                game.world
+                    .set(pos_stone.0, pos_stone.1, pos_stone.2, stone)
+                    .unwrap();
+                game.world
+                    .set(pos_furnace.0, pos_furnace.1, pos_furnace.2, unlit_furnace)
+                    .unwrap();
+                game.world
+                    .set(pos_blocked.0, pos_blocked.1, pos_blocked.2, stone)
+                    .unwrap();
+
+                let container = Arc::new(ModContainer {
+                    slots: 1,
+                    inputs: vec![0],
+                    ..Default::default()
+                });
+                game.world.block_entities.set_mod_containers(
+                    [
+                        (stone.0, Arc::clone(&container)),
+                        (unlit_furnace.0, Arc::clone(&container)),
+                        (lit_furnace.0, container),
+                    ]
+                    .into_iter()
+                    .collect(),
+                );
+                for pos in [pos_stone, pos_furnace, pos_blocked] {
+                    game.world.block_entities.insert(
+                        pos,
+                        BlockEntity::Mod(Box::new(ModBlockEntity::new(
+                            "testmod:shared_machine".into(),
+                            Default::default(),
+                        ))),
+                    );
+                }
+
+                let ore = ItemStack::new("minecraft:iron_ore", 1);
+                let coal = ItemStack::new("minecraft:coal", 1);
+
+                assert!(game.block_can_place([pos_stone.0, pos_stone.1, pos_stone.2], 0, &ore));
+                assert!(!game.block_can_place([pos_stone.0, pos_stone.1, pos_stone.2], 0, &coal));
+                assert!(game.block_can_place(
+                    [pos_furnace.0, pos_furnace.1, pos_furnace.2],
+                    0,
+                    &coal
+                ));
+                assert!(!game.block_can_place(
+                    [pos_furnace.0, pos_furnace.1, pos_furnace.2],
+                    0,
+                    &ore
+                ));
+                assert!(!game.block_can_place(
+                    [pos_blocked.0, pos_blocked.1, pos_blocked.2],
+                    0,
+                    &ore
+                ));
+
+                // The state the hook saw at `pos_furnace` before the change is the unlit
+                // furnace, checked through the registry's block metadata rather than by
+                // rebuilding the expected value through the same conversion the dispatch uses.
+                let lit_of = |state: ApiBlockState| {
+                    let id: BlockStateId = state.try_into_engine(&()).unwrap();
+                    registry
+                        .state(id)
+                        .unwrap()
+                        .properties
+                        .get("lit")
+                        .map(String::as_str)
+                        .unwrap_or_default()
+                        .to_string()
+                };
+                let furnace_pos = ApiBlockPos::new(pos_furnace.0, pos_furnace.1, pos_furnace.2);
+                let before = seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|(pos, _)| *pos == furnace_pos)
+                    .map(|(_, state)| *state)
+                    .unwrap();
+                assert_eq!(lit_of(before), "false");
+
+                // Changing the block state at `pos_furnace` updates the state passed to the hook.
+                seen.lock().unwrap().clear();
+                game.world
+                    .set(pos_furnace.0, pos_furnace.1, pos_furnace.2, lit_furnace)
+                    .unwrap();
+                assert!(game.block_can_place(
+                    [pos_furnace.0, pos_furnace.1, pos_furnace.2],
+                    0,
+                    &coal
+                ));
+                let seen_after = seen.lock().unwrap().clone();
+                assert_eq!(seen_after.len(), 1);
+                assert_eq!(seen_after[0].0, furnace_pos);
+                assert_eq!(lit_of(seen_after[0].1), "true");
             });
         });
     }

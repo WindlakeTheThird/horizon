@@ -363,6 +363,165 @@ impl SidedLevel for super::native_hooks::HitLevel<'_> {
     }
 }
 
+impl SidedLevel for super::native_hooks::SoundView<'_> {
+    fn client_side(&self) -> bool {
+        self.0.client_side
+    }
+}
+
+super::native_tags::impl_tags!(super::native_hooks::SoundView<'_>, level, level.0.items);
+
+impl mod_api::LevelHost for super::native_hooks::SoundView<'_> {
+    fn block_entity_data(&self, entity: mod_api::BlockEntityRef) -> Option<mod_api::Compound> {
+        use mod_api::__private::game::Fields;
+        let fields = entity.fields();
+        if self.0.api_level != Some(fields.level) {
+            return None;
+        }
+        let [x, y, z] = fields.position;
+        let key = (x, y, z);
+        if self.0.world.block_entities.generation(&key) != Some(fields.generation) {
+            return Some(
+                self.0
+                    .world
+                    .block_entities
+                    .broken(&key, fields.generation)?
+                    .data
+                    .clone(),
+            );
+        }
+        let entity = self.0.world.block_entities.get(&key)?;
+        let facts = self.0.facts?;
+        let name = &facts.get(self.0.world.block(x, y, z)).name;
+        super::native_block_entity_refs::save_without_metadata(self.0.world, key, entity, name)
+    }
+    fn block_entity_data_at(&self, pos: [i32; 3]) -> Option<mod_api::Compound> {
+        let facts = self.0.facts?;
+        let name = &facts.get(self.0.world.block(pos[0], pos[1], pos[2])).name;
+        super::native_block_entity_refs::block_entity_data_at(self.0.world, name, pos)
+    }
+    fn block_state_id(&self, name: &str) -> Option<mod_api::BlockState> {
+        super::native_block_states::parse(self.0.block_registries?, self.0.registry, name)?
+            .try_into_api()
+            .ok()
+    }
+    fn block_state_default(&self, block: mod_api::BlockKey) -> Option<mod_api::BlockState> {
+        super::api_values::default_state(block)?.try_into_api().ok()
+    }
+    fn block_state(&self, [x, y, z]: [i32; 3]) -> Option<mod_api::BlockState> {
+        self.0.world.block(x, y, z).try_into_api().ok()
+    }
+    fn state_block(&self, state: mod_api::BlockState) -> Option<&str> {
+        self.0
+            .registry
+            .state(state.try_into_engine(&()).ok()?)
+            .map(|s| &*s.name)
+    }
+    fn state_property(&self, state: mod_api::BlockState, key: &str) -> Option<&str> {
+        super::native_hooks::state_property(self.0.registry, state.try_into_engine(&()).ok()?, key)
+    }
+    fn state_string(&self, state: mod_api::BlockState) -> Option<String> {
+        self.0
+            .registry
+            .state(state.try_into_engine(&()).ok()?)
+            .map(super::native_block_states::serialize)
+    }
+    fn min_y(&self) -> i32 {
+        self.0.world.shape.min_y
+    }
+    fn height(&self) -> i32 {
+        self.0.world.shape.height
+    }
+    fn block_in_tag(&self, block: mod_api::BlockKey, tag: &str) -> Option<bool> {
+        self.0.items?;
+        super::native_world_read::block_in_tag(block, tag)
+    }
+    fn tags(&self) -> &dyn mod_api::Tags {
+        self
+    }
+    fn fluid_state(&self, [x, y, z]: [i32; 3]) -> Option<mod_api::FluidState> {
+        if !self.0.world.is_loaded_at(x, y, z) {
+            return None;
+        }
+        let state = self.0.world.block(x, y, z);
+        if let Some(behaviours) = self.0.behaviours {
+            super::native_world_read::state_fluid(behaviours, self.0.registry, state)
+        } else if let Some(fluids) = self.0.fluid_tables {
+            self.0.registry.state(state)?;
+            super::native_world_read::api_fluid_state(fluids.fluid(state))
+        } else {
+            None
+        }
+    }
+    fn state_fluid_state(&self, state: mod_api::BlockState) -> Option<mod_api::FluidState> {
+        let state = state.try_into_engine(&()).ok()?;
+        if let Some(behaviours) = self.0.behaviours {
+            super::native_world_read::state_fluid(behaviours, self.0.registry, state)
+        } else if let Some(fluids) = self.0.fluid_tables {
+            self.0.registry.state(state)?;
+            super::native_world_read::api_fluid_state(fluids.fluid(state))
+        } else {
+            None
+        }
+    }
+    fn fluid_in_tag(&self, fluid: &str, tag: &str) -> Option<bool> {
+        Some(super::native_world_read::fluid_in_tag(
+            self.0.items?,
+            fluid,
+            tag,
+        ))
+    }
+    fn state_with_property(
+        &self,
+        state: mod_api::BlockState,
+        key: &str,
+        value: &str,
+    ) -> Option<mod_api::BlockState> {
+        super::native_hooks::with_property(
+            self.0.registry,
+            state.try_into_engine(&()).ok()?,
+            key,
+            value,
+        )?
+        .try_into_api()
+        .ok()
+    }
+    fn brightness(&self, layer: mod_api::LightLayer, pos: [i32; 3]) -> i32 {
+        super::native_level_refs::world_brightness(self.0.world, layer, pos)
+    }
+    fn raw_brightness(&self, pos: [i32; 3], sky_darken: i32) -> i32 {
+        self.brightness(mod_api::LightLayer::Block, pos)
+            .max(self.brightness(mod_api::LightLayer::Sky, pos) - sky_darken)
+    }
+    fn is_loaded(&self, [x, y, z]: [i32; 3]) -> bool {
+        self.0.world.is_loaded_at(x, y, z)
+    }
+    fn is_raining_at(&self, pos: [i32; 3]) -> bool {
+        let (Some(facts), Some(biomes), Some(behaviours)) =
+            (self.0.facts, self.0.biomes, self.0.behaviours)
+        else {
+            return false;
+        };
+        super::native_level_world::is_raining_at_world(
+            self.0.world,
+            facts,
+            biomes,
+            behaviours,
+            self.0.dimension,
+            self.0.raining,
+            pos,
+        )
+    }
+    fn enabled_features(&self) -> mod_api::FeatureFlags {
+        mod_api::FeatureFlags::new(
+            self.0
+                .enabled_features
+                .map(std::sync::Arc::clone)
+                .unwrap_or_else(|| std::sync::Arc::from([])),
+        )
+    }
+}
+
 pub(super) fn level_side(level: &impl SidedLevel) -> mod_api::LevelSide<'_> {
     if level.client_side() {
         mod_api::LevelSide::Client(level)
@@ -372,6 +531,36 @@ pub(super) fn level_side(level: &impl SidedLevel) -> mod_api::LevelSide<'_> {
 }
 
 impl mod_api::LevelHost for super::GameLevel<'_> {
+    fn face_sturdy(
+        &self,
+        pos: [i32; 3],
+        face: mod_api::BlockFace,
+        support: mod_api::SupportType,
+    ) -> Option<bool> {
+        if !self.world.is_loaded_at(pos[0], pos[1], pos[2]) {
+            return None;
+        }
+        let state = self.world.block(pos[0], pos[1], pos[2]);
+        super::native_entity_refs::face_sturdy_in(
+            self.world,
+            self.behaviours,
+            self.collision,
+            state,
+            pos,
+            face,
+            support,
+        )
+    }
+    fn is_solid_render(&self, pos: [i32; 3]) -> Option<bool> {
+        if !(self.world.shape.contains_y(pos[1]) && self.world.loaded(pos[0], pos[2])) {
+            return None;
+        }
+        Some(
+            self.facts
+                .get(self.world.block(pos[0], pos[1], pos[2]))
+                .solid_render,
+        )
+    }
     fn block_entity_data(&self, entity: mod_api::BlockEntityRef) -> Option<mod_api::Compound> {
         use mod_api::__private::game::Fields;
         let fields = entity.fields();
@@ -394,6 +583,13 @@ impl mod_api::LevelHost for super::GameLevel<'_> {
         let entity = self.world.block_entities.get(&key)?;
         let name = &self.facts.get(self.world.block(x, y, z)).name;
         super::native_block_entity_refs::save_without_metadata(self.world, key, entity, name)
+    }
+    fn block_entity_data_at(&self, pos: [i32; 3]) -> Option<mod_api::Compound> {
+        let name = &self
+            .facts
+            .get(self.world.block(pos[0], pos[1], pos[2]))
+            .name;
+        super::native_block_entity_refs::block_entity_data_at(self.world, name, pos)
     }
 
     fn block_state_id(&self, name: &str) -> Option<mod_api::BlockState> {
@@ -434,6 +630,9 @@ impl mod_api::LevelHost for super::GameLevel<'_> {
     }
     fn tags(&self) -> &dyn mod_api::Tags {
         self
+    }
+    fn block_states(&self) -> mod_api::BlockStates<'_> {
+        mod_api::BlockStates::of(&self.block_tables)
     }
     fn fluid_state(&self, pos: [i32; 3]) -> Option<mod_api::FluidState> {
         let [x, y, z] = pos;
@@ -489,6 +688,24 @@ impl mod_api::LevelHost for super::GameLevel<'_> {
     fn enabled_features(&self) -> mod_api::FeatureFlags {
         mod_api::FeatureFlags::new(self.enabled_features.clone())
     }
+    fn has_item_capability(&self, pos: [i32; 3], side: Option<mod_api::Direction>) -> Option<bool> {
+        crate::game::machines::native_items::world_has_item_capability(
+            self.world,
+            self.registry,
+            self.api_level,
+            self,
+            pos,
+            side,
+        )
+    }
+    fn collision_shape(&self, pos: [i32; 3]) -> Option<Vec<[f64; 6]>> {
+        super::native_state_shapes::loaded_collision_boxes(self.world, self.collision, pos)
+    }
+    fn can_see_sky(&self, pos: [i32; 3]) -> Option<bool> {
+        Some(super::native_viewed_levels::world_can_see_sky(
+            self.world, pos,
+        ))
+    }
 }
 
 impl mod_api::AttachmentHost for Game<'_> {
@@ -523,10 +740,11 @@ impl mod_api::LevelRandomHost for super::GameLevel<'_> {
         self
     }
     fn random(&mut self) -> Option<mod_api::LegacyRandom> {
-        self.native_level_random().cloned()
+        Some(self.native_level_random().clone())
     }
     fn set_random(&mut self, random: mod_api::LegacyRandom) -> bool {
-        self.native_level_random().map(|r| *r = random).is_some()
+        *self.native_level_random() = random;
+        true
     }
 }
 
@@ -611,9 +829,124 @@ impl mod_api::AttachmentHost for super::native_hooks::HitLevel<'_> {
         let _ = access;
         self.0.attachments(holder)
     }
+    fn read_only_attachments(&self, holder: mod_api::Holder) -> Option<&mod_api::Attachments> {
+        static EMPTY: std::sync::OnceLock<mod_api::Attachments> = std::sync::OnceLock::new();
+        if self.0.client_side() {
+            return None;
+        }
+        for party in [mod_api::LivingParty::Victim, mod_api::LivingParty::Causing] {
+            if let Some(body) = self.living_party(party)
+                && body.holder() == holder
+            {
+                if let Some(map) = body.attachments() {
+                    return Some(map);
+                }
+                if let mod_api::Holder::Entity(id) = holder {
+                    return Some(
+                        self.0
+                            .entity_attachments()
+                            .and_then(|maps| maps.get(&id))
+                            .unwrap_or_else(|| EMPTY.get_or_init(mod_api::Attachments::default)),
+                    );
+                }
+            }
+        }
+        None
+    }
+}
+
+impl mod_api::LivingReads for super::native_hooks::HitLevel<'_> {
+    fn living_view_entity(&self, party: mod_api::LivingParty) -> mod_api::EntityRef {
+        let id = self.living_view_id(party);
+        let epoch = self.0.epoch().unwrap_or(mod_api::WorldEpoch::new(0));
+        mod_api::EntityRef::new(epoch, id)
+    }
+    fn living_view_id(&self, party: mod_api::LivingParty) -> u32 {
+        self.living_party(party)
+            .map_or(0, |body| body.entity_id() as u32)
+    }
+    fn living_view_kind(&self, party: mod_api::LivingParty) -> Option<mod_api::EntityTypeKey> {
+        let body = self.living_party(party)?;
+        mod_api::__private::resolved_entity_type_key(body.kind_name())
+    }
+    fn living_view_holder(&self, party: mod_api::LivingParty) -> mod_api::Holder {
+        self.living_party(party)
+            .map_or(mod_api::Holder::Entity(0), |body| body.holder())
+    }
+    fn living_view_health(&self, party: mod_api::LivingParty) -> Option<f32> {
+        super::native_living_body::body_health(self.living_party(party)?)
+    }
+    fn living_view_absorption(&self, party: mod_api::LivingParty) -> Option<f32> {
+        super::native_living_body::body_absorption(self.living_party(party)?)
+    }
+    fn living_view_max_health(&self, party: mod_api::LivingParty) -> Option<f32> {
+        super::native_living_body::body_max_health(self.living_party(party)?, self.0.attributes())
+    }
+    fn living_view_effect(
+        &self,
+        party: mod_api::LivingParty,
+        effect: mod_api::EffectKey,
+    ) -> Option<mod_api::ActiveEffect> {
+        super::native_living_body::body_effect(self.living_party(party)?, effect)
+    }
+    fn living_view_effects(
+        &self,
+        party: mod_api::LivingParty,
+    ) -> Option<Vec<mod_api::ActiveEffect>> {
+        super::native_living_body::body_effects(self.living_party(party)?)
+    }
+    fn living_view_potion_affected(
+        &self,
+        party: mod_api::LivingParty,
+        effect: mod_api::EffectKey,
+    ) -> bool {
+        self.living_party(party)
+            .is_some_and(|body| super::native_living_body::body_potion_affected(body, effect))
+    }
+    fn living_view_attribute_value(&self, party: mod_api::LivingParty, id: &str) -> Option<f64> {
+        super::native_living_body::body_attribute(
+            self.living_party(party)?,
+            self.0.attributes(),
+            id,
+            horizon_world::attribute_map::ValueKind::Computed,
+        )
+    }
+    fn living_view_with_hand_item(
+        &self,
+        party: mod_api::LivingParty,
+        hand: mod_api::Hand,
+        read: &mut dyn FnMut(Option<&mod_api::ItemStack>),
+    ) {
+        let stack = self
+            .living_party(party)
+            .and_then(|body| super::native_living_body::body_hand_item(body, hand))
+            .map(|stack| {
+                stack
+                    .try_into_api()
+                    .expect("live hand item converts to API")
+            });
+        read(stack.as_ref());
+    }
+    fn living_view_no_ai(&self, party: mod_api::LivingParty) -> Option<bool> {
+        super::native_living_body::body_no_ai(self.living_party(party)?)
+    }
+}
+
+impl mod_api::HitHost for super::native_hooks::HitLevel<'_> {
+    fn victim(&self) -> Option<mod_api::LivingView<'_>> {
+        self.living_party(mod_api::LivingParty::Victim)
+            .map(|_| mod_api::LivingView::new(self, mod_api::LivingParty::Victim))
+    }
+    fn causing(&self) -> Option<mod_api::LivingView<'_>> {
+        self.living_party(mod_api::LivingParty::Causing)
+            .map(|_| mod_api::LivingView::new(self, mod_api::LivingParty::Causing))
+    }
 }
 
 impl mod_api::LevelRandomHost for super::native_hooks::HitLevel<'_> {
+    fn hit_host(&self) -> Option<&dyn mod_api::HitHost> {
+        Some(self)
+    }
     fn is_client_side(&self) -> bool {
         self.0.client_side()
     }
@@ -624,25 +957,45 @@ impl mod_api::LevelRandomHost for super::native_hooks::HitLevel<'_> {
         self
     }
     fn random(&mut self) -> Option<mod_api::LegacyRandom> {
-        (!self.0.client_side()).then(|| mod_api::LegacyRandom::clone(self.0.random()))
+        Some(mod_api::LegacyRandom::clone(self.0.random()))
     }
     fn set_random(&mut self, random: mod_api::LegacyRandom) -> bool {
-        if self.0.client_side() {
-            return false;
-        }
         **self.0.random() = random;
         true
     }
 }
 
-pub(super) struct LevelTicks<'a, L> {
+pub(super) struct LevelTicks<'a, L, T = &'a mut Ticks> {
     pub level: L,
-    pub ticks: &'a mut Ticks,
+    pub ticks: T,
+    _level: std::marker::PhantomData<&'a ()>,
 }
 
-impl<'a: 'b, 'b, L: std::ops::Deref<Target = super::GameLevel<'a>>> mod_api::LevelHost
-    for LevelTicks<'b, L>
+/// Read-only level view with access to the simulation's ticks, so placement and survival hooks
+/// can read redstone signals alongside block, fluid and collision-shape queries.
+pub(super) type LevelView<'a> = LevelTicks<'a, &'a super::GameLevel<'a>, &'a Ticks>;
+
+impl<'a, L, T> LevelTicks<'a, L, T> {
+    pub(super) fn new(level: L, ticks: T) -> Self {
+        Self {
+            level,
+            ticks,
+            _level: std::marker::PhantomData,
+        }
+    }
+}
+
+impl<'a, L, T> mod_api::LevelHost for LevelTicks<'a, L, T>
+where
+    L: std::ops::Deref<Target = super::GameLevel<'a>>,
+    T: std::ops::Deref<Target = Ticks>,
 {
+    fn block_entity_data(&self, entity: mod_api::BlockEntityRef) -> Option<mod_api::Compound> {
+        mod_api::LevelHost::block_entity_data(&*self.level, entity)
+    }
+    fn block_entity_data_at(&self, pos: [i32; 3]) -> Option<mod_api::Compound> {
+        mod_api::LevelHost::block_entity_data_at(&*self.level, pos)
+    }
     fn block_state_id(&self, name: &str) -> Option<mod_api::BlockState> {
         mod_api::LevelHost::block_state_id(&*self.level, name)
     }
@@ -651,6 +1004,9 @@ impl<'a: 'b, 'b, L: std::ops::Deref<Target = super::GameLevel<'a>>> mod_api::Lev
     }
     fn block_state(&self, pos: [i32; 3]) -> Option<mod_api::BlockState> {
         mod_api::LevelHost::block_state(&*self.level, pos)
+    }
+    fn is_solid_render(&self, pos: [i32; 3]) -> Option<bool> {
+        mod_api::LevelHost::is_solid_render(&*self.level, pos)
     }
     fn state_block(&self, state: mod_api::BlockState) -> Option<&str> {
         mod_api::LevelHost::state_block(&*self.level, state)
@@ -672,6 +1028,9 @@ impl<'a: 'b, 'b, L: std::ops::Deref<Target = super::GameLevel<'a>>> mod_api::Lev
     }
     fn tags(&self) -> &dyn mod_api::Tags {
         mod_api::LevelHost::tags(&*self.level)
+    }
+    fn block_states(&self) -> mod_api::BlockStates<'_> {
+        mod_api::LevelHost::block_states(&*self.level)
     }
     fn fluid_state(&self, pos: [i32; 3]) -> Option<mod_api::FluidState> {
         mod_api::LevelHost::fluid_state(&*self.level, pos)
@@ -705,9 +1064,59 @@ impl<'a: 'b, 'b, L: std::ops::Deref<Target = super::GameLevel<'a>>> mod_api::Lev
     fn enabled_features(&self) -> mod_api::FeatureFlags {
         mod_api::LevelHost::enabled_features(&*self.level)
     }
+    fn has_item_capability(&self, pos: [i32; 3], side: Option<mod_api::Direction>) -> Option<bool> {
+        mod_api::LevelHost::has_item_capability(&*self.level, pos, side)
+    }
+    fn try_signal(&self, pos: [i32; 3], direction: Direction) -> Option<i32> {
+        Some(
+            self.signals()
+                .signal(BlockPos::new(pos[0], pos[1], pos[2]), direction),
+        )
+    }
+    fn try_direct_signal(&self, pos: [i32; 3], direction: Direction) -> Option<i32> {
+        Some(
+            self.signals()
+                .direct_signal(BlockPos::new(pos[0], pos[1], pos[2]), direction),
+        )
+    }
+    fn try_direct_signal_to(&self, pos: [i32; 3]) -> Option<i32> {
+        Some(
+            self.signals()
+                .direct_signal_to(BlockPos::new(pos[0], pos[1], pos[2])),
+        )
+    }
+    fn try_best_neighbor_signal(&self, pos: [i32; 3]) -> Option<i32> {
+        Some(
+            self.signals()
+                .best_neighbor_signal(BlockPos::new(pos[0], pos[1], pos[2])),
+        )
+    }
+    fn try_has_neighbor_signal(&self, pos: [i32; 3]) -> Option<bool> {
+        Some(
+            self.signals()
+                .has_neighbor_signal(BlockPos::new(pos[0], pos[1], pos[2])),
+        )
+    }
+    fn collision_shape(&self, pos: [i32; 3]) -> Option<Vec<[f64; 6]>> {
+        mod_api::LevelHost::collision_shape(&*self.level, pos)
+    }
+    fn face_sturdy(
+        &self,
+        pos: [i32; 3],
+        face: mod_api::BlockFace,
+        support: mod_api::SupportType,
+    ) -> Option<bool> {
+        mod_api::LevelHost::face_sturdy(&*self.level, pos, face, support)
+    }
+    fn can_see_sky(&self, pos: [i32; 3]) -> Option<bool> {
+        mod_api::LevelHost::can_see_sky(&*self.level, pos)
+    }
 }
 
-impl<'a: 'b, 'b> mod_api::LevelRandomHost for LevelTicks<'b, &mut super::GameLevel<'a>> {
+impl<'a, T> mod_api::LevelRandomHost for LevelTicks<'a, &mut super::GameLevel<'a>, T>
+where
+    T: std::ops::Deref<Target = Ticks>,
+{
     fn is_client_side(&self) -> bool {
         mod_api::LevelRandomHost::is_client_side(&*self.level)
     }
@@ -722,8 +1131,10 @@ impl<'a: 'b, 'b> mod_api::LevelRandomHost for LevelTicks<'b, &mut super::GameLev
     }
 }
 
-impl<'a: 'b, 'b, L: std::ops::Deref<Target = super::GameLevel<'a>>> mod_api::LevelTicksHost
-    for LevelTicks<'b, L>
+impl<'a, L, T> mod_api::LevelTicksHost for LevelTicks<'a, L, T>
+where
+    L: std::ops::Deref<Target = super::GameLevel<'a>>,
+    T: std::ops::DerefMut<Target = Ticks>,
 {
     fn game_time(&self) -> Option<i64> {
         Some(horizon_world::level::LevelAccess::game_time(&*self.level))
@@ -731,11 +1142,11 @@ impl<'a: 'b, 'b, L: std::ops::Deref<Target = super::GameLevel<'a>>> mod_api::Lev
 
     fn schedule_block_tick(&mut self, pos: [i32; 3], block: mod_api::BlockKey, delay: i32) -> bool {
         self.level
-            .native_schedule_block_tick(self.ticks, pos, block, delay)
+            .native_schedule_block_tick(&mut self.ticks, pos, block, delay)
     }
     fn schedule_fluid_tick(&mut self, pos: [i32; 3], fluid: &str, delay: i32) -> bool {
         self.level
-            .native_schedule_fluid_tick(self.ticks, pos, fluid, delay)
+            .native_schedule_fluid_tick(&mut self.ticks, pos, fluid, delay)
     }
     fn signal(&self, pos: [i32; 3], direction: Direction) -> i32 {
         self.signals()
@@ -759,15 +1170,22 @@ impl<'a: 'b, 'b, L: std::ops::Deref<Target = super::GameLevel<'a>>> mod_api::Lev
     }
 }
 
-impl<'a: 'b, 'b, L: std::ops::Deref<Target = super::GameLevel<'a>>> LevelTicks<'b, L> {
+impl<'a, L, T> LevelTicks<'a, L, T>
+where
+    L: std::ops::Deref<Target = super::GameLevel<'a>>,
+    T: std::ops::Deref<Target = Ticks>,
+{
     /// The level in place read through the game's own `SignalGetter`, with this write's
     /// comparator outputs.
     fn signals(&self) -> horizon_world::level::Signals<'_, super::GameLevel<'a>> {
-        self.level.behaviours.signals(&*self.level, &*self.ticks)
+        self.level.behaviours.signals(&*self.level, &self.ticks)
     }
 }
 
-impl<'a: 'b, 'b> mod_api::LevelWriteHost for LevelTicks<'b, &mut super::GameLevel<'a>> {
+impl<'a, T> mod_api::LevelWriteHost for LevelTicks<'a, &mut super::GameLevel<'a>, T>
+where
+    T: std::ops::DerefMut<Target = Ticks>,
+{
     fn set_block(
         &mut self,
         pos: [i32; 3],
@@ -778,16 +1196,16 @@ impl<'a: 'b, 'b> mod_api::LevelWriteHost for LevelTicks<'b, &mut super::GameLeve
             return false;
         };
         self.level
-            .native_set_block(self.ticks, pos, state, flags.bits())
+            .native_set_block(&mut self.ticks, pos, state, flags.bits())
     }
 
     fn remove_block(&mut self, pos: [i32; 3], moved: bool) -> bool {
-        self.level.remove_block_write(self.ticks, pos, moved)
+        self.level.remove_block_write(&mut self.ticks, pos, moved)
     }
 
     fn set_block_property(&mut self, pos: [i32; 3], key: &str, value: &str, flags: i32) -> bool {
         self.level
-            .native_set_block_property(self.ticks, pos, key, value, flags)
+            .native_set_block_property(&mut self.ticks, pos, key, value, flags)
     }
 
     fn play_sound(
@@ -825,6 +1243,19 @@ impl<'a: 'b, 'b> mod_api::LevelWriteHost for LevelTicks<'b, &mut super::GameLeve
         self.level.native_level_event(id, pos, data)
     }
 
+    fn explode(
+        &mut self,
+        source: Option<mod_api::EntityRef>,
+        center: [f64; 3],
+        radius: f32,
+        fire: bool,
+        interaction: mod_api::ExplosionInteraction,
+        settings: mod_api::ExplosionSettings,
+    ) -> bool {
+        self.level
+            .native_queued_explosion(source, center, radius, fire, interaction, settings)
+    }
+
     fn update_neighbors(
         &mut self,
         pos: [i32; 3],
@@ -835,14 +1266,15 @@ impl<'a: 'b, 'b> mod_api::LevelWriteHost for LevelTicks<'b, &mut super::GameLeve
             return false;
         };
         self.level
-            .write_update_neighbors(self.ticks, pos, source, update)
+            .write_update_neighbors(&mut self.ticks, pos, source, update)
     }
 
     fn neighbor_changed(&mut self, pos: [i32; 3], source: mod_api::BlockState) -> bool {
         let Ok(source) = source.try_into_engine(&()) else {
             return false;
         };
-        self.level.write_neighbor_changed(self.ticks, pos, source)
+        self.level
+            .write_neighbor_changed(&mut self.ticks, pos, source)
     }
 }
 
@@ -1006,6 +1438,7 @@ mod attachment_membership_tests {
                 width: 1,
                 height: 1,
                 check_interval: 0,
+                size_answer: None,
             });
             game.persist.removals.push(Target::Painting(420));
             assert_eq!(

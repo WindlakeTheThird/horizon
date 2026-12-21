@@ -3,7 +3,7 @@
 use super::*;
 
 const HMOD: &str = "f891bde88f4b841fd35c4f3305bc8904b671ebe9d5ad28d5aecc57e8b23fc3ce";
-const HPACK: &str = "4ad64fdf094fe3d4a52d7b0d22ee8ea5889d0b76cc3f12c588db501a0ad0c4bd";
+const HPACK: &str = "12a192331e5a2766b285f79cf750beec96beefd75679da2c8df97250aeb51ac0";
 const HSHADER: &str = "9e7e2f54db26151ff30d4f39a0192b6f82144afa6507d4fffb3157977e15d178";
 
 fn fixtures() -> PathBuf {
@@ -38,7 +38,7 @@ key = "RWS/AoT50ekAULLFG7HiTPTE4eTQEONCCMbKsPE7JBxt3XJ37BY4w7bp"
 [[versions]]
 version = "0.1.0"
 published = "2026-10-24"
-game = "26.3"
+game = "26.4.1"
 file = "coords_hud-0.1.0.hmod"
 sha256 = "{HMOD}"
 signature = """{sig}"""
@@ -61,9 +61,9 @@ source = "https://github.com/horizon-rust/horizon-mods"
 [[versions]]
 version = "1.0.0"
 published = "2026-10-24"
-game = "26.3"
+game = "26.4.1"
 file = "cozy-1.0.0.hpack"
-sha256 = "4ad64fdf094fe3d4a52d7b0d22ee8ea5889d0b76cc3f12c588db501a0ad0c4bd"
+sha256 = "12a192331e5a2766b285f79cf750beec96beefd75679da2c8df97250aeb51ac0"
 "#;
 
 const GLOW: &str = r#"id = "glow"
@@ -81,7 +81,7 @@ source = "https://github.com/horizon-rust/horizon-mods"
 [[versions]]
 version = "1.0.0"
 published = "2026-10-26"
-game = "26.3"
+game = "26.4.1"
 file = "glow-1.0.0.hshader"
 sha256 = "9e7e2f54db26151ff30d4f39a0192b6f82144afa6507d4fffb3157977e15d178"
 "#;
@@ -169,6 +169,44 @@ fn builds_the_sample_index() {
     assert_eq!(built.generated, sample.generated);
     // What it writes reads back.
     Index::parse(&serde_json::to_string_pretty(&built).unwrap()).unwrap();
+}
+
+#[test]
+fn a_companion_package_builds_under_its_primary() {
+    let s = Scratch::new("companion");
+    s.write(
+        "mods/glow.toml",
+        &GLOW.replace(
+            "owners = [\"ludovic111\"]",
+            "owners = [\"ludovic111\"]\ncompanion_of = \"coords_hud\"",
+        ),
+    );
+    let built = s.build().unwrap();
+    assert_eq!(
+        built.project("glow").unwrap().companion_of.as_deref(),
+        Some("coords_hud")
+    );
+    assert_eq!(
+        built
+            .companions_of("coords_hud")
+            .iter()
+            .map(|p| p.id.as_str())
+            .collect::<Vec<_>>(),
+        ["glow"]
+    );
+    // Another publisher's package cannot join the group.
+    s.write(
+        "mods/glow.toml",
+        &GLOW.replace(
+            "owners = [\"ludovic111\"]",
+            "owners = [\"someone\"]\ncompanion_of = \"coords_hud\"",
+        ),
+    );
+    let errors = s.build().unwrap_err();
+    assert!(
+        errors.iter().any(|e| e.contains("does not share an owner")),
+        "{errors:?}"
+    );
 }
 
 #[test]
@@ -261,6 +299,46 @@ fn owners_and_owner_ids_must_name_the_same_accounts() {
     assert!(mismatch(&entry(
         "owner_ids = [136255825, 583231]\nowners = [\"ludovic111\"]"
     )));
+}
+
+#[test]
+fn companion_of_must_name_another_project() {
+    let base: Entry = toml::from_str(&hud_entry()).unwrap();
+    let mut grouped = base.clone();
+    grouped.companion_of = Some("glow".into());
+    assert!(
+        grouped
+            .check_fields()
+            .iter()
+            .all(|m| !m.contains("companion_of"))
+    );
+    let mut own = base.clone();
+    own.companion_of = Some("coords_hud".into());
+    assert!(
+        own.check_fields()
+            .iter()
+            .any(|m| m.contains("companion_of is its own id"))
+    );
+    let mut invalid = base.clone();
+    invalid.companion_of = Some("Glow!".into());
+    assert!(
+        invalid
+            .check_fields()
+            .iter()
+            .any(|m| m.contains("companion_of"))
+    );
+    // A change of group is pointed out to reviewers (like owners and keys).
+    let r = review(
+        std::slice::from_ref(&base),
+        std::slice::from_ref(&grouped),
+        "ludovic111",
+    );
+    assert!(
+        r.notes
+            .iter()
+            .any(|n| n.contains("its companion group (none) -> glow")),
+        "{r:?}"
+    );
 }
 
 #[test]
@@ -551,7 +629,7 @@ fn a_project_listed_by_its_repository_takes_its_versions_from_releases() {
         published: "2026-10-30",
         notes,
         asset,
-        game: "26.3",
+        game: "26.4.1",
         signature: None,
     };
     let v = release_version(

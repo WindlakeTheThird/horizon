@@ -30,7 +30,6 @@ import net.minecraft.stats.Stat;
 import net.minecraft.tags.TagLoader;
 import net.minecraft.util.Mth;
 import net.minecraft.util.RandomSource;
-import net.minecraft.world.BossEvent;
 import net.minecraft.world.Difficulty;
 import net.minecraft.world.DifficultyInstance;
 import net.minecraft.world.effect.MobEffect;
@@ -43,7 +42,6 @@ import net.minecraft.world.entity.raid.Raider;
 import net.minecraft.world.entity.raid.Raids;
 import net.minecraft.world.level.*;
 import net.minecraft.world.level.biome.Biome;
-import net.minecraft.world.level.biome.BiomeManager;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.dimension.DimensionType;
@@ -51,14 +49,13 @@ import net.minecraft.world.level.gamerules.GameRules;
 import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.levelgen.PatrolSpawner;
 import net.minecraft.world.level.material.FluidState;
-import net.minecraft.world.level.storage.LevelData;
 import net.minecraft.world.phys.Vec3;
 
 /**
  * Original oracle: pillager patrols and raids as vanilla runs them, on a
  * stand-in ServerLevel built from boxes of blocks and light, one biome,
  * village sections (the POI distance tracker's answer), unloaded and
- * non-ticking chunks, and at most one player. Three modes:
+ * non-ticking chunks, and up to three players (p0, p1, p2). Three modes:
  *
  * - patrol: PatrolSpawner.tick for some ticks with the level random seeded;
  *   finalizeSpawn reads a fixed "neutral" random (nextInt 0, nextFloat 0.75)
@@ -113,7 +110,7 @@ public final class VanillaRaidOracle {
     }
 
     static final class Lvl extends ServerLevel {
-        Lvl() { super(null, null, null, null, null, null, false, 0L, List.of(), false); }
+        Lvl() { super(null, null, null, null, null, null, List.of(), false); }
         RegistryAccess registries;
         net.minecraft.server.MinecraftServer fake;
         @Override public net.minecraft.server.MinecraftServer getServer() { return fake; }
@@ -131,7 +128,6 @@ public final class VanillaRaidOracle {
         List<Entity> entities = new ArrayList<>();
         List<ServerPlayer> playerList = new ArrayList<>();
         net.minecraft.world.attribute.EnvironmentAttributeSystem attributes;
-        BiomeManager biomeManager;
         GameRules rules;
         RandomSource neutral = new Neutral();
         RandomSource main;
@@ -181,7 +177,8 @@ public final class VanillaRaidOracle {
         @Override public DimensionType dimensionType() { return dimensionType; }
         @Override public ResourceKey<Level> dimension() { return dimensionKey; }
         @Override public Holder<Biome> getBiome(BlockPos pos) { return biome; }
-        @Override public BiomeManager getBiomeManager() { return biomeManager; }
+        @Override public Holder<Biome> getBiome(int x, int y, int z) { return biome; }
+        @Override public Holder<Biome> getUncachedBiome(int x, int y, int z) { return biome; }
         @Override public net.minecraft.world.attribute.EnvironmentAttributeSystem environmentAttributes() { return attributes; }
         @Override public GameRules getGameRules() { return rules; }
         net.minecraft.world.level.border.WorldBorder border = new net.minecraft.world.level.border.WorldBorder();
@@ -253,9 +250,10 @@ public final class VanillaRaidOracle {
     static final class Conn extends ServerGamePacketListenerImpl {
         Conn() { super(null, null, null, null); }
         List<String> log;
+        int idx;
         @Override public void send(Packet<?> packet) {
             if (packet instanceof ClientboundSoundPacket p)
-                log.add("horn " + p.getSeed() + " " + bits(p.getX()) + " " + bits(p.getY()) + " " + bits(p.getZ()));
+                log.add("horn " + idx + " " + p.getSeed() + " " + bits(p.getX()) + " " + bits(p.getY()) + " " + bits(p.getZ()));
         }
     }
 
@@ -401,13 +399,6 @@ public final class VanillaRaidOracle {
         level.playerList = new ArrayList<>();
         level.neutral = new Neutral();
         level.border = new net.minecraft.world.level.border.WorldBorder();
-        level.biomeManager = new BiomeManager((x, y, z) -> level.biome, 0L) {
-            @Override public Holder<Biome> getBiome(BlockPos pos) { return level.biome; }
-            @Override public Holder<Biome> getBiome(int x, int y, int z) { return level.biome; }
-            @Override public Holder<Biome> getNoiseBiomeAtPosition(double x, double y, double z) { return level.biome; }
-            @Override public Holder<Biome> getNoiseBiomeAtPosition(BlockPos pos) { return level.biome; }
-            @Override public Holder<Biome> getNoiseBiomeAtQuart(int x, int y, int z) { return level.biome; }
-        };
         // The village points of interest for createOrExtendRaid.
         var poi = (net.minecraft.world.entity.ai.village.poi.PoiManager) alloc(PoiStub.class);
         ((PoiStub) poi).level = level;
@@ -509,22 +500,24 @@ public final class VanillaRaidOracle {
                     Raids raids = new Raids();
                     put(level, ServerLevel.class, "raids", raids);
                     OraclePlayer player = null;
-                    Conn conn = (Conn) alloc(Conn.class);
-                    conn.log = log;
-                    if (c.containsKey("p0")) {
-                        String[] p = c.get("p0").split("/");
+                    for (int pi = 0; c.containsKey("p" + pi); pi++) {
+                        String[] p = c.get("p" + pi).split("/");
                         String[] v = p[0].split(",");
-                        player = (OraclePlayer) alloc(OraclePlayer.class);
-                        player.mode = GameType.byName(p.length > 1 ? p[1] : "survival");
-                        player.alive = true;
-                        player.log = log;
-                        player.adv = (PlayerAdvancements) alloc(Adv.class);
-                        player.connection = conn;
-                        entityId.setInt(player, 100000);
-                        uuidField.set(player, new UUID(0x1234L, 0x5678L));
-                        put(player, Entity.class, "level", level);
-                        setPosition(player, Double.parseDouble(v[0]), Double.parseDouble(v[1]), Double.parseDouble(v[2]));
-                        level.playerList.add(player);
+                        OraclePlayer pl = (OraclePlayer) alloc(OraclePlayer.class);
+                        pl.mode = GameType.byName(p.length > 1 ? p[1] : "survival");
+                        pl.alive = true;
+                        pl.log = log;
+                        pl.adv = (PlayerAdvancements) alloc(Adv.class);
+                        Conn conn = (Conn) alloc(Conn.class);
+                        conn.log = log;
+                        conn.idx = pi;
+                        pl.connection = conn;
+                        entityId.setInt(pl, 100000 + pi);
+                        uuidField.set(pl, new UUID(0x1234L, 0x5678L + pi));
+                        put(pl, Entity.class, "level", level);
+                        setPosition(pl, Double.parseDouble(v[0]), Double.parseDouble(v[1]), Double.parseDouble(v[2]));
+                        level.playerList.add(pl);
+                        if (pi == 0) player = pl;
                     }
                     int ticks = Integer.parseInt(c.getOrDefault("ticks", "1"));
                     if (mode.equals("patrol")) {
@@ -606,11 +599,17 @@ public final class VanillaRaidOracle {
                                     if (r != null) r.stop();
                                 }
                                 case "pmove" -> {
-                                    String[] v = a[1].split(",");
-                                    setPosition(player, Double.parseDouble(v[0]), Double.parseDouble(v[1]), Double.parseDouble(v[2]));
+                                    // pmove:<pos> (p0) or pmove:<player>:<pos>.
+                                    int pi = a.length > 2 ? Integer.parseInt(a[1]) : 0;
+                                    String[] v = (a.length > 2 ? a[2] : a[1]).split(",");
+                                    if (pi < level.playerList.size())
+                                        setPosition(level.playerList.get(pi), Double.parseDouble(v[0]), Double.parseDouble(v[1]), Double.parseDouble(v[2]));
                                 }
-                                case "pdead" -> player.alive = false;
-                                case "palive" -> player.alive = true;
+                                case "pdead", "palive" -> {
+                                    int pi = a.length > 1 ? Integer.parseInt(a[1]) : 0;
+                                    if (pi < level.playerList.size())
+                                        ((OraclePlayer) level.playerList.get(pi)).alive = a[0].equals("palive");
+                                }
                                 case "diff" -> level.difficulty = Difficulty.byName(a[1]);
                                 case "rules" -> level.rules.set(GameRules.RAIDS, a[1].equals("1"), null);
                                 case "unload" -> level.unloaded.add(chunk(a[1]));
@@ -711,12 +710,12 @@ public final class VanillaRaidOracle {
 
     /** The village points of interest: all occupied, in the order given. */
     static final class PoiStub extends net.minecraft.world.entity.ai.village.poi.PoiManager {
-        PoiStub() { super(null, null, null, false, null, null, null); }
+        PoiStub() { super(null, null, null, false, null, null); }
         Lvl level;
         @Override public java.util.stream.Stream<net.minecraft.world.entity.ai.village.poi.PoiRecord> getInSquare(
             Predicate<Holder<net.minecraft.world.entity.ai.village.poi.PoiType>> predicate, BlockPos center, int radius,
             net.minecraft.world.entity.ai.village.poi.PoiManager.Occupancy occupancy) {
-            var type = BuiltInRegistries.POINT_OF_INTEREST_TYPE.getOrThrow(net.minecraft.world.entity.ai.village.poi.PoiTypes.MEETING);
+            var type = net.minecraft.world.entity.ai.village.poi.PoiTypes.MEETING;
             List<net.minecraft.world.entity.ai.village.poi.PoiRecord> out = new ArrayList<>();
             for (BlockPos p : level.pois)
                 if (Math.abs(p.getX() - center.getX()) <= radius && Math.abs(p.getZ() - center.getZ()) <= radius)

@@ -103,10 +103,14 @@ it as it does a vanilla feature that fails.
 | `block`, `block_in_tag`, `height` | Read a block, test it against a block tag, or read a heightmap |
 | `sea_level` | Read the placing world's sea level in blocks |
 | `noise_biome_is` | Compare a stored noise biome with a namespaced biome id before biome zoom |
+| `is_face_sturdy`, `can_attach_to` | Whether the block at a position has a sturdy `Full` or `Center` face (`BlockState.isFaceSturdy`), and whether a vine-like block at a position can grow a side on a face because the neighbour there holds it (`MultifaceBlock.canAttachTo`: a sturdy face, or a full collision face such as leaves). `None` where the world can't answer, and always for `SupportType::Rigid` |
+| `can_occlude` | `BlockState.canOcclude()` of the block at a position (`None` where the world can't answer; a position outside the region the feature may read ends the feature, as `block` does) |
 | `ensure_can_write` | Whether decoration may write at a position |
 | `set_block` | Write a `BlockState` with the `BlockUpdateFlags` you pass; a position decoration may not write is skipped and answers `false` |
 | `state`, `state_with`, `is_air`, `metadata` | Build a `BlockState` from a `BlockKey` (with properties), test it, borrow the block metadata |
-| `dimension`, `biome`, `block_entity` | Reserved: not backed yet, see below |
+| `dimension` | The id of the dimension being decorated (or placed into, by a command) — `minecraft:overworld`, say — `None` where the world can't say |
+| `biome` | The resolved biome at a position as a `BiomeKey`, or `None` when the biome is unavailable, has no key in the active world data, or a read/write failed |
+| `block_entity` | Reserved: not backed yet, see below |
 
 Writes reach the chunks being decorated: the centre chunk and the ring around it, as Java's
 `WorldGenRegion`. `set_block` hands your flags to the world unchanged, as Java's `setBlock` does:
@@ -143,9 +147,8 @@ biome returns `Some(false)`. Worlds without a noise palette, including live
 `/place feature`, return `None` and the feature may continue. Stay inside the generation
 region, since an out-of-region read ends the placement.
 
-A few methods are named now but not backed yet. They log a warning the first time a mod asks, then
-answer as if nothing were there: `dimension` and `biome` answer `None`, and `block_entity` answers
-`false`.
+`block_entity` is named now but not backed yet: it logs a warning the first time a mod asks, then
+answers `false`.
 
 Feature types are native only: a WebAssembly mod's `register_feature_type` stops loading with a
 message naming the type, but its data pack can name a type a native mod registered. Entities and

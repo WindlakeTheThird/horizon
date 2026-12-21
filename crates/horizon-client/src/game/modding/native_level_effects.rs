@@ -43,6 +43,7 @@ pub(in crate::game) enum PendingLevelEffect {
         pitch: f32,
         except: Option<u32>,
         entity: Option<i32>,
+        seed: Option<i64>,
     },
     Particles(Vec<QueuedParticle>),
     LevelEvent {
@@ -93,11 +94,22 @@ impl Game<'_> {
                 pitch,
                 except,
                 entity,
+                seed,
             } => {
-                // `Level.playSound` draws `soundSeedGenerator.nextLong` when published;
-                // without a host nothing can be sent, as the flush already did.
-                let Some(seed) = self.lan.as_ref().map(|host| host.hub.next_sound_seed()) else {
-                    return;
+                // `Level.playSound` draws `soundSeedGenerator.nextLong` when
+                // published; `Level.playSeededSound` uses the given seed
+                // without moving the stream. Without a host nothing can be
+                // sent, as the flush already did.
+                let seed = match seed {
+                    Some(seed) => seed,
+                    None => {
+                        let Some(seed) =
+                            self.lan.as_ref().map(|host| host.hub.next_sound_seed())
+                        else {
+                            return;
+                        };
+                        seed
+                    }
                 };
                 self.creatures.lan_sounds.push(NativeSound {
                     dimension,
@@ -152,6 +164,12 @@ impl Game<'_> {
         self.native_level_world(level)?;
         Some(level.dimension_id())
     }
+    /// Draws the next seed from the server's sound-seed stream without playing
+    /// a sound (`Level.soundSeedGenerator.nextLong()`).
+    pub(super) fn level_next_sound_seed(&mut self, level: LevelRef) -> Option<i64> {
+        self.native_level_dimension(level)?;
+        Some(self.lan.as_ref()?.hub.next_sound_seed())
+    }
     /// Plays sound event `sound` at `at` for the players in this level
     /// within range (16 blocks, times the volume above 1), as
     /// `ServerLevel.playSound(null, ...)` does, under `source`'s volume
@@ -175,6 +193,38 @@ impl Game<'_> {
             volume,
             pitch,
             SoundBinding::default(),
+            None,
+        )
+    }
+    /// Plays sound event `sound` at `at` with an explicit `seed`, leaving out
+    /// `except` if given (`ServerLevel.playSeededSound(except, x, y, z, ...)`).
+    /// Does not advance the sound-seed stream.
+    pub(super) fn level_play_seeded_sound(
+        &mut self,
+        level: LevelRef,
+        sound: &str,
+        at: [f64; 3],
+        source: SoundSource,
+        volume: f32,
+        pitch: f32,
+        except: Option<PlayerRef>,
+        seed: i64,
+    ) -> bool {
+        let Ok(except) = self.native_sound_except(except) else {
+            return false;
+        };
+        self.native_queue_sound(
+            level,
+            sound,
+            at,
+            source,
+            volume,
+            pitch,
+            SoundBinding {
+                except,
+                entity: None,
+            },
+            Some(seed),
         )
     }
     /// `level_play_sound`, leaving `except`'s player's client out, as
@@ -212,10 +262,13 @@ impl Game<'_> {
                 except,
                 entity: None,
             },
+            None,
         )
     }
     /// `level_play_sound`, leaving out `binding.except` (`Level.playSound(except, ...)`)
-    /// and optionally bound to `binding.entity`: false when it can't be sent.
+    /// and optionally bound to `binding.entity`, drawing from the sound-seed
+    /// stream only when `seed` is `None` (`Level.playSeededSound` passes one):
+    /// false when it can't be sent.
     pub(super) fn native_queue_sound(
         &mut self,
         level: LevelRef,
@@ -225,11 +278,15 @@ impl Game<'_> {
         volume: f32,
         pitch: f32,
         binding: SoundBinding,
+        seed: Option<i64>,
     ) -> bool {
         let Some(dimension) = self.native_level_dimension(level) else {
             return false;
         };
-        if !mod_sound_ok(sound, at, source.index(), volume, pitch) || self.lan.is_none() {
+        if !mod_sound_ok(sound, at, source.index(), volume, pitch)
+            || !self.native_sound_known(sound)
+            || self.lan.is_none()
+        {
             return false;
         }
         self.emit_level_effect(PendingLevelEffect::Sound {
@@ -241,6 +298,7 @@ impl Game<'_> {
             pitch,
             except: binding.except,
             entity: binding.entity,
+            seed,
         });
         true
     }
@@ -308,7 +366,8 @@ impl Game<'_> {
     /// within 32 blocks, as `ServerLevel.sendParticles` does: each offset is
     /// a Gaussian times `spread`, and `speed` scales their motion (a zero
     /// count sends one particle moving along `spread`). Block particle types
-    /// need `state`; item particles need a validated stack; trail and vibration aren't supported.
+    /// need `state`; item, trail and vibration particles need their option
+    /// fields (a validated stack, a target, a destination).
     /// True means queued, not drawn.
     pub(super) fn level_send_particles(
         &mut self,
@@ -332,6 +391,28 @@ impl Game<'_> {
                 force: false,
             },
         )
+    }
+    /// `level_send_particles` for a mod's own particle type with four numbers of its own
+    /// (`ParticleOptions::data`): a provider reads them as `ModParticle::state` when the
+    /// particle spawns. False for any other type and for a non-finite number.
+    pub(super) fn level_send_particles_data(
+        &mut self,
+        level: LevelRef,
+        options: &ParticleOptions,
+        data: [f32; 4],
+        at: [f64; 3],
+        spread: [f64; 3],
+        speed: f64,
+        count: i32,
+    ) -> bool {
+        if options.mod_particle.is_none() || !data.into_iter().all(f32::is_finite) {
+            return false;
+        }
+        let options = ParticleOptions {
+            data,
+            ..options.clone()
+        };
+        self.level_send_particles(level, &options, None, at, spread, speed, count)
     }
     /// `level_send_particles` around each of `positions`, in order, in one call: all of
     /// them are queued or none, if any would be refused. Each is still a request of its own,
@@ -777,7 +858,7 @@ mod tests {
                 game.lan_global_events,
                 [("minecraft:overworld", 1023, [1, 64, 2], 0)]
             );
-            assert_eq!(game.lan_entity_events, [(10, 3)]);
+            assert_eq!(game.queued_entity_packets(), [(10, 3)]);
 
             let sent = packets(&rx);
             assert_eq!(sent.len(), 2);

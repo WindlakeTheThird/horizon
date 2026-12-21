@@ -50,8 +50,12 @@ impl Launcher {
     pub(crate) fn install(&mut self, release: &Release) {
         if release.asset.is_none()
             || (self.installing.is_some()
-                && !self.prepare_tag.as_deref().is_some_and(|tag| {
-                    prepare_overlaps_install(tag, &backend::prepared_in(tag), &release.tag)
+                && !self.prepare_job.as_ref().is_some_and(|job| {
+                    prepare_overlaps_install(
+                        &job.tag,
+                        &backend::prepared_in(&job.tag),
+                        &release.tag,
+                    )
                 }))
             || self.removing.contains(&release.tag)
         {
@@ -62,7 +66,7 @@ impl Launcher {
             .map_or_else(|| instances::DEFAULT.into(), |i| i.id.clone());
         match instances::manual_install_target(id) {
             Ok(target) => self.queue_install(release.clone(), InstallSource::Manual(target)),
-            Err(e) => self.install_error = Some((release.tag.clone(), e)),
+            Err(e) => self.record_install_error(release.tag.clone(), e),
         }
     }
 
@@ -81,20 +85,22 @@ impl Launcher {
             return;
         }
         let preparing = self
-            .prepare_tag
-            .as_deref()
-            .map(|tag| (tag, backend::prepared_in(tag)));
+            .prepare_job
+            .as_ref()
+            .map(|job| (job.tag.clone(), backend::prepared_in(&job.tag)));
         while let Some(QueuedInstall { release, source }) = take_next_install(
             &mut self.install_queue,
             &self.removing,
-            preparing.as_ref().map(|(tag, base)| (*tag, base.as_str())),
+            preparing
+                .as_ref()
+                .map(|(tag, base)| (tag.as_str(), base.as_str())),
         ) {
             match source {
                 InstallSource::Instance => {
                     // A different window may already have supplied an instance's queued build.
                     if backend::is_installed(&release.tag) {
                         if !self.installed.contains(&release.tag) {
-                            self.installed = backend::installed();
+                            self.refresh_installed();
                         }
                         self.stable_install
                             .take_if(|stable| stable.tag == release.tag);
@@ -439,6 +445,41 @@ impl Launcher {
         }
     }
 
+    /// The game refused `tag`'s prepared resources: they are marked stale and prepared again,
+    /// then `instance` (the run that crashed) starts once that ends well. False when the
+    /// preparation didn't start (another job owns it, or the version is gone).
+    pub(crate) fn prepare_again(&mut self, tag: String, instance: Option<String>) -> bool {
+        // The same guard `prepare_version` starts under, before the manifest is touched:
+        // an install of this version could still replace it, so a blocked recovery must
+        // leave its prepared resources (and manifest) unchanged.
+        if self.preparing
+            || self.installing.as_ref().is_some_and(|(install, _)| {
+                prepare_overlaps_install(&tag, &backend::prepared_in(&tag), install)
+            })
+        {
+            return false;
+        }
+        let line = match backend::unprepare(&tag) {
+            Ok(()) => format!(
+                "Horizon launcher: the game refused the prepared resources of {tag}, so they are prepared again"
+            ),
+            Err(e) => format!("Horizon launcher: the prepared resources of {tag} weren't reset: {e}"),
+        };
+        eprintln!("{line}");
+        // Starting a preparation clears the log: the line goes in after.
+        let started = self.prepare_version(tag.clone(), backend::MinecraftFrom::Install);
+        crate::console_page::keep_line(&mut self.prepare_log, &mut self.log_revision, line);
+        if !started {
+            return false;
+        }
+        self.crash = None;
+        self.client_error = None;
+        if let Some(instance) = instance {
+            self.play_when_prepared = Some((tag, instance));
+        }
+        true
+    }
+
     pub(super) fn prepare_and_play(&mut self) {
         if self.pending_build_import.is_some() || self.play_blocked_by_migration() {
             return;
@@ -471,8 +512,6 @@ impl Launcher {
         {
             return false;
         }
-        self.prepare_tag = Some(tag.clone());
-        horizon_launcher::mojang::CANCEL.store(false, Ordering::Relaxed);
         let minecraft = self
             .settings
             .minecraft_dir
@@ -483,43 +522,26 @@ impl Launcher {
         self.prepare_fix = None;
         self.prepare_log
             .push_back("Checking Java and your Minecraft install".into());
-        let tx = self.tx.clone();
-        // The checks may download the server jar, so they run on the thread too.
-        std::thread::spawn(move || {
-            let log = |line| {
-                let _ = tx.send(Msg::Line(Job::Prepare, line));
-            };
-            // A native build reads its base's files: those are the ones prepared.
-            let tag = backend::prepared_in(&tag);
-            let result = backend::preparer(&tag, &minecraft, from, &log)
-                .inspect(|(_, minecraft)| backend::sounds(&tag, minecraft, &log))
-                .map(|(p, _)| {
-                    backend::set_prepare_step(backend::PrepareStep::Prepare);
-                    p
-                })
-                .and_then(|p| match p {
-                    backend::Preparer::Process(cmd) => {
-                        backend::spawn(Job::Prepare, cmd, tx.clone()).map(|_running| false)
-                    }
-                    backend::Preparer::InProcess(options) => {
-                        backend::prepare_in_process(&options, &log).map(|_| true)
-                    }
-                });
-            match result {
-                // A process sends its own Exit when it ends.
-                Ok(false) => {}
-                Ok(true) => {
-                    let _ = tx.send(Msg::Exit(Job::Prepare, Ok(())));
-                }
-                Err(e) => {
-                    let _ = tx.send(Msg::Exit(Job::Prepare, Err(e)));
-                }
-            }
-        });
+        self.prepare_job = Some(backend::prepare_job::Preparation::start(
+            tag,
+            minecraft,
+            from,
+            self.tx.clone(),
+        ));
         self.preparing = true;
         self.prepare_started = Some(Instant::now());
         self.download_seen = None;
         true
+    }
+
+    pub(super) fn cancel_preparation(&mut self) {
+        if let Some(job) = &self.prepare_job {
+            job.cancel();
+            self.play_when_prepared = None;
+            if self.native_prepare_first.is_some() {
+                self.cancel_dependent_build(&backend::prepared_in(&job.tag));
+            }
+        }
     }
 
     pub(crate) fn play(&mut self) {
@@ -607,22 +629,42 @@ impl Launcher {
                     vars,
                 ))
             });
-            let _ = tx.send(Msg::JavaGame(instance.id, instance.home, cmd));
+            // Started here, not in the window (#17333): see the Horizon start's thread.
+            let started = cmd.and_then(|(cmd, vars)| {
+                backend::start_game(cmd, &stop, &tx).map(|started| (started, vars))
+            });
+            let (started, vars) = match started {
+                Ok((started, vars)) => (Ok(started), vars),
+                Err(e) => (Err(e), Vec::new()),
+            };
+            backend::hand_over(started, |started| {
+                let game = started.map(|launched| (launched, vars));
+                play_step::send_now(&tx, Msg::JavaGame(instance.id, instance.home, game))
+            });
         });
     }
 
     /// Whether the start under way can be stopped for its instance's pre-launch command, which
-    /// Windows runs to its end before the game.
+    /// Windows runs to its end before the game: until its thread goes on to create the game's
+    /// process (#17333).
     pub(crate) fn pre_launch_stoppable(&self) -> bool {
-        self.pre_launch_stop.is_some()
+        (self.pre_launch_stop.as_ref()).is_some_and(|stop| !backend::has_started(stop))
     }
 
     /// Stops the start under way, its pre-launch command with what it started; once that
-    /// succeeded, the game still does not start.
+    /// succeeded, the game still does not start. Once its thread has gone on to create the
+    /// game's process, the game is stopped as soon as the window takes it
+    /// ([`Self::take_pre_launch_stop`]).
     pub(crate) fn stop_pre_launch(&self) {
         if let Some(stop) = &self.pre_launch_stop {
-            stop.store(true, Ordering::Relaxed);
+            backend::stop_unless_started(stop);
         }
+    }
+
+    /// Lets the start's Stop go as the window takes its result: whether Stop was pressed after
+    /// its thread went on to create the game's process, so the game it took is to be stopped.
+    pub(crate) fn take_pre_launch_stop(&mut self) -> bool {
+        (self.pre_launch_stop.take()).is_some_and(|stop| backend::take_late_stop(&stop))
     }
 
     /// The Stop for a start with `launch`, handed to the start's thread; the window keeps it
@@ -634,6 +676,7 @@ impl Launcher {
         let stop = std::sync::Arc::default();
         self.pre_launch_stop = (cfg!(windows) && !launch.pre_launch.trim().is_empty())
             .then(|| std::sync::Arc::clone(&stop));
+        play_step::track(&stop);
         stop
     }
 
@@ -775,36 +818,58 @@ impl Launcher {
         // A little earlier than the spawn: file times can be coarse.
         self.client_started =
             Some(std::time::SystemTime::now() - std::time::Duration::from_secs(2));
-        // What the resources lack (built-in packs, panorama, sounds) and the session (a network
-        // round trip when the token needs renewing) come first; `drain` starts the game when the
-        // session arrives.
+        // What the resources lack (built-in packs, panorama, sounds), the registry's updates,
+        // the session (a network round trip when the token needs renewing), the instance's
+        // profile and its Java jars, all on one thread with what Play needs from the window
+        // taken now; `drain` starts the game when that thread ends.
         self.starting_client = Some(tag.clone());
         self.client_build = Some(tag.clone());
         self.starting_instance = instance_id.clone();
         self.play_pressed = Some(Instant::now());
         let tx = self.tx.clone();
-        let auto = self
+        let selected = self
             .instances
             .list
             .iter()
             .find(|i| Some(&i.id) == instance_id.as_ref())
-            .filter(|_| self.starting_pack.is_none())
-            .map(|i| mods_page::AutoTarget {
-                instance: i.clone(),
-            });
+            .filter(|_| self.starting_pack.is_none());
+        let auto = selected.map(|i| mods_page::AutoTarget {
+            instance: i.clone(),
+        });
+        // The Stop is registered from the same launch the start's thread resolves
+        // (`developer_play::command`): a pack's own launch, not the default, so its saved
+        // pre-launch command can be stopped from the window on Windows too.
+        let launch = match &self.starting_pack {
+            Some(work) => horizon_launcher::instances::pack_for_launch(work)
+                .map(|i| i.launch)
+                .unwrap_or_default(),
+            None => selected.map(|i| i.launch.clone()).unwrap_or_default(),
+        };
+        let stop = self.pre_launch_stop_for(&launch);
+        let launched = instance_id.clone();
+        let plan = developer_play::Plan {
+            tag: tag.clone(),
+            instance_id,
+            pack: self.starting_pack.clone(),
+            joining: self.joining.clone(),
+            quick_play: self.quick_play.clone(),
+        };
         let mods_tx = self.mods.tx.clone();
         let auto_enabled = self.settings.auto_updates_mods();
         let pack = self.starting_pack.clone();
-        let launched = instance_id.clone();
         std::thread::spawn(move || {
-            // One step at a time, timed on stderr and shown in the window.
-            let step = play_step::begin(
-                &tx,
+            // One step at a time, on stderr and in the window, each timed. `steps` also holds
+            // main's stderr timers (#23001), so a step ends here with its done line as its
+            // timer did, before the untimed-by-`steps` index sync below.
+            let mut steps = play_step::Steps::new(&tx);
+            let mut found = horizon_launcher::backend::PlayFound::default();
+            steps.say(
+                "assets",
                 "checking the game's assets",
                 tr("Checking the game's assets…").into(),
             );
             backend::complete_assets(&tag);
-            step.done();
+            steps.end();
             // The game folder this start uses gets the index the launcher verified last, found as the start finds
             // it (`handle_game_session`), not by the window's list.
             let home_result = match (&pack, launched.as_deref()) {
@@ -827,8 +892,8 @@ impl Launcher {
                 }
             }
             if let Some(auto) = auto {
-                let step = play_step::begin(
-                    &tx,
+                steps.say(
+                    "registry",
                     "updating registry mods",
                     tr("Updating registry mods…").into(),
                 );
@@ -842,26 +907,28 @@ impl Launcher {
                         play_step::say(&tx, &format!("updating {project}"), shown);
                     }
                 };
-                let lines = mods_page::auto_update(&[auto], auto_enabled, &progress);
+                let (lines, after_exit) =
+                    mods_page::auto_update_at_play(&auto, auto_enabled, &progress);
+                found.registry_after_exit = after_exit;
                 let updated = !lines.is_empty();
                 if updated {
                     let _ = mods_tx.send(mods_page::Event::AutoUpdated(lines));
                 }
-                step.done_with(if updated { "updated" } else { "up to date" });
+                steps.end_with(if updated { "updated" } else { "up to date" });
             }
-            let step = play_step::begin(
-                &tx,
+            steps.say(
+                "sign_in",
                 "reading the sign-in",
                 tr("Reading the sign-in…").into(),
             );
             let session = if horizon_launcher::developer_offline::enabled(&tag) {
-                step.done_with("offline");
+                steps.end_with("offline");
                 Ok(None)
             } else {
                 let result = account::session_for_game(&backend::game_home()).map(Some);
                 match &result {
-                    Ok(_) => step.done(),
-                    Err(refused) => step.failed(if refused.keyring.is_some() {
+                    Ok(_) => steps.end(),
+                    Err(refused) => steps.fail(if refused.keyring.is_some() {
                         backend::PlayStepFailure::Keyring
                     } else {
                         backend::PlayStepFailure::Account
@@ -869,7 +936,49 @@ impl Launcher {
                 }
                 result
             };
-            send_game_session(&tx, session);
+            let prepared = developer_play::command(plan, session, &mut found).and_then(|ready| {
+                let developer_play::Ready {
+                    cmd,
+                    launch,
+                    profile,
+                    run,
+                } = ready;
+                let prepared = jar_launch::prepare(cmd, profile, &launch, &stop, &tx, &mut steps);
+                prepared.map(|cmd| (cmd, run))
+            });
+            // The run folder (on Windows a copy of the version, seconds under a virus scanner)
+            // and the process, here rather than in the window, which stayed frozen (#17333).
+            let (run, started) = match prepared {
+                Ok((cmd, run)) => {
+                    steps.say(
+                        "spawn",
+                        "starting the game",
+                        tr("Starting the game…").into(),
+                    );
+                    let started = backend::start_game(cmd, &stop, &tx);
+                    match &started {
+                        Ok(_) => steps.end(),
+                        Err(_) if stop.load(Ordering::Relaxed) => steps.end_with("stopped"),
+                        Err(_) => steps.fail(backend::PlayStepFailure::Failed),
+                    }
+                    (run, started)
+                }
+                Err(e) => {
+                    steps.end();
+                    (None, Err(e))
+                }
+            };
+            backend::hand_over(started, |started| {
+                found.sent = Instant::now();
+                play_step::send_now(
+                    &tx,
+                    Msg::JarClient {
+                        run,
+                        started: Box::new(started),
+                        found: Box::new(found),
+                    },
+                )
+            });
         });
     }
 
@@ -901,6 +1010,7 @@ impl Launcher {
 
     /// Only workers read the keychain or contact authentication services. Cached public status
     /// keeps drawing independent of keychain prompts, network timeouts and refresh operations.
+    /// `renew_due`: renew a token with less than [`account::RENEW_AHEAD`] left, ahead of Play.
     pub(crate) fn load_auth_statuses(&mut self, renew_due: bool) {
         self.auth_checked = Some(Instant::now());
         for account in self.accounts.accounts.clone() {
@@ -920,7 +1030,8 @@ impl Launcher {
                 let store = account::store();
                 let mut status =
                     account::session::status_with_progress(store, &account.uuid, &progress);
-                if renew_due && status.state == account::session::State::NeedsRefresh {
+                if renew_due && account::session::renew_ahead(&status, account::session::now_secs())
+                {
                     if let Ok(renewed) =
                         account::session::refresh_with_progress(&account.uuid, &progress)
                     {
@@ -929,6 +1040,60 @@ impl Launcher {
                 }
                 let _ = tx.send(Msg::AccountStatus(account.uuid, generation, status));
             });
+        }
+    }
+
+    /// Asks the services again whether `uuid` owns the game, after a Play that started on its kept
+    /// answer: the game runs meanwhile, and a "no" blocks only the next Play.
+    pub(crate) fn recheck_ownership(&mut self, uuid: String) {
+        let Some(generation) = self.begin_auth_job(&uuid) else {
+            // Another job for this account is running (a status read that asked nothing about
+            // ownership): keep the recheck and run it when that job ends
+            // ([`Self::retry_pending_recheck`]), or a fresh "no" never blocks the next Play.
+            self.pending_recheck = Some(uuid);
+            return;
+        };
+        if self.pending_recheck.as_deref() == Some(uuid.as_str()) {
+            self.pending_recheck = None;
+        }
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let progress = |phase| {
+                let _ = tx.send(Msg::AccountProgress(uuid.clone(), generation, phase));
+            };
+            let status = account::session::recheck_with_progress(&uuid, &progress)
+                .unwrap_or_else(|_| account::session::status(account::store(), &uuid));
+            let _ = tx.send(Msg::AccountStatus(uuid, generation, status));
+        });
+    }
+
+    /// Runs a recheck kept back by a busy account job ([`Self::recheck_ownership`]), called as
+    /// a job ends: if its account is busy with another job still, it is kept again.
+    pub(crate) fn retry_pending_recheck(&mut self) {
+        if let Some(uuid) = self.pending_recheck.take() {
+            self.recheck_ownership(uuid);
+        }
+    }
+
+    /// Renews tokens ahead of Play: every few minutes when a token kept in the last statuses is
+    /// due ([`account::session::renew_ahead`]), and at once after the computer slept (the
+    /// message loop's wall clock jumped), when tokens may have run out meanwhile.
+    pub(crate) fn renew_ahead_of_play(&mut self) {
+        let wall = std::time::SystemTime::now();
+        let slept = woke_from_sleep(self.drained_at, wall);
+        self.drained_at = wall;
+        let periodic = self
+            .renew_checked
+            .is_none_or(|at| at.elapsed() >= RENEW_CHECK_EVERY);
+        if !slept && !periodic {
+            return;
+        }
+        self.renew_checked = Some(Instant::now());
+        let now = account::session::now_secs();
+        let due =
+            (self.auth_status.values()).any(|status| account::session::renew_ahead(status, now));
+        if slept || due {
+            self.load_auth_statuses(true);
         }
     }
 
@@ -1010,16 +1175,14 @@ impl Launcher {
     }
 }
 
-/// On refusal, leave the failed sign-in as the last step in both the log and the window.
-fn send_game_session(
-    tx: &Sender<Msg>,
-    session: Result<Option<account::GameSession>, account::NoOwner>,
-) {
-    if session.is_ok() {
-        horizon_launcher::launcher_log::info("Play: starting the game");
-        play_step::say(tx, "starting the game", tr("Starting the game…").into());
-    }
-    let _ = tx.send(Msg::Session(session));
+/// How often the window looks whether a token is due for its renewal ahead of Play.
+const RENEW_CHECK_EVERY: Duration = Duration::from_secs(5 * 60);
+
+/// Whether the message loop, which runs every 80 ms, found the wall clock this far ahead of its
+/// last run: the computer slept (the monotonic clock stands still meanwhile on Linux and macOS).
+fn woke_from_sleep(last: std::time::SystemTime, now: std::time::SystemTime) -> bool {
+    now.duration_since(last)
+        .is_ok_and(|gap| gap > Duration::from_secs(60))
 }
 
 fn clear_install_error_for(error: &mut Option<(String, String)>, tag: &str) {
@@ -1091,17 +1254,6 @@ mod tests {
         InstallSource, QueuedInstall, QueuedPlay, Release, VecDeque,
     };
 
-    #[test]
-    fn a_refused_session_never_announces_game_start() {
-        use super::{send_game_session, Msg};
-        let (tx, rx) = std::sync::mpsc::channel();
-        send_game_session(&tx, Err(Default::default()));
-        send_game_session(&tx, Ok(None));
-        assert!(matches!(rx.try_recv(), Ok(Msg::Session(Err(_)))));
-        assert!(matches!(rx.try_recv(), Ok(Msg::PlayStep(_))));
-        assert!(matches!(rx.try_recv(), Ok(Msg::Session(Ok(None)))));
-    }
-
     fn queued() -> Option<(String, String)> {
         Some(("nightly-2026-11-19".into(), "instance-1".into()))
     }
@@ -1116,6 +1268,7 @@ mod tests {
             asset: Some(("fixture".into(), 1)),
             prerelease: false,
             nightly: None,
+            minecraft: None,
         };
         QueuedInstall { release, source }
     }

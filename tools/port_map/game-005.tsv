@@ -111,14 +111,14 @@ EntityEquipment.isEmpty	port	crates/horizon-world/src/player_inventory.rs::Playe
 EntityEquipment.tick	port	crates/horizon-world/src/inventory_tick.rs::tick_equipment	gap: minor: the player's worn items only; items on mobs never tick
 EntityEquipment.dropAll	port	crates/horizon-client/src/game/items/item_entities.rs::Game::drop_inventory	the main inventory, armour and off hand are thrown in random directions on death (Inventory.dropAll)
 EntityFluidInteraction.getOrCreateTrackerFor	inline	crates/horizon-world/src/entity_fluid.rs::EntityFluidInteraction::update	a tracker is found or pushed while scanning the box
-EntityFluidInteraction.getCurrentAccumulatorFor	inline	crates/horizon-world/src/entity_fluid.rs::EntityFluidInteraction::new	one accumulator is made per fluid tag up front
+EntityFluidInteraction.getCurrentAccumulatorFor	inline	crates/horizon-world/src/entity_fluid.rs::EntityFluidInteraction::get_or_create_tracker	the tracker (with its accumulator) for a fluid, made on first use
 EntityFluidInteraction.CurrentAccumulator.accumulate	port	crates/horizon-world/src/entity_fluid.rs::CurrentAccumulator::accumulate
 EntityFluidInteraction.Tracker.reset	inline	crates/horizon-world/src/entity_fluid.rs::EntityFluidInteraction::update	the retain_mut at the start: idle trackers are dropped, the others get height 0 and eyes outside
 EntityReference.of	skip:java		references are plain UUID arrays (extra.owner), looked up when used
 EntityReference.getEntity	port	crates/horizon-client/src/game/world/persist.rs::Game::mob_by_uuid	gap: minor: mobs only; the player is matched by its own UUID where it is needed
 EntityReference.resolve	skip:java		class cast check
 EntityReference.store	inline	crates/horizon-client/src/entity_nbt.rs::mob_to_nbt	Owner is written as an int array UUID
-EntityReference.readWithOldOwnerConversion	port	crates/horizon-client/src/save.rs::owner_uuid_from_tag	an owner saved as a player name converts as vanilla resolves it (dedicated user cache, else profile service when online, else offline; single player checks this session's joiners, then offline)
+EntityReference.readWithOldOwnerConversion	port	crates/horizon-client/src/save.rs::owner_uuid_from_tag	an owner saved as a player name converts as vanilla resolves it (dedicated user cache, else profile service when online, else offline; single player checks this session's joiners, then the loaded usercache.json, then offline)
 EntityReference.equals	skip:java		UUIDs are compared directly
 world/entity/EntitySelector.withinDistance	port	crates/horizon-client/src/game/mobs/dragon.rs::Game::fight_has_players	the 192 block range around (0, 128, 0) for the dragon fight's valid players
 EntityType.appendCustomEntityStackConfig	port	crates/horizon-client/src/game/mobs/creatures/mod.rs::Game::apply_spawn_egg_entity_data	a spawn egg stack with a minecraft:entity_data component merges it over the spawned mob's own compound, from a spawn egg or a dispenser, with EntityType.updateCustomEntityTag's id and op guards

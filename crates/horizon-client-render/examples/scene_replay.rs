@@ -20,7 +20,7 @@ use horizon_client_render::{
     assets::{Assets, RenderAssets},
     biome::Biomes,
     blocks::BlockFacts,
-    chunk::{BIOME_STRATEGY, Chunk, ColumnLayout, Light, block_strategy},
+    chunk::{BIOME_STRATEGY, BLOCK_BIOME_STRATEGY, Chunk, ColumnLayout, Light, block_strategy},
     fast_hash::{FxHashMap, FxHashSet},
     gfx::{
         PreparedTextures, Renderer, ScreenshotRequest,
@@ -708,6 +708,7 @@ fn remesh(
                         leaf_culling,
                         hidden_states: &[],
                         part_tables: Default::default(),
+                        model_data: &[],
                     };
                     let mut scratch = MeshScratch::default();
                     let mut out = Vec::new();
@@ -772,7 +773,9 @@ fn decode(root: &NamedTag, registry: &BlockRegistry, biomes: &Biomes) -> Option<
         Some(Tag::String(s)) => Some(s.to_string_lossy().to_string()),
         _ => None,
     };
-    if text(tag.get("Status")).is_some_and(|s| s != "minecraft:full" && s != "full") {
+    if text(tag.get("status").or_else(|| tag.get("Status")))
+        .is_some_and(|s| s != "minecraft:full" && s != "full")
+    {
         return None;
     }
     if tag.get("isLightOn") != Some(&Tag::Byte(1)) {
@@ -840,8 +843,13 @@ fn decode(root: &NamedTag, registry: &BlockRegistry, biomes: &Biomes) -> Option<
                 })
                 .collect();
             let data = longs(b.get("data"));
+            let strategy = if matches!(tag.get("DataVersion"), Some(Tag::Int(5116..))) {
+                BLOCK_BIOME_STRATEGY
+            } else {
+                BIOME_STRATEGY
+            };
             if let Ok(container) =
-                PalettedContainer::from_packed(BIOME_STRATEGY, palette, data.as_deref())
+                PalettedContainer::from_packed(strategy, palette, data.as_deref())
             {
                 target.biomes = container;
             }
@@ -870,7 +878,7 @@ fn decode(root: &NamedTag, registry: &BlockRegistry, biomes: &Biomes) -> Option<
             }
         }
         let section = Arc::make_mut(&mut chunk.sections[si]);
-        section.light = Light::Full(data);
+        section.light = Light::from_slice(&data);
         section.compact();
     }
     chunk.lit = true;

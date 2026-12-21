@@ -155,6 +155,7 @@ impl Source {
                 owner: None,
                 guest: None,
                 exploding: false,
+                source_bounds: None,
             },
         }
     }
@@ -177,6 +178,7 @@ impl Source {
                 owner: None,
                 guest: None,
                 exploding: false,
+                source_bounds: None,
             },
         }
     }
@@ -197,6 +199,7 @@ impl Source {
             owner: None,
             guest: None,
             exploding: false,
+            source_bounds: None,
         },
     };
 }
@@ -323,8 +326,15 @@ impl Game<'_> {
         proj.shoot_from_rotation(self.pitch, self.yaw, 0.0, 1.5, 1.0, velocity, on_ground);
         self.spawn_projectile(proj, stack);
         let pitch = 0.4 / (self.world.random.next_float() * 0.4 + 0.8);
-        self.audio
-            .play("minecraft:entity.wind_charge.throw", Some(eye), 0.5, pitch);
+        // `level.playSound(null, player.getX/Y/Z, WIND_CHARGE_THROW, NEUTRAL,
+        // ...)`: at the feet, not the eye the charge spawns at.
+        self.audio.play_on(
+            mod_api::SoundSource::Neutral.index(),
+            "minecraft:entity.wind_charge.throw",
+            Some([pos.x, pos.y, pos.z]),
+            0.5,
+            pitch,
+        );
         self.award_stat("used", "minecraft:wind_charge", 1);
         self.swing_arm();
         if !self.creative
@@ -1006,7 +1016,7 @@ impl Game<'_> {
         };
         self.particles
             .add(&ParticleOptions::simple(ty), center, [1.0, 0.0, 0.0]);
-        self.lan_wind_burst(center, radius, src.sound, block_count, &pushed);
+        self.lan_wind_burst(center, radius, block_count, &pushed);
         Ok(())
     }
     /// The bursts guests' turns put off.
@@ -1060,11 +1070,15 @@ impl Game<'_> {
         };
         if name.ends_with("candle") || name.ends_with("candle_cake") {
             // AbstractCandleBlock.onExplosionHit: extinguish(null, ...), the
-            // candle's own sound and a block-change game event (the smoke is a
-            // client-level particle, which a server level never draws).
-            self.with_level(|b, level, ticks| {
+            // candle's own sound and a block-change game event; on this
+            // client's own turn the wick smoke is drawn too, as the candle
+            // click path draws it.
+            let extinguished = self.with_level(|b, level, ticks| {
                 b.extinguish_candle(level, ticks, BlockPos::new(pos[0], pos[1], pos[2]))
             });
+            if extinguished && self.lan_acting.is_none() {
+                self.candle_smoke(pos, state);
+            }
             self.process_level_events()?;
             return Ok(());
         }
@@ -1247,6 +1261,7 @@ mod tests {
         assert!(!push_waits_for_tick(false, 3, Some(7)), "ticks before it");
         assert!(!push_waits_for_tick(true, 3, None), "not a charge's burst");
         let tnt = crate::game::tnt::PrimedTnt {
+            ticks: 0,
             attachment_lifetime: Default::default(),
             rotation: [0.0, 0.0],
             id: 1,
@@ -1255,16 +1270,19 @@ mod tests {
             velocity: Vec3::ZERO,
             fuse: 80,
             on_ground: false,
+            support: Default::default(),
             fall_distance: 0.0,
             stuck: Vec3::ZERO,
             in_water: false,
             owner: None,
             guest: None,
+            primer: None,
             no_gravity: false,
             power: 4.0,
             used_portal: false,
             block_state: None,
             join: Default::default(),
+            size_answer: None,
         };
         assert!(Entity::ticks_after_projectiles(&tnt));
         let arrow = Projectile::new(ProjectileKind::Snowball, Vec3::ZERO, None);

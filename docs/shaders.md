@@ -56,10 +56,10 @@ my_pack 0.1.0 (shader API 0.2): FAILED
 Put the pack folder (or its `.hshader`) in `shaderpacks/` beside `options.txt` (Open Pack Folder opens it) and pick
 it on Options > Video Settings > Shaders > Shader Packs..., which lists Horizon's packs, marked (Horizon), beside packs in the
 `shaders/` format; one runs at a time, and clicking it again turns it off. Pressing the Extras shader pack key (`K` by default, rebound or unbound on Options > Horizon Settings > Extras) toggles the picked pack off and remembers it (`lastShaderPack` in `horizon-extras.txt`) so pressing it again restores the same pack even after a restart. `HORIZON_SHADER_PACK=<its folder or file
-name>` runs a pack whatever the page says, for development (and disables the toggle key). wgpu bounds every loop of a shader. On Vulkan, a loop that provably ends by itself (a counter stepped toward a
+name>` runs a pack whatever the page says, for development (and disables the toggle key). wgpu bounds every loop of a shader. On Vulkan and Metal, a loop that provably ends by itself (a counter stepped toward a
 bound it cannot wrap past, as in `for (int i = 0; i < 9; i++)`) gets no such bound, in a pack's programs as in
 Horizon's own shaders, so the driver can still unroll it; `HORIZON_SHADER_LOOP_PROOFS=0` bounds every loop again,
-for comparing. DirectX 12 and Metal still bound every loop. `HORIZON_TERRAIN_LOOKS=1` makes terrain keep each quad's
+for comparing. DirectX 12 still bounds every loop. `HORIZON_TERRAIN_LOOKS=1` makes terrain keep each quad's
 own tint, directional shade, ambient occlusion and face beside its vertices while one of Horizon's packs
 runs, as a pack whose material or vertex stage reads `tint`, `shade`, `ao` or `face` does, for the engine's
 own tests: they take a third again the terrain's memory, and the world loads again when such a pack starts or stops. The game checks the pack first, and refuses one that
@@ -576,7 +576,9 @@ The shadow map is most of what a pack with `[shadow]` costs: each frame the terr
 Options can size it, so players pick their own quality. While `option` is off there is no map and no shadow pass
 (`frame.has_shadow` reads 0); `resolution_option` and `distance_option` name an `int` option, or a `choice` whose values
 are numbers, whose value replaces `resolution` or `distance`, checked against their ranges. Changing one rebuilds the map
-at the new size. These two need no `override` in your WGSL: the frame has the map's size.
+at the new size. These two need no `override` in your WGSL: the frame has the map's size. `entities_option`
+names a `bool` option that lets entities cast into the map while it is on (a "mob shadows" switch): while it is off the
+map holds the terrain alone and entities get vanilla's round shadows back. It needs no `override` either.
 
 ```toml
 [shadow]
