@@ -206,7 +206,7 @@ Implement `ModHooks::loading_overlay_style` to change the branded startup,
 resource-pack reload, or settings preview. `LoadingOverlayStyleEvent` carries the
 phase, normalized progress, and the mutable style for that frame. The hook is
 not called for the unbranded bootstrap or world-joining screens; use
-`level_loading_style` for those.
+`level_loading_style` for world-joining screens.
 
 ```rust,ignore
 fn loading_overlay_style(&self, event: &mut LoadingOverlayStyleEvent<'_>) {
