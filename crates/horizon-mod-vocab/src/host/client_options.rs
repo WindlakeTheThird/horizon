@@ -44,6 +44,7 @@ pub trait ClientOptionsClientHost {
     /// `Options.darkMojangStudiosBackground`: the dark loading screen theme
     /// (when false, the stock branded overlay and loading screens stay bright).
     /// Read it from `level_loading_style` to match the option at render time.
+    /// Not on wasm: loaded native mods use it for the native loading screens.
     #[access(ClientSetup)]
     fn dark_mojang_studios_background(&self) -> bool;
     /// Side: client.

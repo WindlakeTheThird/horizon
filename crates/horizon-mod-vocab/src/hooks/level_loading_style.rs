@@ -6,8 +6,8 @@ pub trait Hooks {
     /// `reason` and `progress` are the values the screen draws; `progress` is
     /// `None` when no progress is shown. The stock map, text and bar paint
     /// after it. A custom screen from `dimension_transition_screen_draw` draws
-    /// itself and is not called here. Client only; not on wasm: the loading
-    /// screen is a native client service.
+    /// itself and is not called here.
+    /// Not on wasm: the loading screen is a native client service.
     #[hook(side = "client", contract = "listen")]
     fn level_loading_style();
 }

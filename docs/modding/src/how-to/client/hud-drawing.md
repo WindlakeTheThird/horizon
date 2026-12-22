@@ -205,8 +205,12 @@ In a `gui_paint` buffer the same call is `GuiDraw::Triangles(Vec<[GuiVertex; 3]>
 Implement `ModHooks::loading_overlay_style` to change the branded startup,
 resource-pack reload, or settings preview. `LoadingOverlayStyleEvent` carries the
 phase, normalized progress, and the mutable style for that frame. The hook is
-not called for the unbranded bootstrap or world-joining screens; use
-`level_loading_style` for world-joining screens.
+not called for the unbranded bootstrap; world-joining screens use
+`level_loading_style`.
+
+The startup splash/loading overlay (vanilla `SplashOverlay` / `LoadingOverlay`) is
+this branded overlay, drawn by `Game::draw_native_loading_overlay`; the earlier
+pre-GUI boot wordmark (`ui_theme::draw_boot`) is a separate frame.
 
 ```rust,ignore
 fn loading_overlay_style(&self, event: &mut LoadingOverlayStyleEvent<'_>) {
