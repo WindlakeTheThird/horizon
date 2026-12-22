@@ -939,7 +939,7 @@ fn a_display_score_reaches_that_viewer_only() {
     let alice = add_alice(&mut hub);
     sent(&alice);
     sent(&bob);
-    assert!(hub.set_display_score(2, 0, 1, Some(5)));
+    assert!(hub.set_display_score(2, 0, 1, Some(5), None));
     let got = sent(&alice);
     assert!(
         matches!(&got[0], play::Clientbound::SetObjective(o) if o.method == 0 && o.name == "horizon slot 0")
@@ -953,7 +953,7 @@ fn a_display_score_reaches_that_viewer_only() {
     assert_eq!(got.len(), 3);
     assert!(sent(&bob).is_empty(), "the target's own client is not told");
     // The objective is made once per slot, but every score reselects the display slot.
-    assert!(hub.set_display_score(2, 0, 1, Some(6)));
+    assert!(hub.set_display_score(2, 0, 1, Some(6), None));
     let got = sent(&alice);
     assert!(
         matches!(&got[0], play::Clientbound::SetDisplayObjective(d) if d.slot == 0 && d.objective == "horizon slot 0")
@@ -962,19 +962,27 @@ fn a_display_score_reaches_that_viewer_only() {
         matches!(&got[1], play::Clientbound::SetScore(s) if s.score == 6 && s.objective == "horizon slot 0")
     );
     assert_eq!(got.len(), 2);
-    assert!(hub.set_display_score(2, 0, 1, None));
+    // The last score out takes the objective with it and gives the slot back to the world's.
+    assert!(hub.set_display_score(2, 0, 1, None, Some("world".into())));
+    let got = sent(&alice);
     assert!(
-        matches!(&sent(&alice)[0], play::Clientbound::ResetScore(r) if r.objective.as_deref() == Some("horizon slot 0"))
+        matches!(&got[0], play::Clientbound::ResetScore(r) if r.objective.as_deref() == Some("horizon slot 0"))
+    );
+    assert!(
+        matches!(&got[1], play::Clientbound::SetObjective(o) if o.method == 1 && o.name == "horizon slot 0")
+    );
+    assert!(
+        matches!(&got[2], play::Clientbound::SetDisplayObjective(d) if d.slot == 0 && d.objective == "world")
     );
     // Only the Tab list and below-name slots; a player who is not on is refused.
-    assert!(!hub.set_display_score(2, 1, 1, Some(1)));
-    assert!(!hub.set_display_score(2, 0, 7, Some(1)));
+    assert!(!hub.set_display_score(2, 1, 1, Some(1), None));
+    assert!(!hub.set_display_score(2, 0, 7, Some(1), None));
     // A rejoined client starts without the objective, so it is made again.
     let index = hub.guests.iter().position(|g| g.uuid == 2).unwrap();
     hub.remove_guest(index, "left");
     let alice = add_alice(&mut hub);
     sent(&alice);
-    assert!(hub.set_display_score(2, 0, 1, Some(7)));
+    assert!(hub.set_display_score(2, 0, 1, Some(7), None));
     assert_eq!(sent(&alice).len(), 3);
 }
 
@@ -984,11 +992,11 @@ fn a_display_score_reaches_that_viewer_only() {
 fn a_handed_off_display_objective_is_remade_only_after_a_reconnect() {
     let (mut hub, _bob) = hub_with_a_guest();
     let alice = add_alice(&mut hub);
-    assert!(hub.set_display_score(2, 0, 1, Some(5)));
+    assert!(hub.set_display_score(2, 0, 1, Some(5), None));
     sent(&alice);
     let (mut other, _other_bob) = hub_with_a_guest();
     other.guests.extend(hub.lend_guest(2));
-    assert!(other.set_display_score(2, 0, 1, Some(6)));
+    assert!(other.set_display_score(2, 0, 1, Some(6), None));
     let got = sent(&alice);
     assert!(
         !got.iter()
@@ -1005,7 +1013,7 @@ fn a_handed_off_display_objective_is_remade_only_after_a_reconnect() {
     other.remove_guest(index, "left");
     let alice = add_alice(&mut other);
     sent(&alice);
-    assert!(other.set_display_score(2, 0, 1, Some(7)));
+    assert!(other.set_display_score(2, 0, 1, Some(7), None));
     let got = sent(&alice);
     assert!(
         matches!(&got[0], play::Clientbound::SetObjective(o) if o.method == 0 && o.name == "horizon slot 0")
